@@ -1,7 +1,7 @@
 """Command line: ``python -m pa_scanner [scan|backtest|chart] ...``.
 
-    python -m pa_scanner                          # = scan with config.toml settings
-    python -m pa_scanner scan --universe nifty50 --capital 1000000 --open
+    python -m pa_scanner                          # = scan, prints everything to the terminal
+    python -m pa_scanner scan --universe nifty50 --capital 1000000 --csv --html --open
     python -m pa_scanner backtest --universe nifty500
     python -m pa_scanner chart RELIANCE --open
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import webbrowser
 from pathlib import Path
@@ -27,8 +28,9 @@ from pa_scanner.data.store import DailyStore
 from pa_scanner.data.universe import UNIVERSES, load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.setups import find_signals
-from pa_scanner.report import OUTPUT_ROOT, history_chart, write_report
+from pa_scanner.report import OUTPUT_ROOT, history_chart, write_csvs, write_html
 from pa_scanner.scanner import scan
+from pa_scanner.terminal import render
 
 LOGGER = logging.getLogger("pa_scanner")
 COMMANDS = ("scan", "backtest", "chart")
@@ -66,7 +68,13 @@ def _open(path: Path) -> None:
 
 # ---- scan ---------------------------------------------------------------------------------
 
-def cmd_scan(args) -> Path:
+def use_color(args) -> bool:
+    """ANSI colours unless --no-color, NO_COLOR is set, or stdout is not a terminal."""
+    return not args.no_color and "NO_COLOR" not in os.environ and sys.stdout.isatty()
+
+
+def cmd_scan(args) -> str:
+    """Print the scan to the terminal; write CSVs / HTML only when asked. Returns the text."""
     settings = _settings(args)
     store = _store(settings)
     candidates, trades = scan(
@@ -74,21 +82,19 @@ def cmd_scan(args) -> Path:
         store=store, capital=args.capital, risk_per_trade_pct=args.risk_pct,
         patch_nse=args.provider == "nse",
     )
+    text = render(candidates, settings.universe, top=args.top, color=use_color(args),
+                  risk_pct=args.risk_pct if args.capital else None)
+    print(text)
     session = candidates.attrs["session"]
-    report = write_report(
-        candidates, trades, store.load, session,
-        title=f"Price Action Scanner · {settings.universe}", out_root=args.out,
-    )
-    show = ["symbol", "setup", "side", "entry_stop", "stop_loss", "target", "risk_pct", "trend",
-            "stock_trades", "stock_avg_r", "universe_avg_r", "score"] + (["qty"] if args.capital else [])
-    print(f"\n{settings.universe}: {len(candidates)} candidates for {session}"
-          f" (skipped: {candidates.attrs['skipped'] or 'none'})")
-    if not candidates.empty:
-        print(candidates[show].head(args.top).round(2).to_string(index=False))
-    print(f"\nReport: {report}")
-    if args.open:
-        _open(report)
-    return report
+    if args.csv:
+        print(f"CSV : {write_csvs(candidates, trades, session, out_root=args.out)}")
+    if args.html or args.open:
+        report = write_html(candidates, trades, store.load, session,
+                            title=f"Price Action Scanner · {settings.universe}", out_root=args.out)
+        print(f"HTML: {report}")
+        if args.open:
+            _open(report)
+    return text
 
 
 # ---- backtest -------------------------------------------------------------------------------
@@ -179,15 +185,19 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--provider", choices=PROVIDERS, default="yahoo", help="data refresh (default yahoo)")
     common.add_argument("--target-r", type=float, help="profit target in R (default from settings)")
     common.add_argument("--out", default=str(OUTPUT_ROOT), help="output folder")
+    common.add_argument("-v", "--verbose", action="store_true", help="show progress logging")
     sub = parser.add_subparsers(dest="command")
 
-    p = sub.add_parser("scan", parents=[common], help="today's candidates + HTML report (default)")
+    p = sub.add_parser("scan", parents=[common], help="today's setups in the terminal (default)")
     p.add_argument("--universe", choices=UNIVERSES)
     p.add_argument("--lookback", type=int, default=1, help="signals from the last N bars (default 1)")
     p.add_argument("--capital", type=float, help="adds a qty column")
     p.add_argument("--risk-pct", type=float, default=1.0, help="risk per trade, %% of capital")
-    p.add_argument("--top", type=int, default=30, help="rows to print")
-    p.add_argument("--open", action="store_true", help="open the HTML report when done")
+    p.add_argument("--top", type=int, default=20, help="rows per side (default 20)")
+    p.add_argument("--csv", action="store_true", help="also write candidates/trades/setup_stats CSVs")
+    p.add_argument("--html", action="store_true", help="also write the HTML report with charts")
+    p.add_argument("--open", action="store_true", help="write the HTML report and open it")
+    p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("backtest", parents=[common], help="all-history backtest per setup")
@@ -207,7 +217,10 @@ def main(argv: list[str] | None = None):
     if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")):
         argv.insert(0, "scan")
     args = build_parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    # scan keeps the terminal clean (warnings only); backtest/chart show progress
+    quiet = args.command == "scan" and not args.verbose
+    logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
+                        format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     return args.func(args)
 
 

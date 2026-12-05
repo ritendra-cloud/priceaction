@@ -227,6 +227,15 @@ SETUPS: dict[str, Callable[[_Arrays], list[Signal]]] = {
     "ma_gap_bull": ma_gap_bull, "ma_gap_bear": ma_gap_bear,
 }
 
+SETUP_NAMES: dict[str, str] = {
+    "h2_bull": "High 2 buy", "l2_bear": "Low 2 sell",
+    "h1_strong": "High 1 buy (strong)", "l1_strong": "Low 1 sell (strong)",
+    "wedge_bottom": "Wedge bottom", "wedge_top": "Wedge top",
+    "db_bull_flag": "Double bottom flag", "dt_bear_flag": "Double top flag",
+    "failed_bo_long": "Failed breakdown buy", "failed_bo_short": "Failed breakout sell",
+    "ma_gap_bull": "MA gap buy", "ma_gap_bear": "MA gap sell",
+}
+
 SIGNAL_COLUMNS = ["bar", "date", "setup", "direction", "entry", "stop", "expiry"]
 
 

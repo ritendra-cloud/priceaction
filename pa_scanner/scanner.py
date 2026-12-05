@@ -30,6 +30,7 @@ from pa_scanner.data.universe import load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
 from pa_scanner.engine.setups import SETUPS, find_signals
+from pa_scanner.engine.targets import compute_targets
 
 LOGGER = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ PROGRESS_EVERY = 50
 
 CANDIDATE_COLUMNS = [
     "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
-    "risk_pct", "trend", "always_in", "orders_left",
+    "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left",
     "stock_trades", "stock_win_rate", "stock_avg_r",
     "universe_trades", "universe_win_rate", "universe_avg_r", "score",
 ]
@@ -105,10 +106,24 @@ def open_candidates(prepared: pd.DataFrame, signals: pd.DataFrame, lookback: int
     return signals.loc[keep].assign(orders_left=left)
 
 
-def _candidate_rows(symbol: str, prepared: pd.DataFrame, live: pd.DataFrame, target_r: float) -> list[dict]:
+def tick_away(price: float, direction: int, tick: float = 0.05) -> float:
+    """Round onto the tick grid: up for direction +1, down for -1 (exact prices stay put)."""
+    steps = price / tick
+    steps = math.ceil(steps - 1e-6) if direction > 0 else math.floor(steps + 1e-6)
+    return round(steps * tick, 2)
+
+
+def _candidate_rows(
+    symbol: str, prepared: pd.DataFrame, live: pd.DataFrame, target_r: float, tick: float = 0.05,
+) -> list[dict]:
+    """One row per live signal. Entry and stop are moved onto the tick grid, away from the
+    signal bar (long entry up, long stop down; shorts mirror), so the order prices are valid."""
     rows = []
     for sig in live.itertuples(index=False):
         b = int(sig.bar)
+        entry = tick_away(sig.entry, sig.direction, tick)
+        stop = tick_away(sig.stop, -sig.direction, tick)
+        sig = sig._replace(entry=entry, stop=stop)
         risk = abs(sig.entry - sig.stop)
         bull, bear = bool(prepared["bull_trend"].iat[b]), bool(prepared["bear_trend"].iat[b])
         rows.append({
@@ -116,6 +131,7 @@ def _candidate_rows(symbol: str, prepared: pd.DataFrame, live: pd.DataFrame, tar
             "signal_date": sig.date.date(), "close": float(prepared["close"].iat[-1]),
             "entry_stop": float(sig.entry), "stop_loss": float(sig.stop),
             "target": float(sig.entry + sig.direction * target_r * risk),
+            **compute_targets(prepared, sig, tick),
             "risk_pct": float(risk / sig.entry * 100),
             "trend": "bull" if bull else "bear" if bear else "range",
             "always_in": int(prepared["always_in"].iat[b]),
@@ -179,7 +195,7 @@ def scan(
             if not history.empty:
                 trades_list.append(history.assign(symbol=symbol))
             live = open_candidates(prepared, signals, lookback)
-            candidate_rows += _candidate_rows(symbol, prepared, live, settings.target_r)
+            candidate_rows += _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
         except FileNotFoundError:
             skipped["no_data"] = skipped.get("no_data", 0) + 1
         except Exception as exc:  # one bad symbol must not stop the scan
@@ -198,6 +214,9 @@ def scan(
         ]
     candidates.attrs["skipped"] = skipped
     candidates.attrs["session"] = session.isoformat()
+    candidates.attrs["universe_size"] = total
+    candidates.attrs["scanned"] = total - sum(skipped.values())
+    candidates.attrs["disabled"] = [name for name in SETUPS if name in set(settings.disabled_setups)]
     LOGGER.info(
         "Scan for %s done in %.1fs: %d candidates from %d symbols; skipped %s",
         session, time.monotonic() - started, len(candidates), total - sum(skipped.values()),

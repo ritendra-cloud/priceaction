@@ -56,28 +56,51 @@ def test_default_command_is_scan(monkeypatch):
     assert seen["args"].provider == "yahoo"
 
 
-def test_scan_writes_report(project):
+def test_scan_prints_and_writes_nothing_by_default(project, capsys):
     tmp, config = project
     out = tmp / "out"
-    report = cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
-                       "--lookback", "5", "--capital", "1000000", "--target-r", "1.5"])
-    folder = report.parent
-    assert folder.parent == out and folder.name == latest_completed_session().isoformat()
+    text = cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
+                     "--lookback", "5", "--capital", "1000000"])
+    printed = capsys.readouterr().out
+    assert text in printed and "\033[" not in printed            # not a TTY -> no colours
+    assert "BULLISH (buy stop)" in printed and "BEARISH (sell stop)" in printed
+    assert "STOP LOSS" in printed and "QTY" in printed and "Not investment advice." in printed
+    assert not out.exists()
+
+
+def test_scan_csv_and_html_on_request(project, capsys):
+    tmp, config = project
+    out = tmp / "out"
+    cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
+              "--lookback", "5", "--capital", "1000000", "--target-r", "1.5", "--csv", "--html"])
+    folder = out / latest_completed_session().isoformat()
     candidates = pd.read_csv(folder / "candidates.csv")
     trades = pd.read_csv(folder / "trades.csv")
     assert len(candidates) > 0 and len(trades) > 0 and "qty" in candidates
+    assert {"t1", "t2", "t3", "t3_basis"} <= set(candidates.columns)
     risk = (candidates.entry_stop - candidates.stop_loss).abs()
     sign = np.where(candidates.side == "BUY", 1, -1)
     assert np.allclose(candidates.target, candidates.entry_stop + sign * 1.5 * risk)   # --target-r
+    assert np.allclose(candidates.t2, candidates.entry_stop + sign * 2 * risk, atol=0.051)
+    assert (sign * (candidates.t3 - candidates.t2) > 0).all()
     stats = pd.read_csv(folder / "setup_stats.csv", index_col=0)
     assert "ALL" in stats.index
 
-    page = report.read_text()
+    page = (folder / "report.html").read_text()
     assert page.count('<div class="chart"') == len(candidates)
     assert "Per-setup backtest" in page and 'class="sortable"' in page
     assert "Plotly" in page and "<script src=" not in page          # plotly.js embedded
     for sym in candidates.symbol:
         assert sym in page
+    assert "CSV :" in capsys.readouterr().out
+
+
+def test_csv_only(project):
+    tmp, config = project
+    out = tmp / "out"
+    cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out), "--csv"])
+    folder = out / latest_completed_session().isoformat()
+    assert (folder / "candidates.csv").exists() and not (folder / "report.html").exists()
 
 
 def test_backtest_command(project, capsys):

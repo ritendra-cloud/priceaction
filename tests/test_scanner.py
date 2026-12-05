@@ -155,3 +155,12 @@ def test_default_settings_disable_everything_and_scan_warns(store, caplog):
     candidates, trades = scan(default, lookback=5, update=False, symbols=["S8", "S12"], store=daily)
     assert candidates.empty and trades.empty
     assert "Every setup is disabled" in caplog.text
+
+
+def test_tick_away_rounds_away_from_the_bar():
+    from pa_scanner.scanner import tick_away
+    assert tick_away(204.0137, -1) == 204.0       # long stop goes down
+    assert tick_away(79.9612, +1) == 80.0         # long entry goes up
+    assert tick_away(144.68, +1) == 144.70        # short stop goes up
+    assert tick_away(150.95, +1) == 150.95        # already on the tick
+    assert tick_away(150.95, -1) == 150.95

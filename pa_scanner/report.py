@@ -1,10 +1,10 @@
 """Scan output: CSVs and one self-contained HTML report with plotly charts.
 
-output/<YYYY-MM-DD>/
-    candidates.csv      today's setups, ranked
+Both are optional (scan --csv / --html) and go to output/<YYYY-MM-DD>/:
+    candidates.csv      today's setups, ranked                    (write_csvs)
     trades.csv          every historical trade behind the statistics
     setup_stats.csv     per-setup backtest summary across the universe
-    report.html         sortable candidate table, one chart per candidate,
+    report.html         sortable candidate table, one chart per candidate,  (write_html)
                         and the per-setup summary (plotly.js embedded, works offline)
 """
 
@@ -24,11 +24,12 @@ from pa_scanner.engine.bars import prepare
 OUTPUT_ROOT = PROJECT_ROOT / "output"
 CHART_BARS = 120
 WEEKENDS = [dict(bounds=["sat", "mon"])]
-COLORS = {"entry": "#1f77b4", "stop": "#d62728", "target": "#2ca02c", "ema": "#ff7f0e"}
+COLORS = {"entry": "#1f77b4", "stop": "#d62728", "T1": "#66bb6a", "T2": "#2ca02c", "T3": "#1b5e20",
+          "ema": "#ff7f0e"}
 
 TABLE_COLUMNS = [
-    "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
-    "risk_pct", "trend", "always_in", "stock_trades", "stock_win_rate", "stock_avg_r",
+    "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "t1", "t2", "t3",
+    "t3_basis", "risk_pct", "trend", "always_in", "stock_trades", "stock_win_rate", "stock_avg_r",
     "universe_trades", "universe_win_rate", "universe_avg_r", "score", "qty",
 ]
 
@@ -48,7 +49,7 @@ def _fmt(value, spec: str, fallback: str = "-") -> str:
 
 
 def candidate_chart(df: pd.DataFrame, row: pd.Series, bars: int = CHART_BARS) -> go.Figure:
-    """Last ``bars`` bars, 20 EMA, the signal bar shaded, entry/stop/target lines."""
+    """Last ``bars`` bars, 20 EMA, the signal bar shaded, entry/stop/T1/T2/T3 lines."""
     ema = prepare(df)["ema"]
     view = df.iloc[-bars:]
     fig = go.Figure([_candles(view, row["symbol"])])
@@ -57,7 +58,9 @@ def candidate_chart(df: pd.DataFrame, row: pd.Series, bars: int = CHART_BARS) ->
     signal_day = pd.Timestamp(row["signal_date"])
     fig.add_vrect(x0=signal_day - pd.Timedelta(hours=12), x1=signal_day + pd.Timedelta(hours=12),
                   fillcolor="gold", opacity=0.35, line_width=0, layer="below")
-    for label, column in (("entry", "entry_stop"), ("stop", "stop_loss"), ("target", "target")):
+    lines = [("entry", "entry_stop"), ("stop", "stop_loss")]
+    lines += [(t.upper(), t) for t in ("t1", "t2", "t3") if t in row.index] or [("T2", "target")]
+    for label, column in lines:
         fig.add_hline(y=row[column], line=dict(color=COLORS[label], dash="dash", width=1.2),
                       annotation_text=f"{label} {row[column]:,.2f}", annotation_position="right")
     title = (
@@ -178,7 +181,23 @@ def html_table(frame: pd.DataFrame, columns: list[str], index: bool = False, lin
     return f'<table class="sortable"><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table>'
 
 
-def write_report(
+def _stats(trades: pd.DataFrame) -> pd.DataFrame:
+    closed = trades[trades["exit_reason"] != "open"] if not trades.empty else trades
+    return summarize(closed) if not closed.empty else pd.DataFrame()
+
+
+def write_csvs(candidates: pd.DataFrame, trades: pd.DataFrame, session: str,
+               out_root: str | Path = OUTPUT_ROOT) -> Path:
+    """Write output/<session>/{candidates,trades,setup_stats}.csv; returns the folder."""
+    folder = Path(out_root) / session
+    folder.mkdir(parents=True, exist_ok=True)
+    candidates.to_csv(folder / "candidates.csv", index=False)
+    trades.to_csv(folder / "trades.csv", index=False)
+    _stats(trades).to_csv(folder / "setup_stats.csv")
+    return folder
+
+
+def write_html(
     candidates: pd.DataFrame,
     trades: pd.DataFrame,
     load_frame,
@@ -187,19 +206,13 @@ def write_report(
     out_root: str | Path = OUTPUT_ROOT,
     max_charts: int = 100,
 ) -> Path:
-    """Write output/<session>/{candidates,trades,setup_stats}.csv and report.html.
+    """Write output/<session>/report.html; returns its path.
 
     ``load_frame(symbol)`` returns the symbol's OHLC contract frame.
-    Returns the path of report.html.
     """
     folder = Path(out_root) / session
     folder.mkdir(parents=True, exist_ok=True)
-    candidates.to_csv(folder / "candidates.csv", index=False)
-    trades.to_csv(folder / "trades.csv", index=False)
-    closed = trades[trades["exit_reason"] != "open"] if not trades.empty else trades
-    stats = summarize(closed) if not closed.empty else pd.DataFrame()
-    stats.to_csv(folder / "setup_stats.csv")
-
+    stats = _stats(trades)
     charts = []
     for i, row in candidates.head(max_charts).iterrows():
         try:
@@ -230,3 +243,10 @@ Statistics come from a conservative daily-bar backtest of each setup's past sign
     path = folder / "report.html"
     path.write_text(page, encoding="utf-8")
     return path
+
+
+def write_report(candidates, trades, load_frame, session, title="Price Action Scanner",
+                 out_root=OUTPUT_ROOT, max_charts=100) -> Path:
+    """Both the CSVs and report.html; returns the path of report.html."""
+    write_csvs(candidates, trades, session, out_root)
+    return write_html(candidates, trades, load_frame, session, title, out_root, max_charts)

@@ -2,8 +2,9 @@
 
 Scans NSE stocks every evening for Al Brooks style price action setups on
 daily bars, ranks them by how each setup has actually performed (on that
-stock and across the universe) in a conservative backtest, and writes a CSV
-plus an HTML report with a chart per candidate.
+stock and across the universe) in a conservative backtest, and prints
+everything needed to place the orders in the terminal: entry, stop loss and
+three targets per stock. CSV and HTML files are optional.
 
 This is a research tool, not investment advice.
 
@@ -58,9 +59,9 @@ index → "Index Constituent").
 
 ## Commands
 
-    python -m pa_scanner                                  # scan with config.toml settings
-    python -m pa_scanner scan --universe nifty50 --open   # scan, open the HTML report
-    python -m pa_scanner scan --capital 1000000 --lookback 3 --target-r 1.5
+    python -m pa_scanner                                  # scan, print to the terminal
+    python -m pa_scanner scan --universe nifty500 --capital 1000000
+    python -m pa_scanner scan --csv --html --open         # also write files, open the report
     python -m pa_scanner backtest --universe nifty500     # all-history stats per setup
     python -m pa_scanner chart RELIANCE --open            # every past signal on one chart
 
@@ -73,11 +74,40 @@ Options shared by all commands:
 - `--config` another `config.toml`; `--out` another output folder.
 
 `scan` options: `--universe`, `--lookback N` (signals from the last N bars),
-`--capital` and `--risk-pct` (adds a share quantity risking that % per
-trade), `--top`, `--open`.
+`--capital` and `--risk-pct` (default 1; adds QTY = capital × risk% / risk
+per share), `--top N` (rows per side, default 20), `--no-color` (also off
+when `NO_COLOR` is set or output is piped), `-v` (progress logging),
+`--csv`, `--html`, `--open`.
 
-Output goes to `output/<date>/`: `candidates.csv`, `trades.csv`,
-`setup_stats.csv` and `report.html` (one self-contained file).
+### What `scan` prints
+
+A header (data date, universe, stocks scanned, setups found, disabled
+setups), then a green **BULLISH (buy stop)** and a red **BEARISH (sell stop)**
+table sorted by score:
+
+    #  STOCK  SETUP  CLOSE  ENTRY  STOP LOSS  T1  T2  T3 (basis)  RISK%  WIN%  EDGE  [QTY]
+
+and one sentence per stock, e.g.
+
+    RELIANCE  BULLISH  High 2 buy: buy above 2,915.05, stop loss 2,860.95, T1 2,969.15,
+    T2 3,023.25, T3 3,120.00 (MM leg). Valid for the next session only.
+
+- T1 = entry ± 1R, T2 = entry ± 2R (R = entry − stop loss).
+- T3: trend pullbacks use a measured move ("MM leg": the last leg's
+  size added to the pullback extreme); wedges use the start of the wedge and
+  failed breakouts the other side of the range (the extreme of the 20 bars
+  before the signal). If that is not beyond T2, T3 = 3R. See
+  `pa_scanner/engine/targets.py`.
+- WIN% and EDGE (average R after costs) are the stock's own backtest when
+  it has at least 10 trades of that setup, otherwise the whole universe,
+  marked `*`.
+- Prices use Indian grouping (12,34,567.89) and are rounded to the 0.05 tick.
+
+### Files (only when asked)
+
+`--csv` writes `output/<date>/candidates.csv`, `trades.csv` and
+`setup_stats.csv`; `--html` (or `--open`) writes `output/<date>/report.html`
+(one self-contained file with a chart per candidate).
 `backtest` writes `output/backtest_<date>.csv`; `chart` writes
 `output/chart_<SYMBOL>_<date>.html`.
 
@@ -121,7 +151,8 @@ stop, the entry bar only counts the target if it closed beyond it, and
 ## Layout
 
 - `pa_scanner/data/`: Yahoo and NSE downloads, local history store, NSE calendar, universes
-- `pa_scanner/engine/`: bar features, setups, backtest
+- `pa_scanner/engine/`: bar features, setups, targets, backtest
 - `pa_scanner/scanner.py`: daily scan and ranking
-- `pa_scanner/report.py`: CSV and HTML output
+- `pa_scanner/terminal.py`: the terminal output
+- `pa_scanner/report.py`: optional CSV and HTML output
 - `pa_scanner/cli.py`: the commands above
