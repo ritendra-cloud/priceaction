@@ -42,7 +42,7 @@ def project(tmp_path, monkeypatch):
         walk(400, i).to_parquet(root / f"{sym}.NS.parquet")
     config = tmp_path / "config.toml"
     config.write_text(f'store_root = "{tmp_path / "hist"}"\nmin_bars = 100\nmin_price = 10\n'
-                      'min_avg_turnover_cr = 1\n')
+                      'min_avg_turnover_cr = 1\ndisabled_setups = []\n')
     monkeypatch.setattr(scanner_mod, "load_universe", lambda name: list(SYMBOLS))
     monkeypatch.setattr(cli, "load_universe", lambda name: list(SYMBOLS))
     return tmp_path, config
@@ -101,3 +101,12 @@ def test_report_without_candidates(tmp_path):
     trades = pd.DataFrame(columns=["setup", "r", "pct", "bars", "exit_reason"])
     path = write_report(empty, trades, lambda s: None, "2026-12-04", out_root=tmp_path)
     assert "No candidates today" in path.read_text()
+
+
+def test_backtest_tests_disabled_setups_too(project, tmp_path):
+    tmp, config = project
+    config.write_text(config.read_text().replace("disabled_setups = []", 'disabled_setups = ["wedge_top"]'))
+    path = cli.main(["backtest", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out2")])
+    stats = pd.read_csv(path, index_col=0)
+    assert stats.loc["wedge_top", "status"] == "disabled"
+    assert stats.loc["h2_bull", "status"] == "enabled"

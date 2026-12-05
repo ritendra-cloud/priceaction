@@ -29,7 +29,7 @@ from pa_scanner.data.store import DailyStore
 from pa_scanner.data.universe import load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
-from pa_scanner.engine.setups import find_signals
+from pa_scanner.engine.setups import SETUPS, find_signals
 
 LOGGER = logging.getLogger(__name__)
 
@@ -142,6 +142,12 @@ def scan(
     """
     settings = settings or load_settings()
     started = time.monotonic()
+    enabled = [name for name in SETUPS if name not in set(settings.disabled_setups)]
+    if not enabled:
+        LOGGER.warning(
+            "Every setup is disabled (Settings.disabled_setups, see output/validation.md): "
+            "the scan will return no candidates. Set disabled_setups = [] in config.toml to scan anyway."
+        )
     store = store or DailyStore(root=settings.store_root, history_start=settings.history_start)
     symbols = symbols if symbols is not None else load_universe(settings.universe)
     if update:

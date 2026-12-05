@@ -27,7 +27,8 @@ def walk(n=400, seed=0, base=100.0, volume=1e6, start="2024-01-01") -> pd.DataFr
 
 
 def settings(**kw) -> Settings:
-    base = dict(min_bars=100, min_price=10, min_avg_turnover_cr=1, target_r=2.0, max_hold=20, cost_pct=0.1)
+    base = dict(min_bars=100, min_price=10, min_avg_turnover_cr=1, target_r=2.0, max_hold=20, cost_pct=0.1,
+                disabled_setups=[])
     base.update(kw)
     return Settings(**base)
 
@@ -145,3 +146,12 @@ def test_scan_lookback_1_only_last_bar(store):
     candidates, _ = scan(settings(), lookback=1, update=False, symbols=[f"S{i}" for i in range(30)], store=daily)
     for row in candidates.itertuples():
         assert pd.Timestamp(row.signal_date) == frames[row.symbol].index[-1]
+
+
+def test_default_settings_disable_everything_and_scan_warns(store, caplog):
+    daily, _ = store
+    default = settings()
+    default.disabled_setups = Settings().disabled_setups          # the validated default
+    candidates, trades = scan(default, lookback=5, update=False, symbols=["S8", "S12"], store=daily)
+    assert candidates.empty and trades.empty
+    assert "Every setup is disabled" in caplog.text

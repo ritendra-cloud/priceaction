@@ -20,6 +20,15 @@ from pa_scanner import PROJECT_ROOT
 
 CONFIG_FILE = PROJECT_ROOT / "config.toml"
 
+# Setups that failed the walk-forward check (python -m pa_scanner.validate,
+# Nifty 500, in-sample 2017-2021, out-of-sample 2022-2026, target 2R).
+# See output/validation.md. None passed, so every setup is disabled; set
+# disabled_setups = [] in config.toml to scan them anyway.
+VALIDATION_DISABLED = [
+    "h2_bull", "l2_bear", "h1_strong", "l1_strong", "wedge_bottom", "wedge_top",
+    "db_bull_flag", "dt_bear_flag", "failed_bo_long", "failed_bo_short", "ma_gap_bull", "ma_gap_bear",
+]
+
 
 @dataclass
 class Settings:
@@ -33,7 +42,7 @@ class Settings:
     min_bars: int = 250                   # history needed before a symbol is scanned
     min_price: float = 50                 # rupees
     min_avg_turnover_cr: float = 5        # average daily turnover, crore rupees
-    disabled_setups: list[str] = field(default_factory=list)
+    disabled_setups: list[str] = field(default_factory=lambda: list(VALIDATION_DISABLED))
 
     @classmethod
     def from_toml(cls, path: str | Path = CONFIG_FILE) -> "Settings":

@@ -5,9 +5,13 @@ daily bars, ranks them by how each setup has actually performed (on that
 stock and across the universe) in a conservative backtest, and writes a CSV
 plus an HTML report with a chart per candidate.
 
-This is a research tool, not investment advice. The backtest shows that most
-setups are close to break-even after costs; read the statistics before
-trading anything.
+This is a research tool, not investment advice.
+
+**Status (2026-12-05): no setup passed the walk-forward check**
+(`output/validation.md`), so all 12 are disabled by default and `scan` returns
+no candidates. `backtest` and `chart` still test every setup. Put
+`disabled_setups = []` in `config.toml` to scan them anyway, and re-check with
+`python -m pa_scanner.validate` after changing any rule.
 
 ## Install
 
@@ -86,7 +90,7 @@ Output goes to `output/<date>/`: `candidates.csv`, `trades.csv`,
     min_bars = 250          # history needed before a stock is scanned
     min_price = 50          # rupees
     min_avg_turnover_cr = 5 # 20-day average turnover, crore rupees
-    disabled_setups = []    # e.g. ["wedge_top", "ma_gap_bear"]
+    disabled_setups = []    # scan these setups anyway (see below)
 
 ## The setups
 

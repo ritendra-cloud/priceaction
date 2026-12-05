@@ -2,6 +2,7 @@
 __pycache__/
 .pytest_cache/
 /data/
-output/
+output/*
+!output/validation.md
 *.parquet
 .env

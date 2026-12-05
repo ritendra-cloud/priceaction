@@ -94,14 +94,17 @@ def cmd_scan(args) -> Path:
 # ---- backtest -------------------------------------------------------------------------------
 
 def backtest_universe(settings: Settings, symbols: list[str], store: DailyStore) -> pd.DataFrame:
-    """Simulate every signal of every symbol with at least min_bars bars."""
+    """Simulate every signal of every symbol with at least min_bars bars.
+
+    All setups are tested, including disabled ones: this is the research view.
+    """
     frames = []
     for count, symbol in enumerate(symbols, 1):
         try:
             df = store.load(symbol)
             if len(df) < settings.min_bars:
                 continue
-            signals = find_signals(df, tick=settings.tick, disabled=settings.disabled_setups)
+            signals = find_signals(df, tick=settings.tick)
             trades = simulate(df, signals, target_r=settings.target_r, max_hold=settings.max_hold,
                               cost_pct=settings.cost_pct)
             if not trades.empty:
@@ -123,6 +126,9 @@ def cmd_backtest(args) -> Path:
     trades = backtest_universe(settings, symbols, store)
     closed = trades[trades["exit_reason"] != "open"]
     stats = summarize(closed).sort_values("avg_r", ascending=False)
+    disabled = set(settings.disabled_setups)
+    stats["status"] = ["" if name == "ALL" else "disabled" if name in disabled else "enabled"
+                       for name in stats.index]
     session = latest_completed_session(store.clock()).isoformat()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -132,6 +138,8 @@ def cmd_backtest(args) -> Path:
     print(f"\n{settings.universe}: {len(closed)} closed trades, {trades['symbol'].nunique()} symbols, "
           f"target {settings.target_r}R, max hold {settings.max_hold}, cost {settings.cost_pct}%")
     print(stats.round(3).to_string())
+    if disabled:
+        print(f"Disabled for scanning (Settings.disabled_setups): {', '.join(sorted(disabled))}")
     print(f"\nSaved: {path}")
     return path
 
@@ -144,7 +152,7 @@ def cmd_chart(args) -> Path:
     symbol = args.symbol.upper()
     _refresh(store, [symbol], args.provider)
     df = store.load(symbol)
-    signals = find_signals(df, tick=settings.tick, disabled=settings.disabled_setups)
+    signals = find_signals(df, tick=settings.tick)   # every setup, disabled ones included
     trades = simulate(df, signals, target_r=settings.target_r, max_hold=settings.max_hold,
                       cost_pct=settings.cost_pct)
     fig = history_chart(df, signals, trades, symbol)
