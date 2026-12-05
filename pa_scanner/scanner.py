@@ -26,7 +26,7 @@ import pandas as pd
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import DailyStore
-from pa_scanner.data.universe import load_universe
+from pa_scanner.data.universe import listing_dates, load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
 from pa_scanner.engine.setups import SETUPS, find_signals
@@ -82,18 +82,26 @@ def blend_score(stock_trades: int, stock_avg_r: float, universe_avg_r: float) ->
     return w * stock + (1 - w) * universe_avg_r
 
 
-def skip_reason(df: pd.DataFrame, settings: Settings, session) -> str | None:
-    """Why a symbol is not scanned, or None."""
+def skip_check(df: pd.DataFrame, settings: Settings, session) -> tuple[str, float, str] | None:
+    """(reason, failing value, readable value) when a symbol is not scanned, else None."""
     if len(df) < settings.min_bars:
-        return "too_few_bars"
+        return "too_few_bars", float(len(df)), f"history {len(df):,} bars"
     if df.index[-1].date() < session:
-        return "stale"
+        return "stale", float((session - df.index[-1].date()).days), f"last bar {df.index[-1].date()}"
     if df["close"].iloc[-1] < settings.min_price:
-        return "low_price"
+        price = float(df["close"].iloc[-1])
+        return "low_price", price, f"price {price:,.2f}"
     turnover = (df["close"] * df["volume"]).tail(TURNOVER_DAYS).mean() / CRORE
     if not turnover >= settings.min_avg_turnover_cr:
-        return "low_turnover"
+        value = 0.0 if pd.isna(turnover) else float(turnover)
+        return "low_turnover", value, f"turnover {value:,.2f} cr"
     return None
+
+
+def skip_reason(df: pd.DataFrame, settings: Settings, session) -> str | None:
+    """Why a symbol is not scanned, or None."""
+    check = skip_check(df, settings, session)
+    return check[0] if check else None
 
 
 def open_candidates(prepared: pd.DataFrame, signals: pd.DataFrame, lookback: int = 1) -> pd.DataFrame:
@@ -196,21 +204,28 @@ def scan(
     report = reporter or Reporter.silent()
     session = latest_completed_session(store.clock())
     day = f"{session:%a} {session.day} {session:%b %Y}"
+    try:
+        listing = listing_dates()
+    except Exception as exc:                 # listing dates only refine the completeness check
+        LOGGER.debug("No listing dates: %s", exc)
+        listing = {}
     provider = "offline" if not update else ("nse" if patch_nse else "yahoo")
     update_counts: dict[str, int] = {}
 
     # [1/4] + [2/4]: bring the store up to date
     if update:
         report.start(1, "Checking data store")
-        plan = store.plan(symbols, refresh=refresh)
+        plan = store.plan(symbols, refresh=refresh, listing_dates=listing)
         report.end(f"{len(plan.tickers):,} symbols, {len(plan.cached):,} already up to date for {day}"
+                   + (f", {len(plan.backfill):,} to backfill (history starts too late)" if plan.backfill else "")
                    + (" (--refresh: downloading again)" if refresh else ""))
         report.phase(2, f"Downloading {plan.todo:,} symbols")
         with report.bar(len(plan.tickers), "Downloading") as bar:
             summary = store.update(symbols, progress=bar, plan=plan)
         update_counts = {"downloaded": summary["updated"] + summary["full_downloads"]
                          + len([t for t in summary["rebuilt_after_break"] if t not in summary["failed"]]),
-                         "cached": summary["cached"], "failed": len(summary["failed"]),
+                         "cached": summary["cached"], "backfilled": len(summary["backfilled"]),
+                         "failed": len(summary["failed"]),
                          "skipped": len(summary["skipped"])}
         if patch_nse:
             patched = store.patch_latest_from_nse_eod(symbols)
@@ -228,6 +243,7 @@ def scan(
     found: dict[str, pd.DataFrame] = {}
     skipped: dict[str, int] = {}
     last_dates: list = []                 # last stored date of every symbol with a file
+    skipped_rows: list[dict] = []         # symbol, reason, value, detail (for --show-skipped)
     total = len(symbols)
     report.phase(3, "Scanning setups")
     with report.bar(total, "Scanning") as bar:
@@ -237,9 +253,14 @@ def scan(
                 df = store.load(symbol)
                 if len(df):
                     last_dates.append(df.index[-1].date())
-                reason = skip_reason(df, settings, session)
-                if reason:
+                check = skip_check(df, settings, session)
+                if check:
+                    reason, value, detail = check
                     skipped[reason] = skipped.get(reason, 0) + 1
+                    listed = listing.get(store.ticker(symbol))
+                    if reason == "too_few_bars" and listed:
+                        detail += f", listed {listed}"
+                    skipped_rows.append(dict(symbol=symbol, reason=reason, value=value, detail=detail))
                     status = "skipped"
                 else:
                     prepared = prepare(df)
@@ -249,10 +270,13 @@ def scan(
                     candidate_rows += _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
             except FileNotFoundError:
                 skipped["no_data"] = skipped.get("no_data", 0) + 1
+                skipped_rows.append(dict(symbol=symbol, reason="no_data", value=None, detail="no stored file"))
                 status = "skipped"
             except Exception as exc:  # one bad symbol must not stop the scan
                 LOGGER.debug("%s failed: %s", symbol, exc)
                 skipped["error"] = skipped.get("error", 0) + 1
+                skipped_rows.append(dict(symbol=symbol, reason="error", value=None,
+                                         detail=f"{type(exc).__name__}: {exc}"[:120]))
                 status = "failed"
             bar.advance(1, status)
 
@@ -289,6 +313,10 @@ def scan(
     candidates.attrs["disabled_source"] = settings.disabled_source
     candidates.attrs["target_r"] = settings.target_r
     candidates.attrs["provider"] = provider
+    candidates.attrs["skipped_rows"] = skipped_rows
+    candidates.attrs["filters"] = {"min_price": settings.min_price,
+                                   "min_turnover_cr": settings.min_avg_turnover_cr,
+                                   "min_bars": settings.min_bars}
     candidates.attrs["update"] = update_counts
     candidates.attrs["sources"] = store.sources(symbols)
     candidates.attrs["with_data"] = len(last_dates)

@@ -176,3 +176,17 @@ def test_position_cap():
     assert sized(1_000_000, 100.0, 103.0, 1.0, 20) == (2000, True)       # short: 3,333 by risk, capped
     assert sized(1_000_000, 100.0, 95.0, 1.0, 20) == (2000, False)       # exactly the cap: not capped
     assert position_size(1_000_000, 105.0, 100.0, max_position_pct=20) == 1904
+
+
+def test_skip_check_values():
+    from pa_scanner.scanner import skip_check
+    import datetime as dt
+    s = settings(min_bars=10, min_price=50, min_avg_turnover_cr=5)
+    idx = pd.bdate_range("2026-11-02", periods=20, name="date")
+    df = pd.DataFrame({"open": 40.0, "high": 41.0, "low": 39.0, "close": 40.0, "volume": 1e5}, index=idx)
+    last = idx[-1].date()
+    assert skip_check(df, s, last) == ("low_price", 40.0, "price 40.00")
+    df["close"] = 100.0                                                 # 100 x 1e5 = 1 crore
+    assert skip_check(df, s, last) == ("low_turnover", 1.0, "turnover 1.00 cr")
+    assert skip_check(df.iloc[:5], s, idx[4].date())[2] == "history 5 bars"
+    assert skip_check(df, s, last + dt.timedelta(days=3))[0] == "stale"

@@ -159,3 +159,18 @@ def test_qty_capped_colours_and_top():
     assert ["CONFLUENCE", "N", "WIN%", "EDGE", "QTY"] == [w for w in header.replace("\033[32m", "")
                                                          .replace("\033[0m", "").split()
                                                          if w in {"CONFLUENCE", "N", "WIN%", "EDGE", "QTY"}]
+
+
+def test_filters_line_and_skipped_listing():
+    from pa_scanner.terminal import render_skipped
+    df = frame([])
+    df.attrs["filters"] = {"min_price": 50.0, "min_turnover_cr": 5.0, "min_bars": 250}
+    assert "Filters       : price >= 50, 20d turnover >= 5 cr, history >= 250 bars" in render(df, "x", color=False)
+    rows = [dict(symbol=f"T{i}", reason="low_turnover", value=i / 10, detail=f"turnover {i / 10:.1f} cr")
+            for i in range(35)]
+    rows.append(dict(symbol="NEW.NS", reason="too_few_bars", value=57.0, detail="history 57 bars, listed 2026-09-10"))
+    text = render_skipped(rows, limit=30, csv_path="output/skipped_2026-12-04.csv")
+    assert text.startswith("SKIPPED: 36 symbols (full list: output/skipped_2026-12-04.csv)")
+    assert "Short history: 1\n  NEW  history 57 bars, listed 2026-09-10" in text
+    assert "Low turnover: 35\n  T34  turnover 3.4 cr" in text            # closest to passing first
+    assert "  +5 more" in text and "T4 " not in text

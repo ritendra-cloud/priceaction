@@ -200,8 +200,9 @@ def _data_lines(attrs: dict, session: dt.date, color: bool) -> list[str]:
         lines.append(_paint(f"OFFLINE: no downloads, using stored data as of {_day(attrs.get('data_as_of'))}",
                             YELLOW, color))
     elif provider:
-        detail = ", ".join(f"{fmt_inr(counts[k], 0)} {k}" for k in ("downloaded", "cached", "failed", "skipped")
-                           if k in counts)
+        detail = ", ".join(f"{fmt_inr(counts[k], 0)} {k}"
+                           for k in ("downloaded", "cached", "backfilled", "failed", "skipped")
+                           if k in counts and (counts[k] or k != "backfilled"))
         if provider == "nse":
             detail += f", NSE bhavcopy filled {fmt_inr(counts.get('nse_patched', 0), 0)}"
         lines.append(f"Provider      : {provider}" + (f" ({detail})" if detail else ""))
@@ -215,6 +216,48 @@ def _data_lines(attrs: dict, session: dt.date, color: bool) -> list[str]:
                             f"({stale / with_data:.1%}) end before {session:%a} {session.day} {session:%b %Y} "
                             "(not updated, suspended or delisted)", YELLOW, color))
     return lines
+
+
+def _num(value: float) -> str:
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _filter_line(attrs: dict) -> list[str]:
+    f = attrs.get("filters")
+    if not f:
+        return []
+    return [f"Filters       : price >= {_num(f['min_price'])}, 20d turnover >= {_num(f['min_turnover_cr'])} cr, "
+            f"history >= {f['min_bars']:,} bars"]
+
+
+SKIP_ORDER = ("too_few_bars", "low_turnover", "low_price", "stale", "no_data", "error")
+SKIP_TITLES = {
+    "too_few_bars": "Short history", "low_turnover": "Low turnover", "low_price": "Low price",
+    "stale": "No recent data", "no_data": "No data", "error": "Errors",
+}
+
+
+def render_skipped(rows: list[dict], limit: int = 30, csv_path=None) -> str:
+    """Skipped symbols grouped by reason with the failing value, at most ``limit`` per reason.
+    Within a reason the ones closest to passing come first."""
+    if not rows:
+        return "SKIPPED: none"
+    frame = pd.DataFrame(rows)
+    out = [f"SKIPPED: {len(frame):,} symbols" + (f" (full list: {csv_path})" if csv_path else "")]
+    reasons = [r for r in SKIP_ORDER if r in set(frame.reason)] + sorted(set(frame.reason) - set(SKIP_ORDER))
+    for reason in reasons:
+        group = frame[frame.reason == reason]
+        if reason in ("too_few_bars", "low_turnover", "low_price"):
+            group = group.sort_values("value", ascending=False, kind="stable")
+        else:
+            group = group.sort_values("symbol", kind="stable")
+        out += ["", f"{SKIP_TITLES.get(reason, reason)}: {len(group):,}"]
+        shown = group.head(limit)
+        width = max(len(stock(s)) for s in shown.symbol)
+        out += [f"  {stock(r.symbol):<{width}}  {r.detail}" for r in shown.itertuples()]
+        if len(group) > limit:
+            out.append(f"  +{len(group) - limit:,} more")
+    return "\n".join(out)
 
 
 def _disabled_text(disabled: list[str], source: str | None) -> str:
@@ -256,6 +299,7 @@ def render(
         _paint("PRICE ACTION SCANNER  (NSE daily bars, Al Brooks setups)", BOLD, color),
         f"Data as of    : {session:%a} {session.day} {session:%b %Y} (last completed session)",
         *_data_lines(attrs, session, color),
+        *_filter_line(attrs),
         f"Universe      : {universe}, {_count(attrs.get('scanned'))} of {_count(attrs.get('universe_size'))} stocks scanned"
         + (f" (skipped: {skip_text})" if skip_text else ""),
         f"Setups found  : {len(rows)} ({len(sides['BUY'])} bullish, {len(sides['SELL'])} bearish)"

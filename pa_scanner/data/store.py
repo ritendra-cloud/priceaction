@@ -32,7 +32,7 @@ from typing import Callable, Iterable
 import pandas as pd
 
 from pa_scanner import PROJECT_ROOT
-from pa_scanner.data.calendar import IST, latest_completed_session, previous_nse_session
+from pa_scanner.data.calendar import IST, is_nse_session, latest_completed_session, previous_nse_session
 from pa_scanner.data.history import atomic_parquet, validate
 from pa_scanner.data.ohlc import normalize_ohlc
 from pa_scanner.data.symbols import normalize_market_symbol, resolve_symbol_identity
@@ -44,23 +44,26 @@ REFETCH_ROWS = 5            # re-download the last 5 stored days to pick up corr
 BREAK_THRESHOLD = 0.02      # stored vs fresh close differs by >2% => new split/bonus
 PATCH_FILE = "nse_eod_patches.json"
 META_FILE = "data_store_meta.json"
+LISTING_GRACE_SESSIONS = 5  # a file may start up to 5 sessions after the listing date
 LEGACY = "legacy"
 
 
 @dataclass
 class UpdatePlan:
-    """Result of DailyStore.plan: which tickers are cached, incremental or full."""
+    """Result of DailyStore.plan: which tickers are cached, incremental, full
+    (no file) or backfill (file starts too late: re-download from history_start)."""
     session: dt.date
     tickers: list[str]
     cached: list[str] = field(default_factory=list)
     full: list[str] = field(default_factory=list)
+    backfill: list[str] = field(default_factory=list)
     incremental: dict[dt.date, list[str]] = field(default_factory=lambda: defaultdict(list))
     stored: dict[str, pd.DataFrame] = field(default_factory=dict)
 
     @property
     def todo(self) -> int:
         """Tickers to download."""
-        return len(self.full) + sum(len(group) for group in self.incremental.values())
+        return len(self.full) + len(self.backfill) + sum(len(group) for group in self.incremental.values())
 
 
 class _NoProgress:
@@ -137,13 +140,18 @@ class DailyStore:
         tmp.write_text(json.dumps(dict(sorted(meta.items())), indent=1) + "\n", encoding="utf-8")
         tmp.replace(path)
 
-    def _record(self, meta: dict, ticker: str, source: str, frame: pd.DataFrame, rows_added: int) -> None:
+    def _record(self, meta: dict, ticker: str, source: str, frame: pd.DataFrame, rows_added: int,
+                full_from: str | None = None) -> None:
+        """``full_from``: this save was a full download from that date (kept on later saves)."""
+        previous = meta.get(ticker, {}).get("full_history_from")
         meta[ticker] = {
             "source": source,
             "last_downloaded_at": dt.datetime.now(IST).isoformat(timespec="seconds"),
             "last_bar_date": frame.index.max().date().isoformat(),
             "rows_added": int(rows_added),
         }
+        if full_from or previous:
+            meta[ticker]["full_history_from"] = str(full_from or previous)
 
     def sources(self, symbols: Iterable[str]) -> dict[str, int]:
         """Stored files by source of their last save: {"yahoo": n, "nse_eod": n, "legacy": n}."""
@@ -176,17 +184,54 @@ class DailyStore:
     def _completed(self, frame: pd.DataFrame, session: dt.date) -> pd.DataFrame:
         return frame.loc[frame.index.date <= session]
 
-    def plan(self, symbols: Iterable[str], refresh: bool = False) -> "UpdatePlan":
-        """What update() would download. A file whose last date is already the
-        latest completed session is "cached" and not downloaded (unless refresh)."""
+    @staticmethod
+    def _plus_sessions(day: dt.date, sessions: int = LISTING_GRACE_SESSIONS) -> dt.date:
+        counted = 0
+        while counted < sessions:
+            day += dt.timedelta(days=1)
+            counted += is_nse_session(day)
+        return day
+
+    def required_first(self, listed: dt.date | None) -> dt.date:
+        """Latest acceptable first stored date: max(history_start, listing date), each
+        plus 5 sessions of grace. The grace on history_start matters: 2017-01-01 is a
+        Sunday, so the first real bar is 2 Jan (and the calendar lists 2026 holidays only)."""
+        start = self._plus_sessions(dt.date.fromisoformat(str(self.history_start)))
+        return start if listed is None else max(start, self._plus_sessions(listed))
+
+    def is_complete_start(self, ticker: str, first: dt.date, listed: dt.date | None,
+                          meta: dict | None = None) -> bool:
+        """The file reaches back far enough, or a full download from history_start
+        already gave all the history Yahoo has (``full_history_from`` in the meta)."""
+        if first <= self.required_first(listed):
+            return True
+        full_from = (meta or {}).get(ticker, {}).get("full_history_from")
+        return bool(full_from) and dt.date.fromisoformat(full_from) <= dt.date.fromisoformat(str(self.history_start))
+
+    def plan(self, symbols: Iterable[str], refresh: bool = False,
+             listing_dates: dict[str, dt.date] | None = None) -> "UpdatePlan":
+        """What update() would download.
+
+        A file is complete only if its last date is the latest completed session
+        AND its first date is no later than max(history_start, listing date + 5
+        sessions) (see is_complete_start). Complete files are "cached" and not
+        downloaded (unless refresh). Files that start too late are re-downloaded
+        in full ("backfill"), whatever their last date. ``listing_dates`` maps
+        ticker (e.g. "ABC.NS") to its NSE listing date; unknown = history_start.
+        """
         session = latest_completed_session(self.clock())
         patches = self._load_patches()
+        meta = self.load_meta()
+        listing_dates = listing_dates or {}
         plan = UpdatePlan(session=session, tickers=list(dict.fromkeys(
             self.ticker(s) for s in symbols if str(s).strip())))
         for ticker in plan.tickers:
             old = self._read_raw(ticker)
             if old is None:
                 plan.full.append(ticker)
+                continue
+            if not self.is_complete_start(ticker, old.index.min().date(), listing_dates.get(ticker), meta):
+                plan.backfill.append(ticker)
                 continue
             if not refresh and old.index.max().date() >= session and ticker not in patches:
                 plan.cached.append(ticker)
@@ -205,7 +250,8 @@ class DailyStore:
                          reasons={t: "No Yahoo data" for t in tickers if t not in results})
 
     def update(self, symbols: Iterable[str], progress=None, refresh: bool = False,
-               plan: "UpdatePlan | None" = None) -> dict:
+               plan: "UpdatePlan | None" = None,
+               listing_dates: dict[str, dt.date] | None = None) -> dict:
         """Bring each symbol's file up to the latest completed session.
 
         Existing files: download from the 5th-last stored date onward and
@@ -221,7 +267,7 @@ class DailyStore:
         update keeps what it already downloaded.
         """
         started = time.monotonic()
-        plan = plan or self.plan(symbols, refresh=refresh)
+        plan = plan or self.plan(symbols, refresh=refresh, listing_dates=listing_dates)
         session = plan.session
         patches = self._load_patches()
         meta = self.load_meta()
@@ -235,6 +281,7 @@ class DailyStore:
         updated: list[str] = []
         rebuilt: list[str] = []
         downloaded_full: list[str] = []
+        backfilled: list[str] = []
         failed: dict[str, str] = {}
         skipped: dict[str, str] = {}
 
@@ -286,7 +333,8 @@ class DailyStore:
 
             if rebuilt:
                 LOGGER.info("Re-downloading %d symbols after adjustment breaks", len(rebuilt))
-            whole = plan.full + rebuilt
+            whole = plan.full + plan.backfill + rebuilt
+            backfill = set(plan.backfill)
             if whole:
                 for part in self._chunks(whole, self.history_start):
                     skip(part)
@@ -296,10 +344,12 @@ class DailyStore:
                             progress.advance(1, "failed")
                             continue
                         atomic_parquet(fresh, self.path(ticker))
-                        self._record(meta, ticker, "yahoo", fresh, len(fresh))
+                        self._record(meta, ticker, "yahoo", fresh, len(fresh), full_from=self.history_start)
                         patches.pop(ticker, None)
                         downloaded_full.append(ticker)
-                        progress.advance(1, "ok")
+                        if ticker in backfill:
+                            backfilled.append(ticker)
+                        progress.advance(1, "backfilled" if ticker in backfill else "ok")
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -315,6 +365,7 @@ class DailyStore:
                 "updated": len(updated),
                 "full_downloads": len([t for t in downloaded_full if t in plan.full]),
                 "rebuilt_after_break": rebuilt,
+                "backfilled": backfilled,
                 "failed": sorted(failed),
                 "failed_reasons": dict(sorted(failed.items())),
                 "skipped": dict(sorted(skipped.items())),

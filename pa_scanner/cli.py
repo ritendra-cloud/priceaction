@@ -32,7 +32,7 @@ from pa_scanner.engine.setups import find_signals
 from pa_scanner.progress import Reporter
 from pa_scanner.report import OUTPUT_ROOT, history_chart, write_csvs, write_html
 from pa_scanner.scanner import scan
-from pa_scanner.terminal import render
+from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
 COMMANDS = ("scan", "backtest", "chart")
@@ -50,7 +50,21 @@ def _settings(args) -> Settings:
         settings.target_r = args.target_r
     if getattr(args, "max_hold", None) is not None:
         settings.max_hold = args.max_hold
+    for arg, field in (("min_price", "min_price"), ("min_turnover_cr", "min_avg_turnover_cr"),
+                       ("min_bars", "min_bars")):
+        if getattr(args, arg, None) is not None:
+            setattr(settings, field, getattr(args, arg))
     return settings
+
+
+MIN_BARS_FLOOR = 60          # setups need ~30 bars of EMA/ATR warm-up; 60 leaves room
+
+
+def _min_bars(text: str) -> int:
+    value = int(text)
+    if value < MIN_BARS_FLOOR:
+        raise argparse.ArgumentTypeError(f"must be at least {MIN_BARS_FLOOR}")
+    return value
 
 
 def _store(settings: Settings) -> DailyStore:
@@ -96,6 +110,12 @@ def cmd_scan(args) -> str:
                   show_all=args.all, details=args.details)
     print(text, flush=True)
     session = candidates.attrs["session"]
+    if args.show_skipped:
+        rows = candidates.attrs.get("skipped_rows", [])
+        path = Path(args.out) / f"skipped_{session}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows, columns=["symbol", "reason", "value", "detail"]).to_csv(path, index=False)
+        print("\n" + render_skipped(rows, csv_path=path), flush=True)
     if args.csv:
         print(f"CSV : {write_csvs(candidates, trades, session, out_root=args.out)}", file=sys.stderr)
     if args.html or args.open:
@@ -209,6 +229,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-edge", type=float, default=0.05,
                    help="hide rows with EDGE below this, in R (default 0.05)")
     p.add_argument("--all", action="store_true", help="show weak and disabled setups too")
+    p.add_argument("--min-price", type=float, help="skip stocks below this close, rupees (default 50)")
+    p.add_argument("--min-turnover-cr", type=float,
+                   help="skip stocks below this 20-day average close x volume, crore (default 5)")
+    p.add_argument("--min-bars", type=_min_bars, help="history needed, bars (default 250, at least 60)")
+    p.add_argument("--show-skipped", action="store_true",
+                   help="list skipped stocks by reason; full list in output/skipped_<date>.csv")
     p.add_argument("--details", action="store_true", help="one sentence per stock under each table")
     p.add_argument("--csv", action="store_true", help="also write candidates/trades/setup_stats CSVs")
     p.add_argument("--html", action="store_true", help="also write the HTML report with charts")

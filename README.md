@@ -79,7 +79,11 @@ Options shared by all commands:
 `--capital`, `--risk-pct` (default 1) and `--max-position-pct` (default 20):
 QTY = min(capital × risk% / risk per share, capital × max-position% / entry),
 shown as "(capped)" when the second is smaller. `--min-edge` (default 0.05),
-`--all` (also weak and disabled setups), `--details` (one sentence per
+`--all` (also weak and disabled setups), `--min-price` (default 50),
+`--min-turnover-cr` (default 5; 20-day average close × volume),
+`--min-bars` (default 250, at least 60: new listings then use universe
+stats), `--show-skipped` (skipped stocks by reason with the failing value,
+30 per reason; full list in `output/skipped_<date>.csv`), `--details` (one sentence per
 stock), `--top N` (rows per side, default 20), `--no-color` (also off when
 `NO_COLOR` is set or output is piped), `-q` / `--quiet` (no live bars),
 `--refresh` (download up-to-date symbols again), `-v` (debug logging),
@@ -97,8 +101,12 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
     [3/4] Scanning setups
     [4/4] Backtest stats
 
-- A symbol whose stored history already ends on the latest completed
-  session is "cached" and not downloaded again (`--refresh` overrides).
+- A symbol is "cached" (not downloaded again; `--refresh` overrides) only
+  if its file ends on the latest completed session AND starts no later than
+  max(history_start, NSE listing date), each plus 5 sessions. A file that
+  starts too late is re-downloaded from history_start once ("backfilled");
+  if Yahoo has nothing earlier, `full_history_from` in
+  `data_store_meta.json` stops it being tried again.
 - Symbols Yahoo had no data for are not asked again for 24 hours
   ("skipped"); failed and skipped symbols with reasons go to
   `output/failed_<date>.txt`.

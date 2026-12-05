@@ -202,3 +202,56 @@ def test_header_provider_sources_and_stale_warning():
     assert "\033[33mWARNING: 200 of 2,612 stored symbols (7.7%) end before Fri 4 Dec 2026" in text
     assert "\033[33mOFFLINE: no downloads, using stored data as of Fri 4 Dec 2026" in text
     assert "Provider" not in text
+
+
+# ---- completeness rule: last date current is not enough ------------------------
+
+def _store_with(tmp_path, monkeypatch, truth, history_start="2026-10-01"):
+    fake = FakeYahoo(truth)
+    monkeypatch.setattr(yahoo.yf, "download", fake)
+    monkeypatch.setattr(yahoo.time, "sleep", lambda s: None)
+    store = DailyStore(root=tmp_path / "hist", history_start=history_start,
+                       downloader=YahooDownloader(unavailable_dir=tmp_path / "u"), clock=lambda: SAT_DEC_5)
+    return store, fake
+
+
+def test_current_file_with_26_rows_is_backfilled(tmp_path, monkeypatch):
+    import datetime as dt
+    full = sessions("2026-06-01", "2026-12-04")                        # ~130 sessions on Yahoo
+    truth = {"OLDCO.NS": make_frame(full, 100), "NEWCO.NS": make_frame(full[-26:], 50)}
+    store, fake = _store_with(tmp_path, monkeypatch, truth, history_start="2026-06-01")
+    save(store, "OLDCO.NS", truth["OLDCO.NS"].iloc[-26:])               # last date current, only 26 rows
+    save(store, "NEWCO.NS", truth["NEWCO.NS"])                          # 26 rows, but listed 26 sessions ago
+    listed = {"OLDCO.NS": dt.date(2010, 1, 1), "NEWCO.NS": full[-26].date() - dt.timedelta(days=2)}
+
+    plan = store.plan(["OLDCO", "NEWCO"], listing_dates=listed)
+    assert plan.backfill == ["OLDCO.NS"] and plan.cached == ["NEWCO.NS"]
+    rec = Recorder()
+    summary = store.update(["OLDCO", "NEWCO"], progress=rec, listing_dates=listed)
+    assert rec.count("backfilled") == 1 and rec.count("cached") == 1
+    assert summary["backfilled"] == ["OLDCO.NS"]
+    assert len(store.load("OLDCO")) == len(full) and fake.calls == [(["OLDCO.NS"], "2026-06-01")]
+
+    fake.calls.clear()                                                  # now complete: cached
+    assert store.plan(["OLDCO", "NEWCO"], listing_dates=listed).cached == ["OLDCO.NS", "NEWCO.NS"]
+
+
+def test_backfill_is_not_repeated_when_yahoo_has_nothing_earlier(tmp_path, monkeypatch):
+    import datetime as dt
+    full = sessions("2026-08-18", "2026-12-04")                        # Yahoo .NS starts 18 Aug
+    truth = {"BSEMOVE.NS": make_frame(full, 80)}
+    store, fake = _store_with(tmp_path, monkeypatch, truth, history_start="2026-01-01")
+    save(store, "BSEMOVE.NS", truth["BSEMOVE.NS"])
+    listed = {"BSEMOVE.NS": dt.date(2026, 4, 20)}                       # NSE listing 4 months earlier
+    assert store.plan(["BSEMOVE"], listing_dates=listed).backfill == ["BSEMOVE.NS"]
+    store.update(["BSEMOVE"], listing_dates=listed)                     # full download: same 18 Aug start
+    plan = store.plan(["BSEMOVE"], listing_dates=listed)
+    assert plan.backfill == [] and plan.cached == ["BSEMOVE.NS"]       # full_history_from recorded
+
+
+def test_required_first_is_listing_plus_5_sessions():
+    import datetime as dt
+    store = DailyStore(history_start="2017-01-01")
+    assert store.required_first(None) == dt.date(2017, 1, 6)            # Sun 1 Jan + 5 sessions
+    assert store.required_first(dt.date(2010, 5, 5)) == dt.date(2017, 1, 6)
+    assert store.required_first(dt.date(2026, 11, 27)) == dt.date(2026, 12, 4)   # Fri + 5 sessions

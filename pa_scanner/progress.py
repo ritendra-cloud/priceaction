@@ -2,7 +2,7 @@
 
     with Progress(2612, "Downloading") as bar:
         for ...:
-            bar.advance(status="ok")        # or "cached", "skipped", "failed"
+            bar.advance(status="ok")        # or "cached", "backfilled", "skipped", "failed"
 
 On a terminal one line is redrawn in place with "\\r", at most 10 times a
 second:
@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Callable, TextIO
 
-STATUSES = ("ok", "cached", "skipped", "failed")
+STATUSES = ("ok", "cached", "backfilled", "skipped", "failed")
 REDRAW_SECONDS = 0.1          # at most 10 redraws a second
 ETA_AFTER_SECONDS = 3.0       # "--" before this, the rate is still noise
 BAR_WIDTH = 20

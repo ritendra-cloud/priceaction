@@ -240,6 +240,20 @@ def build_nse_universe(cache_dir: str | Path = UNIVERSE_DIR) -> tuple[list[str],
 
 # ---- load_universe -------------------------------------------------------------
 
+def listing_dates(cache_dir: str | Path = UNIVERSE_DIR, filename: str = "nse_equity_universe.csv") -> dict:
+    """{"ABC.NS": date} from the DATE OF LISTING column of NSE's EQUITY_L list ({} if missing)."""
+    path = Path(cache_dir) / filename
+    if not path.exists():
+        return {}
+    frame = pd.read_csv(path)
+    frame.columns = [str(c).strip().upper() for c in frame.columns]
+    if not {"SYMBOL", "DATE OF LISTING"} <= set(frame.columns):
+        return {}
+    dates = pd.to_datetime(frame["DATE OF LISTING"].astype(str).str.strip(), format="%d-%b-%Y", errors="coerce")
+    return {f"{str(sym).strip().upper()}.NS": d.date()
+            for sym, d in zip(frame["SYMBOL"], dates) if not pd.isna(d)}
+
+
 UNIVERSES: Final[tuple[str, ...]] = ("nifty50", "nifty500", "top1000", "nifty_it", "all_nse", "curated")
 
 
