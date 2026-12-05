@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import logging
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,17 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 DEFAULT_START = "2017-01-01"
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 ADJUSTMENT_BASIS = "YAHOO_AUTO_ADJUST_TRUE"
+
+
+@dataclass
+class BatchChunk:
+    """One yf.download chunk: ``results`` for the tickers that returned data,
+    ``reasons`` for those that did not, ``skipped`` for tickers not asked for
+    because of a fresh unavailable marker (ticker -> reason)."""
+    tickers: list[str]
+    results: dict[str, pd.DataFrame] = field(default_factory=dict)
+    reasons: dict[str, str] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
 
 
 class YahooDownloader:
@@ -61,6 +73,16 @@ class YahooDownloader:
             self._unavailable_path(symbol).write_text(reason[:500])
         except OSError:
             pass
+
+    def unavailable_reason(self, symbol: str) -> str:
+        """Why the symbol is being skipped, from its marker (for reports)."""
+        marker = self._unavailable_path(symbol)
+        try:
+            text = marker.read_text().strip() or "No Yahoo data"
+            hours = (time.time() - marker.stat().st_mtime) / 3600
+        except OSError:
+            return "No Yahoo data"
+        return f"{text} (marked {hours:.0f}h ago, retried after {self.retry_hours:g}h)"
 
     def _clear_unavailable(self, symbol: str) -> None:
         try:
@@ -178,7 +200,7 @@ class YahooDownloader:
                 }
         return {}
 
-    def download_batch(
+    def iter_batches(
         self,
         symbols: list[str],
         start: str | dt.date = DEFAULT_START,
@@ -186,23 +208,27 @@ class YahooDownloader:
         chunk_size: int = 50,
         retries: int = 3,
         backoff_seconds: float = 2.0,
-        on_chunk=None,
-    ) -> dict[str, pd.DataFrame]:
-        """Download many tickers, ``chunk_size`` per yf.download call.
+    ):
+        """Download many tickers, ``chunk_size`` per yf.download call, yielding a
+        BatchChunk after each chunk (so callers can save and report as they go).
 
+        Tickers with a fresh unavailable marker are not asked for: they come
+        first, in a BatchChunk with no tickers and only ``skipped``.
         Each chunk gets up to ``retries`` attempts; later attempts ask only for
         the tickers still missing and wait backoff_seconds * 2**(attempt-1).
         Tickers still empty after the last attempt get an unavailable marker
-        and are skipped for ``retry_hours``. ``on_chunk(n)`` is called after
-        each chunk with the number of tickers it covered.
-        Returns {ticker: frame} in the same shape as ``download``.
+        and are skipped for ``retry_hours``.
         """
         wanted = list(dict.fromkeys(symbols))
-        todo = [s for s in wanted if self.force or not self._recently_unavailable(s)]
-        results: dict[str, pd.DataFrame] = {}
+        skipped = {s: self.unavailable_reason(s) for s in wanted
+                   if not self.force and self._recently_unavailable(s)}
+        if skipped:
+            yield BatchChunk(tickers=[], skipped=skipped)
+        todo = [s for s in wanted if s not in skipped]
         for offset in range(0, len(todo), chunk_size):
             chunk = todo[offset:offset + chunk_size]
             pending = list(chunk)
+            results: dict[str, pd.DataFrame] = {}
             reasons = {ticker: "No Yahoo data" for ticker in chunk}
             for attempt in range(retries):
                 if not pending:
@@ -224,7 +250,7 @@ class YahooDownloader:
                 except Exception as exc:
                     LOGGER.debug("Batch download failed (attempt %s): %s", attempt + 1, exc)
                     for ticker in pending:
-                        reasons[ticker] = str(exc)
+                        reasons[ticker] = f"{type(exc).__name__}: {exc}"
                     continue
                 for ticker, frame in self._split_batch(raw, pending).items():
                     cleaned, reason = self._finish(frame)
@@ -236,6 +262,24 @@ class YahooDownloader:
                 pending = [ticker for ticker in pending if ticker not in results]
             for ticker in pending:
                 self._mark_unavailable(ticker, reasons[ticker])
-            if on_chunk is not None:
-                on_chunk(len(chunk))
+            yield BatchChunk(tickers=chunk, results=results,
+                             reasons={t: reasons[t] for t in pending})
+
+    def download_batch(
+        self,
+        symbols: list[str],
+        start: str | dt.date = DEFAULT_START,
+        end: str | dt.date | None = None,
+        chunk_size: int = 50,
+        retries: int = 3,
+        backoff_seconds: float = 2.0,
+        on_chunk=None,
+    ) -> dict[str, pd.DataFrame]:
+        """All of iter_batches at once: {ticker: frame} for the tickers with data.
+        ``on_chunk(n)`` is called after each chunk with the number of tickers it covered."""
+        results: dict[str, pd.DataFrame] = {}
+        for part in self.iter_batches(symbols, start, end, chunk_size, retries, backoff_seconds):
+            results.update(part.results)
+            if on_chunk is not None and part.tickers:
+                on_chunk(len(part.tickers))
         return results

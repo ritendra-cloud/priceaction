@@ -21,6 +21,7 @@ import json
 import logging
 import time
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -31,13 +32,34 @@ from pa_scanner.data.calendar import latest_completed_session, previous_nse_sess
 from pa_scanner.data.history import atomic_parquet, validate
 from pa_scanner.data.ohlc import normalize_ohlc
 from pa_scanner.data.symbols import normalize_market_symbol, resolve_symbol_identity
-from pa_scanner.data.yahoo import DEFAULT_START, YahooDownloader
+from pa_scanner.data.yahoo import DEFAULT_START, BatchChunk, YahooDownloader
 
 LOGGER = logging.getLogger(__name__)
 
 REFETCH_ROWS = 5            # re-download the last 5 stored days to pick up corrections
 BREAK_THRESHOLD = 0.02      # stored vs fresh close differs by >2% => new split/bonus
 PATCH_FILE = "nse_eod_patches.json"
+
+
+@dataclass
+class UpdatePlan:
+    """Result of DailyStore.plan: which tickers are cached, incremental or full."""
+    session: dt.date
+    tickers: list[str]
+    cached: list[str] = field(default_factory=list)
+    full: list[str] = field(default_factory=list)
+    incremental: dict[dt.date, list[str]] = field(default_factory=lambda: defaultdict(list))
+    stored: dict[str, pd.DataFrame] = field(default_factory=dict)
+
+    @property
+    def todo(self) -> int:
+        """Tickers to download."""
+        return len(self.full) + sum(len(group) for group in self.incremental.values())
+
+
+class _NoProgress:
+    def advance(self, n: int = 1, status: str = "ok") -> None:
+        pass
 
 
 class DailyStore:
@@ -111,7 +133,36 @@ class DailyStore:
     def _completed(self, frame: pd.DataFrame, session: dt.date) -> pd.DataFrame:
         return frame.loc[frame.index.date <= session]
 
-    def update(self, symbols: Iterable[str]) -> dict:
+    def plan(self, symbols: Iterable[str], refresh: bool = False) -> "UpdatePlan":
+        """What update() would download. A file whose last date is already the
+        latest completed session is "cached" and not downloaded (unless refresh)."""
+        session = latest_completed_session(self.clock())
+        patches = self._load_patches()
+        plan = UpdatePlan(session=session, tickers=list(dict.fromkeys(
+            self.ticker(s) for s in symbols if str(s).strip())))
+        for ticker in plan.tickers:
+            old = self._read_raw(ticker)
+            if old is None:
+                plan.full.append(ticker)
+                continue
+            if not refresh and old.index.max().date() >= session and ticker not in patches:
+                plan.cached.append(ticker)
+                continue
+            plan.stored[ticker] = old
+            plan.incremental[old.index[-min(REFETCH_ROWS, len(old))].date()].append(ticker)
+        return plan
+
+    def _chunks(self, tickers: list[str], start) -> Iterable[BatchChunk]:
+        """Downloader chunks; a downloader without iter_batches gives one chunk."""
+        if hasattr(self.downloader, "iter_batches"):
+            yield from self.downloader.iter_batches(tickers, start=start, chunk_size=self.chunk_size)
+            return
+        results = self.downloader.download_batch(tickers, start=start, chunk_size=self.chunk_size)
+        yield BatchChunk(tickers=list(tickers), results=results,
+                         reasons={t: "No Yahoo data" for t in tickers if t not in results})
+
+    def update(self, symbols: Iterable[str], progress=None, refresh: bool = False,
+               plan: "UpdatePlan | None" = None) -> dict:
         """Bring each symbol's file up to the latest completed session.
 
         Existing files: download from the 5th-last stored date onward and
@@ -119,107 +170,115 @@ class DailyStore:
         than 2%, Yahoo has re-adjusted the history (split/bonus): the file is
         replaced by a full download. Missing files: full download from
         ``history_start``. Files already at the latest completed session are
-        not downloaded at all.
+        "cached" and not downloaded at all (``refresh=True`` re-fetches them).
+
+        ``progress.advance(n, status)`` (see pa_scanner.progress) hears about
+        every symbol once: cached, ok, skipped (fresh unavailable marker) or
+        failed. Each chunk is saved as soon as it arrives, so an interrupted
+        update keeps what it already downloaded.
         """
         started = time.monotonic()
-        session = latest_completed_session(self.clock())
+        plan = plan or self.plan(symbols, refresh=refresh)
+        session = plan.session
         patches = self._load_patches()
-        tickers = list(dict.fromkeys(self.ticker(s) for s in symbols if str(s).strip()))
-
-        stored: dict[str, pd.DataFrame] = {}
-        full: list[str] = []
-        incremental: dict[dt.date, list[str]] = defaultdict(list)
-        up_to_date: list[str] = []
-        for ticker in tickers:
-            old = self._read_raw(ticker)
-            if old is None:
-                full.append(ticker)
-                continue
-            if old.index.max().date() >= session and ticker not in patches:
-                up_to_date.append(ticker)
-                continue
-            stored[ticker] = old
-            incremental[old.index[-min(REFETCH_ROWS, len(old))].date()].append(ticker)
-
-        total = len(tickers) - len(up_to_date)
+        progress = progress or _NoProgress()
         LOGGER.info(
             "Update to %s: %d symbols, %d already up to date, %d incremental, %d full",
-            session, len(tickers), len(up_to_date), total - len(full), len(full),
+            session, len(plan.tickers), len(plan.cached), plan.todo - len(plan.full), len(plan.full),
         )
-        done = 0
-
-        def progress(n: int) -> None:
-            nonlocal done
-            done += n
-            LOGGER.info("%d/%d updated", done, total)
+        progress.advance(len(plan.cached), "cached")
 
         updated: list[str] = []
-        failed: list[str] = []
         rebuilt: list[str] = []
-        for start, group in sorted(incremental.items()):
-            fresh_by_ticker = self.downloader.download_batch(
-                group, start=start, chunk_size=self.chunk_size, on_chunk=progress,
-            )
-            for ticker in group:
-                fresh, _ = validate(fresh_by_ticker.get(ticker))
-                fresh = self._completed(fresh, session) if fresh is not None else None
-                if fresh is None or fresh.empty:
-                    failed.append(ticker)
-                    continue
-                old = stored[ticker]
-                patched = {pd.Timestamp(d) for d in patches.get(ticker, [])}
-                overlap = old.index.intersection(fresh.index).difference(pd.DatetimeIndex(sorted(patched)))
-                if len(overlap):
-                    change = (fresh.loc[overlap, "Close"] / old.loc[overlap, "Close"] - 1).abs().max()
-                    if change > BREAK_THRESHOLD:
-                        LOGGER.info("%s: close moved %.1f%% on stored dates; re-downloading in full", ticker, change * 100)
-                        rebuilt.append(ticker)
-                        continue
-                merged = pd.concat([old.loc[~old.index.isin(fresh.index)], fresh]).sort_index()
-                merged, _ = validate(merged)
-                atomic_parquet(merged, self.path(ticker))
-                if ticker in patches:
-                    covered = {d.date().isoformat() for d in fresh.index}
-                    patches[ticker] = [d for d in patches[ticker] if d not in covered]
-                updated.append(ticker)
-
         downloaded_full: list[str] = []
-        if rebuilt:
-            LOGGER.info("Re-downloading %d symbols after adjustment breaks", len(rebuilt))
-        # Rebuilt symbols were already counted in the progress total.
-        for batch, on_chunk in ((full, progress), (rebuilt, None)):
-            if not batch:
-                continue
-            fresh_by_ticker = self.downloader.download_batch(
-                batch, start=self.history_start, chunk_size=self.chunk_size, on_chunk=on_chunk,
-            )
-            for ticker in batch:
-                fresh, _ = validate(fresh_by_ticker.get(ticker))
-                fresh = self._completed(fresh, session) if fresh is not None else None
-                if fresh is None or fresh.empty:
-                    failed.append(ticker)
-                    continue
-                atomic_parquet(fresh, self.path(ticker))
-                patches.pop(ticker, None)
-                downloaded_full.append(ticker)
+        failed: dict[str, str] = {}
+        skipped: dict[str, str] = {}
 
-        self._save_patches(patches)
-        elapsed = time.monotonic() - started
-        summary = {
-            "session": session.isoformat(),
-            "requested": len(tickers),
-            "up_to_date": len(up_to_date),
-            "updated": len(updated),
-            "full_downloads": len([t for t in downloaded_full if t in full]),
-            "rebuilt_after_break": rebuilt,
-            "failed": sorted(set(failed)),
-            "seconds": round(elapsed, 1),
-        }
-        LOGGER.info(
-            "Done in %.1fs: %d updated, %d full, %d rebuilt, %d up to date, %d failed",
-            elapsed, summary["updated"], summary["full_downloads"], len(rebuilt),
-            summary["up_to_date"], len(summary["failed"]),
-        )
+        def fresh_rows(ticker: str, part: BatchChunk):
+            if ticker not in part.results:
+                failed[ticker] = part.reasons.get(ticker, "No Yahoo data")
+                return None
+            fresh, _ = validate(part.results[ticker])
+            fresh = self._completed(fresh, session) if fresh is not None else None
+            if fresh is None or fresh.empty:
+                failed[ticker] = f"no valid rows up to {session}"
+                return None
+            return fresh
+
+        def skip(part: BatchChunk) -> None:
+            skipped.update(part.skipped)
+            progress.advance(len(part.skipped), "skipped")
+
+        interrupted = False
+        try:
+            for start, group in sorted(plan.incremental.items()):
+                for part in self._chunks(group, start):
+                    skip(part)
+                    for ticker in part.tickers:
+                        fresh = fresh_rows(ticker, part)
+                        if fresh is None:
+                            progress.advance(1, "failed")
+                            continue
+                        old = plan.stored.pop(ticker)
+                        patched = {pd.Timestamp(d) for d in patches.get(ticker, [])}
+                        overlap = old.index.intersection(fresh.index).difference(
+                            pd.DatetimeIndex(sorted(patched)))
+                        if len(overlap):
+                            change = (fresh.loc[overlap, "Close"] / old.loc[overlap, "Close"] - 1).abs().max()
+                            if change > BREAK_THRESHOLD:
+                                LOGGER.info("%s: close moved %.1f%% on stored dates; re-downloading in full",
+                                            ticker, change * 100)
+                                rebuilt.append(ticker)          # counted when the full download ends
+                                continue
+                        merged = pd.concat([old.loc[~old.index.isin(fresh.index)], fresh]).sort_index()
+                        merged, _ = validate(merged)
+                        atomic_parquet(merged, self.path(ticker))
+                        if ticker in patches:
+                            covered = {d.date().isoformat() for d in fresh.index}
+                            patches[ticker] = [d for d in patches[ticker] if d not in covered]
+                        updated.append(ticker)
+                        progress.advance(1, "ok")
+
+            if rebuilt:
+                LOGGER.info("Re-downloading %d symbols after adjustment breaks", len(rebuilt))
+            whole = plan.full + rebuilt
+            if whole:
+                for part in self._chunks(whole, self.history_start):
+                    skip(part)
+                    for ticker in part.tickers:
+                        fresh = fresh_rows(ticker, part)
+                        if fresh is None:
+                            progress.advance(1, "failed")
+                            continue
+                        atomic_parquet(fresh, self.path(ticker))
+                        patches.pop(ticker, None)
+                        downloaded_full.append(ticker)
+                        progress.advance(1, "ok")
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
+        finally:
+            self._save_patches(patches)
+            elapsed = time.monotonic() - started
+            self.last_summary = summary = {
+                "session": session.isoformat(),
+                "requested": len(plan.tickers),
+                "up_to_date": len(plan.cached),
+                "cached": len(plan.cached),
+                "updated": len(updated),
+                "full_downloads": len([t for t in downloaded_full if t in plan.full]),
+                "rebuilt_after_break": rebuilt,
+                "failed": sorted(failed),
+                "failed_reasons": dict(sorted(failed.items())),
+                "skipped": dict(sorted(skipped.items())),
+                "interrupted": interrupted,
+                "seconds": round(elapsed, 1),
+            }
+            LOGGER.info(
+                "Done in %.1fs: %d updated, %d full, %d rebuilt, %d up to date, %d failed, %d skipped",
+                elapsed, summary["updated"], summary["full_downloads"], len(rebuilt),
+                summary["up_to_date"], len(failed), len(skipped),
+            )
         return summary
 
     # ---- NSE EOD patch -------------------------------------------------------

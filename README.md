@@ -81,8 +81,31 @@ QTY = min(capital × risk% / risk per share, capital × max-position% / entry),
 shown as "(capped)" when the second is smaller. `--min-edge` (default 0.05),
 `--all` (also weak and disabled setups), `--details` (one sentence per
 stock), `--top N` (rows per side, default 20), `--no-color` (also off when
-`NO_COLOR` is set or output is piped), `-v` (progress logging), `--csv`,
-`--html`, `--open`.
+`NO_COLOR` is set or output is piped), `-q` / `--quiet` (no live bars),
+`--refresh` (download up-to-date symbols again), `-v` (debug logging),
+`--csv`, `--html`, `--open`.
+
+### Progress
+
+`scan` reports four phases on **stderr**; the results go to **stdout**, so
+`python -m pa_scanner scan > today.txt` saves only the results.
+
+    [1/4] Checking data store ... 2,612 symbols, 2,560 already up to date for Fri 4 Dec 2026
+    [2/4] Downloading 52 symbols
+    Downloading  [####################]  2,612/2,612  100%  ok 48  cached 2,560  failed 4  3.1/s  done in 17s
+    Failed: 4 symbols (full list: output/failed_2026-12-04.txt)
+    [3/4] Scanning setups
+    [4/4] Backtest stats
+
+- A symbol whose stored history already ends on the latest completed
+  session is "cached" and not downloaded again (`--refresh` overrides).
+- Symbols Yahoo had no data for are not asked again for 24 hours
+  ("skipped"); failed and skipped symbols with reasons go to
+  `output/failed_<date>.txt`.
+- On a terminal each bar redraws one line (at most 10 times a second, with
+  an ETA after 3 seconds). Piped, or with `--quiet`, each phase prints one
+  summary line.
+- Ctrl+C stops cleanly: every chunk downloaded so far is already saved.
 
 ### What `scan` prints
 
@@ -167,5 +190,6 @@ stop, the entry bar only counts the target if it closed beyond it, and
 - `pa_scanner/engine/`: bar features, setups, targets, backtest
 - `pa_scanner/scanner.py`: daily scan and ranking
 - `pa_scanner/terminal.py`: the terminal output
+- `pa_scanner/progress.py`: progress bars and phase lines (stderr)
 - `pa_scanner/report.py`: optional CSV and HTML output
 - `pa_scanner/cli.py`: the commands above

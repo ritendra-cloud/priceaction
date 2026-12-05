@@ -93,7 +93,8 @@ def test_scan_csv_and_html_on_request(project, capsys):
     assert "Plotly" in page and "<script src=" not in page          # plotly.js embedded
     for sym in candidates.symbol:
         assert sym in page
-    assert "CSV :" in capsys.readouterr().out
+    printed = capsys.readouterr()
+    assert "CSV :" in printed.err and "CSV :" not in printed.out
 
 
 def test_csv_only(project):
@@ -134,3 +135,27 @@ def test_backtest_tests_disabled_setups_too(project, tmp_path):
     stats = pd.read_csv(path, index_col=0)
     assert stats.loc["wedge_top", "status"] == "disabled"
     assert stats.loc["h2_bull", "status"] == "enabled"
+
+
+def test_scan_results_on_stdout_progress_on_stderr(project, capfd):
+    tmp, config = project
+    cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out"), "--all"])
+    out, err = capfd.readouterr()
+    assert "BULLISH (buy stop)" in out and "[1/4]" not in out and "Scanning" not in out
+    for phase in ("[1/4] Checking data store", "[2/4] Downloading", "[3/4] Scanning setups", "[4/4] Backtest stats"):
+        assert phase in err
+    assert "Scanning  [####################]  30/30  100%" in err and "\r" not in err   # not a TTY
+
+
+def test_ctrl_c_stops_cleanly(project, monkeypatch, capsys):
+    tmp, config = project
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "simulate", interrupt, raising=False)
+    monkeypatch.setattr(scanner_mod, "simulate", interrupt)
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out")])
+    assert stop.value.code == 130
+    err = capsys.readouterr().err
+    assert "Stopped by user after 0/" in err and err.count("Stopped by user") == 1

@@ -1,0 +1,243 @@
+"""Progress feedback on stderr (no dependencies).
+
+    with Progress(2612, "Downloading") as bar:
+        for ...:
+            bar.advance(status="ok")        # or "cached", "skipped", "failed"
+
+On a terminal one line is redrawn in place with "\\r", at most 10 times a
+second:
+
+    Downloading  [##########----------]  1,240/2,612  47%  ok 1,180  cached 52  skipped 4  failed 4  2.3/s  ETA 9m 56s
+
+When stderr is not a terminal (or quiet=True) nothing is drawn until the end,
+which prints one summary line. Ctrl+C inside the block prints
+"Stopped by user after 1,240/2,612" and lets the KeyboardInterrupt through.
+
+Reporter groups the numbered phases of a scan ("[2/4] Downloading ...") and
+the failed-symbol report. Reporter.silent() prints nothing (library use, tests).
+"""
+
+from __future__ import annotations
+
+import io
+import sys
+import time
+from pathlib import Path
+from typing import Callable, TextIO
+
+STATUSES = ("ok", "cached", "skipped", "failed")
+REDRAW_SECONDS = 0.1          # at most 10 redraws a second
+ETA_AFTER_SECONDS = 3.0       # "--" before this, the rate is still noise
+BAR_WIDTH = 20
+SHOW_FAILED = 20
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = int(round(max(seconds, 0)))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _isatty(stream) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+class Progress:
+    def __init__(
+        self,
+        total: int,
+        label: str,
+        stream: TextIO | None = None,
+        quiet: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+        live: bool | None = None,
+    ) -> None:
+        self.total = int(total)
+        self.label = label
+        self.stream = stream if stream is not None else sys.stderr
+        self.clock = clock
+        self.live = (not quiet and _isatty(self.stream)) if live is None else live
+        self.counts = dict.fromkeys(STATUSES, 0)
+        self.done = 0
+        self.started = None
+        self.interrupted = False
+        self._last_draw = float("-inf")
+        self._drawn_width = 0
+
+    # ---- counting ------------------------------------------------------------
+
+    def advance(self, n: int = 1, status: str = "ok") -> None:
+        if status not in self.counts:
+            raise ValueError(f"status must be one of {STATUSES}, got {status!r}")
+        if n <= 0:
+            return
+        self.counts[status] += n
+        self.done += n
+        if self.live:
+            self._draw()
+
+    @property
+    def elapsed(self) -> float:
+        return 0.0 if self.started is None else self.clock() - self.started
+
+    @property
+    def rate(self) -> float:
+        """Symbols per second, cached ones excluded (they cost nothing)."""
+        work = self.done - self.counts["cached"]
+        return work / self.elapsed if self.elapsed > 0 else 0.0
+
+    def eta(self) -> str:
+        remaining = self.total - self.done
+        if remaining <= 0:
+            return "0s"
+        if self.elapsed < ETA_AFTER_SECONDS or self.rate <= 0:
+            return "--"
+        return fmt_duration(remaining / self.rate)
+
+    # ---- drawing -------------------------------------------------------------
+
+    def line(self, final: bool = False) -> str:
+        total = max(self.total, 0)
+        share = self.done / total if total else 1.0
+        filled = min(BAR_WIDTH, int(BAR_WIDTH * share))
+        counts = "  ".join(f"{name} {self.counts[name]:,}" for name in STATUSES
+                           if name == "ok" or self.counts[name])
+        timing = f"done in {fmt_duration(self.elapsed)}" if final else f"ETA {self.eta()}"
+        return (f"{self.label}  [{'#' * filled}{'-' * (BAR_WIDTH - filled)}]  {self.done:,}/{total:,}  "
+                f"{share:4.0%}  {counts}  {self.rate:.1f}/s  {timing}")
+
+    def _write(self, text: str) -> None:
+        try:
+            self.stream.write(text)
+            self.stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _draw(self, force: bool = False) -> None:
+        now = self.clock()
+        if not force and now - self._last_draw < REDRAW_SECONDS:
+            return
+        self._last_draw = now
+        text = self.line()
+        self._write("\r" + text.ljust(self._drawn_width))   # pad over a longer previous line
+        self._drawn_width = len(text)
+
+    # ---- context manager -----------------------------------------------------
+
+    def __enter__(self) -> "Progress":
+        self.started = self.clock()
+        if self.live:
+            self._draw(force=True)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        text = self.line(final=True)
+        if self.live:
+            self._write("\r" + text.ljust(self._drawn_width) + "\n")
+        else:
+            self._write(text + "\n")
+        if exc_type is KeyboardInterrupt:
+            self.interrupted = True
+            self._write(f"Stopped by user after {self.done:,}/{self.total:,}\n")
+        return False
+
+
+class Reporter:
+    """Numbered phase lines, progress bars and the failed-symbol report, on stderr."""
+
+    def __init__(self, phases: int = 4, stream: TextIO | None = None, quiet: bool = False,
+                 out_dir: str | Path | None = None) -> None:
+        self.phases = phases
+        self.stream = stream if stream is not None else sys.stderr
+        self.quiet = quiet
+        self.out_dir = Path(out_dir) if out_dir is not None else None
+        self.bars: list[Progress] = []
+        self._open_phase = False
+
+    @classmethod
+    def silent(cls) -> "Reporter":
+        return cls(stream=io.StringIO(), quiet=True)
+
+    @property
+    def stopped(self) -> bool:
+        """True once a bar has reported a Ctrl+C."""
+        return any(bar.interrupted for bar in self.bars)
+
+    def _write(self, text: str) -> None:
+        try:
+            self.stream.write(text)
+            self.stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def start(self, number: int, text: str) -> None:
+        """'[n/N] text ...' left open for end() to finish on the same line."""
+        self._write(f"[{number}/{self.phases}] {text} ...")
+        self._open_phase = True
+
+    def end(self, result: str) -> None:
+        self._write(f" {result}\n")
+        self._open_phase = False
+
+    def phase(self, number: int, text: str) -> None:
+        """A phase line on its own (a progress bar follows)."""
+        self._write(f"[{number}/{self.phases}] {text}\n")
+
+    def note(self, text: str) -> None:
+        if self._open_phase:            # never write into an unfinished phase line
+            self._write("\n")
+            self._open_phase = False
+        self._write(text + "\n")
+
+    def bar(self, total: int, label: str) -> Progress:
+        bar = Progress(total, label, stream=self.stream, quiet=self.quiet)
+        self.bars.append(bar)
+        return bar
+
+    def failures(self, failed: dict[str, str], skipped: dict[str, str], session: str,
+                 limit: int = SHOW_FAILED) -> Path | None:
+        """List failed downloads (first ``limit``) and write all of them, plus the
+        skipped ones, to <out_dir>/failed_<session>.txt. Returns that path."""
+        if not failed and not skipped:
+            return None
+        path = None
+        if self.out_dir is not None:
+            path = self.out_dir / f"failed_{session}.txt"
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lines = [f"# Data update for {session}: {len(failed)} failed, {len(skipped)} skipped", ""]
+                lines += [f"FAILED   {_bare(t):<20} {r}" for t, r in sorted(failed.items())]
+                lines += [f"SKIPPED  {_bare(t):<20} {r}" for t, r in sorted(skipped.items())]
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except OSError:
+                path = None
+        where = f" (full list: {path})" if path else ""
+        if failed:
+            self.note(f"Failed: {len(failed):,} symbols{where}")
+            items = sorted(failed.items())
+            width = max(len(_bare(t)) for t, _ in items[:limit])
+            for ticker, reason in items[:limit]:
+                self.note(f"  {_bare(ticker):<{width}}  {_short(reason)}")
+            if len(items) > limit:
+                self.note(f"  +{len(items) - limit:,} more")
+        if skipped:
+            self.note(f"Skipped: {len(skipped):,} symbols Yahoo had no data for in the last 24h, not asked again"
+                      + ("" if failed else where))
+        return path
+
+
+def _bare(ticker: str) -> str:
+    return ticker[:-3] if ticker.endswith(".NS") else ticker
+
+
+def _short(reason: str, width: int = 100) -> str:
+    reason = " ".join(str(reason).split())
+    return reason if len(reason) <= width else reason[: width - 3] + "..."

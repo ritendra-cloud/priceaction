@@ -44,6 +44,10 @@ def fmt_inr(value, decimals: int = 2) -> str:
     return f"{sign}{whole}.{frac}" if decimals else f"{sign}{whole}"
 
 
+def _count(value) -> str:
+    return "?" if value is None else fmt_inr(value, 0)
+
+
 def setup_name(setup: str) -> str:
     return SETUP_NAMES.get(setup, setup)
 
@@ -212,11 +216,11 @@ def render(
     sides = {side: rows[rows["side"] == side] if not rows.empty else rows for side in ("BUY", "SELL")}
     stocks = rows.groupby(["symbol", "side"]).ngroups if not rows.empty else 0
 
-    skip_text = ", ".join(f"{n} {SKIP_LABELS.get(k, k)}" for k, n in skipped.items())
+    skip_text = ", ".join(f"{fmt_inr(n, 0)} {SKIP_LABELS.get(k, k)}" for k, n in skipped.items())
     out = [
         _paint("PRICE ACTION SCANNER  (NSE daily bars, Al Brooks setups)", BOLD, color),
         f"Data as of    : {session:%a} {session.day} {session:%b %Y} (last completed session)",
-        f"Universe      : {universe}, {attrs.get('scanned', '?')} of {attrs.get('universe_size', '?')} stocks scanned"
+        f"Universe      : {universe}, {_count(attrs.get('scanned'))} of {_count(attrs.get('universe_size'))} stocks scanned"
         + (f" (skipped: {skip_text})" if skip_text else ""),
         f"Setups found  : {len(rows)} ({len(sides['BUY'])} bullish, {len(sides['SELL'])} bearish)"
         f" on {stocks} stock/side rows",

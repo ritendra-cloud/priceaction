@@ -17,6 +17,7 @@ import argparse
 import logging
 import os
 import sys
+import threading
 import webbrowser
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from pa_scanner.data.store import DailyStore
 from pa_scanner.data.universe import UNIVERSES, load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.setups import find_signals
+from pa_scanner.progress import Reporter
 from pa_scanner.report import OUTPUT_ROOT, history_chart, write_csvs, write_html
 from pa_scanner.scanner import scan
 from pa_scanner.terminal import render
@@ -74,27 +76,32 @@ def use_color(args) -> bool:
 
 
 def cmd_scan(args) -> str:
-    """Print the scan to the terminal; write CSVs / HTML only when asked. Returns the text."""
+    """Results to stdout, progress to stderr (so ``scan > today.txt`` keeps only the
+    results); CSVs / HTML only when asked. Returns the results text."""
     settings = _settings(args)
     store = _store(settings)
+    reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out)
+    args.reporter = reporter                    # main() asks it whether Ctrl+C was reported
     candidates, trades = scan(
         settings, lookback=args.lookback, update=args.provider != "offline",
         store=store, capital=args.capital, risk_per_trade_pct=args.risk_pct,
         patch_nse=args.provider == "nse", max_position_pct=args.max_position_pct,
         include_disabled=True,          # hidden unless --all, but countable
+        reporter=reporter, refresh=args.refresh,
     )
+    sys.stderr.write("\n")
     text = render(candidates, settings.universe, top=args.top, color=use_color(args),
                   risk_pct=args.risk_pct if args.capital else None,
                   max_position_pct=args.max_position_pct, min_edge=args.min_edge,
                   show_all=args.all, details=args.details)
-    print(text)
+    print(text, flush=True)
     session = candidates.attrs["session"]
     if args.csv:
-        print(f"CSV : {write_csvs(candidates, trades, session, out_root=args.out)}")
+        print(f"CSV : {write_csvs(candidates, trades, session, out_root=args.out)}", file=sys.stderr)
     if args.html or args.open:
         report = write_html(candidates, trades, store.load, session,
                             title=f"Price Action Scanner · {settings.universe}", out_root=args.out)
-        print(f"HTML: {report}")
+        print(f"HTML: {report}", file=sys.stderr)
         if args.open:
             _open(report)
     return text
@@ -207,6 +214,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--html", action="store_true", help="also write the HTML report with charts")
     p.add_argument("--open", action="store_true", help="write the HTML report and open it")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
+    p.add_argument("-q", "--quiet", action="store_true",
+                   help="no live progress bars, one summary line per phase")
+    p.add_argument("--refresh", action="store_true",
+                   help="download symbols again even if already up to date")
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("backtest", parents=[common], help="all-history backtest per setup")
@@ -230,7 +241,20 @@ def main(argv: list[str] | None = None):
     quiet = args.command == "scan" and not args.verbose
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        reporter = getattr(args, "reporter", None)
+        if reporter is None or not reporter.stopped:     # a progress bar already said so
+            sys.stderr.write("\nStopped by user\n")
+        sys.stderr.write("Files already downloaded are kept.\n")
+        if threading.active_count() > 1:
+            # yfinance's download threads are not daemons: Python would wait for them
+            # before exiting. Every file is already saved (atomic writes), so quit now.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(130)
+        raise SystemExit(130) from None
 
 
 if __name__ == "__main__":

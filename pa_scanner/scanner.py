@@ -31,13 +31,13 @@ from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
 from pa_scanner.engine.setups import SETUPS, find_signals
 from pa_scanner.engine.targets import compute_targets
+from pa_scanner.progress import Reporter
 
 LOGGER = logging.getLogger(__name__)
 
 CRORE = 1e7
 TURNOVER_DAYS = 20
 SHRINK_TRADES = 10            # w = n / (n + 10)
-PROGRESS_EVERY = 50
 
 CANDIDATE_COLUMNS = [
     "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
@@ -170,6 +170,8 @@ def scan(
     patch_nse: bool = False,
     max_position_pct: float | None = MAX_POSITION_PCT,
     include_disabled: bool = False,
+    reporter: Reporter | None = None,
+    refresh: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -178,6 +180,8 @@ def scan(
     ``include_disabled`` also scans the disabled setups, marked in the ``disabled``
     column (the terminal hides them unless asked).
     ``patch_nse`` fills the latest session from the NSE bhavcopy where Yahoo lacks it.
+    ``reporter`` (pa_scanner.progress.Reporter) shows the four phases on stderr;
+    the default prints nothing. ``refresh`` downloads even up-to-date symbols again.
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -189,44 +193,74 @@ def scan(
         )
     store = store or DailyStore(root=settings.store_root, history_start=settings.history_start)
     symbols = symbols if symbols is not None else load_universe(settings.universe)
-    if update:
-        store.update(symbols)
-    if patch_nse:
-        store.patch_latest_from_nse_eod(symbols)
+    report = reporter or Reporter.silent()
     session = latest_completed_session(store.clock())
+    day = f"{session:%a} {session.day} {session:%b %Y}"
 
+    # [1/4] + [2/4]: bring the store up to date
+    if update:
+        report.start(1, "Checking data store")
+        plan = store.plan(symbols, refresh=refresh)
+        report.end(f"{len(plan.tickers):,} symbols, {len(plan.cached):,} already up to date for {day}"
+                   + (" (--refresh: downloading again)" if refresh else ""))
+        report.phase(2, f"Downloading {plan.todo:,} symbols")
+        with report.bar(len(plan.tickers), "Downloading") as bar:
+            summary = store.update(symbols, progress=bar, plan=plan)
+        if patch_nse:
+            patched = store.patch_latest_from_nse_eod(symbols)
+            report.note(f"NSE bhavcopy: {len(patched.get('patched', [])):,} symbols filled for {day}")
+        report.failures(summary["failed_reasons"], summary["skipped"], session.isoformat())
+    else:
+        report.start(1, "Checking data store")
+        report.end("offline: using the stored history as it is")
+        report.phase(2, "Downloading skipped (--provider offline)")
+
+    # [3/4] find today's setups; keep only the signals for phase 4
+    disabled = () if include_disabled else settings.disabled_setups
     candidate_rows: list[dict] = []
-    trades_list: list[pd.DataFrame] = []
+    found: dict[str, pd.DataFrame] = {}
     skipped: dict[str, int] = {}
     total = len(symbols)
-    for count, symbol in enumerate(symbols, 1):
-        try:
-            df = store.load(symbol)
-            reason = skip_reason(df, settings, session)
-            if reason:
-                skipped[reason] = skipped.get(reason, 0) + 1
-                continue
-            prepared = prepare(df)
-            signals = find_signals(
-                prepared, tick=settings.tick, prepared=True,
-                disabled=() if include_disabled else settings.disabled_setups,
-            )
-            last = len(prepared) - 1
-            history = simulate(
-                df, signals[signals["bar"] < last],
-                target_r=settings.target_r, max_hold=settings.max_hold, cost_pct=settings.cost_pct,
-            )
-            if not history.empty:
-                trades_list.append(history.assign(symbol=symbol))
-            live = open_candidates(prepared, signals, lookback)
-            candidate_rows += _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
-        except FileNotFoundError:
-            skipped["no_data"] = skipped.get("no_data", 0) + 1
-        except Exception as exc:  # one bad symbol must not stop the scan
-            LOGGER.warning("%s failed: %s", symbol, exc)
-            skipped["error"] = skipped.get("error", 0) + 1
-        if count % PROGRESS_EVERY == 0 or count == total:
-            LOGGER.info("%d/%d symbols", count, total)
+    report.phase(3, "Scanning setups")
+    with report.bar(total, "Scanning") as bar:
+        for symbol in symbols:
+            status = "ok"
+            try:
+                df = store.load(symbol)
+                reason = skip_reason(df, settings, session)
+                if reason:
+                    skipped[reason] = skipped.get(reason, 0) + 1
+                    status = "skipped"
+                else:
+                    prepared = prepare(df)
+                    signals = find_signals(prepared, tick=settings.tick, prepared=True, disabled=disabled)
+                    found[symbol] = signals[signals["bar"] < len(prepared) - 1]
+                    live = open_candidates(prepared, signals, lookback)
+                    candidate_rows += _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
+            except FileNotFoundError:
+                skipped["no_data"] = skipped.get("no_data", 0) + 1
+                status = "skipped"
+            except Exception as exc:  # one bad symbol must not stop the scan
+                LOGGER.debug("%s failed: %s", symbol, exc)
+                skipped["error"] = skipped.get("error", 0) + 1
+                status = "failed"
+            bar.advance(1, status)
+
+    # [4/4] backtest every past signal of the scanned symbols for WIN% / EDGE
+    trades_list: list[pd.DataFrame] = []
+    report.phase(4, "Backtest stats")
+    with report.bar(len(found), "Backtest") as bar:
+        for symbol, signals in found.items():
+            status = "ok"
+            try:
+                history = simulate(store.load(symbol), signals, target_r=settings.target_r,
+                                   max_hold=settings.max_hold, cost_pct=settings.cost_pct)
+                if not history.empty:
+                    trades_list.append(history.assign(symbol=symbol))
+            except Exception as exc:
+                LOGGER.debug("%s backtest failed: %s", symbol, exc)
+                status = "failed"
+            bar.advance(1, status)
 
     trades = (pd.concat(trades_list, ignore_index=True) if trades_list
               else pd.DataFrame(columns=[*TRADE_COLUMNS, "symbol"]))
