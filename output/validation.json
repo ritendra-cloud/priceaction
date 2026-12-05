@@ -14,5 +14,7 @@
     "ma_gap_bear"
   ],
   "source": "validation_decision.csv",
-  "target_r": 2.0
+  "target_r": 2.0,
+  "configs": [],
+  "configs_note": "Edge research (output/edge_research.md). Not used by the scanner until approved; entries are setup + filters + exit."
 }

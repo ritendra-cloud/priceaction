@@ -392,7 +392,7 @@ def _bse_backfill(store: DailyStore, symbols: list[str], settings: Settings, rep
             frames[symbol] = spliced
             counts["spliced"] += 1
             notes[symbol] = message
-        elif "differs" in message or "overlapping" in message:
+        elif "difference" in message or "overlapping" in message:
             counts["rejected"] += 1
             notes[symbol] = f"not spliced: {message}"
             rejected.append(f"  {symbol:<12}  {message}")

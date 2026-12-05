@@ -7,4 +7,5 @@ output/*
 *.parquet
 .env
 !output/validation.json
+!output/edge_research.md
 config.toml

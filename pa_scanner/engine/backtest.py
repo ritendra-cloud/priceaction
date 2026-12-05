@@ -83,7 +83,9 @@ def simulate(
     """Trade every signal on ``df`` (the OHLC frame the signals were found on).
 
     ``signals`` needs columns bar, setup, direction, entry, stop, expiry (as
-    returned by find_signals). Returns one row per filled trade.
+    returned by find_signals). An optional ``target_price`` column sets a fixed
+    target per signal; where it is missing, NaN or not beyond the fill, the
+    target is fill +/- target_r x risk. Returns one row per filled trade.
     """
     o, h, l, c = (df[col].to_numpy(dtype=float) for col in ("open", "high", "low", "close"))
     dates = df.index
@@ -108,6 +110,9 @@ def simulate(
         if risk <= 0:
             continue                                   # filled at or beyond the stop
         target = fill + direction * target_r * risk
+        fixed = getattr(sig, "target_price", None)
+        if fixed is not None and not pd.isna(fixed) and (float(fixed) - fill) * direction > 0:
+            target = float(fixed)
 
         exit_bar, exit_price, reason = _exit_for(direction, fill, stop, target, fill_bar, o, h, l, c, max_hold)
         pnl = direction * (exit_price - fill) - cost_pct / 100 * fill

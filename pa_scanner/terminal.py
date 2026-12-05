@@ -311,7 +311,7 @@ def render(
     bse = attrs.get("bse_backfill")
     if bse is not None:
         out.append(f"BSE backfill  : {fmt_inr(bse['spliced'], 0)} stocks with BSE bars before NSE listing, "
-                   f"{fmt_inr(bse['rejected'], 0)} refused (BSE/NSE close > 1% apart), "
+                   f"{fmt_inr(bse['rejected'], 0)} refused (median BSE/NSE close gap > 1%), "
                    f"{fmt_inr(bse['nothing_earlier'], 0)} with nothing earlier")
     if with_qty and risk_pct is not None:
         cap = f", at most {max_position_pct:g}% of capital per position" if max_position_pct else ""

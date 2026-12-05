@@ -7,9 +7,10 @@ from before the first NSE bar. The spliced frame is used for signals and
 backtest statistics only; price, turnover and freshness filters use the NSE
 rows alone.
 
-The splice is refused when the first 5 overlapping days' closes differ by
-more than 1% (different adjustment, a different company behind the same
-symbol, or bad data).
+The splice is refused when the MEDIAN absolute close difference over the
+first 5 overlapping days exceeds 1% (different adjustment, a different
+company behind the same symbol, or bad data). The median, not the worst
+day: thinly traded stocks often close a few percent apart on one day.
 """
 
 from __future__ import annotations
@@ -44,9 +45,9 @@ def splice_bse(nse: pd.DataFrame, bse: pd.DataFrame | None) -> tuple[pd.DataFram
     if len(common) < SPLICE_CHECK_DAYS:
         return None, f"only {len(common)} overlapping BSE/NSE days (need {SPLICE_CHECK_DAYS})"
     diff = (bse.loc[common, "close"] / nse.loc[common, "close"] - 1).abs()
-    if diff.max() > SPLICE_TOLERANCE:
-        return None, (f"BSE/NSE close differs {diff.max():.1%} on {diff.idxmax().date()} "
-                      f"(limit {SPLICE_TOLERANCE:.0%})")
+    if diff.median() > SPLICE_TOLERANCE:
+        return None, (f"median BSE/NSE close difference {diff.median():.1%} over the first "
+                      f"{SPLICE_CHECK_DAYS} overlapping days (limit {SPLICE_TOLERANCE:.0%})")
     out = pd.concat([before, nse])
     out.attrs["bse_rows"] = len(before)
     return out, f"{len(before):,} BSE bars from {before.index[0].date()} before {first.date()}"

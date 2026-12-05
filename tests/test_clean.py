@@ -117,7 +117,16 @@ def test_splice_refused_when_closes_differ():
     bse = contract(days)
     nse = contract(days[30:], base=130.0 * 1.02)                         # 2% apart
     out, message = splice_bse(nse, bse)
-    assert out is None and "differs 2.0%" in message
+    assert out is None and "median BSE/NSE close difference 1.9%" in message
+
+
+def test_splice_tolerates_one_odd_day():
+    days = pd.bdate_range("2026-01-01", periods=40)
+    bse = contract(days)
+    nse = contract(days[30:], base=130.0)
+    nse.loc[days[31], "close"] *= 1.05                                   # one day 5% apart, median 0%
+    out, _ = splice_bse(nse, bse)
+    assert out is not None and out.attrs["bse_rows"] == 30
 
 
 def test_splice_nothing_earlier_and_turnover_uses_nse_only():

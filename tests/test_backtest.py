@@ -160,3 +160,20 @@ def test_runs_on_engine_signals():
     assert np.allclose(trades.loc[trades.exit_reason == "target", "r"], 2.0)
     assert (trades.loc[trades.exit_reason == "gap_stop", "r"] <= -1.0).all()
     assert by.size().sum() == len(trades)
+
+
+def test_fixed_target_price_per_signal():
+    import numpy as np
+    import pandas as pd
+    from pa_scanner.engine.backtest import simulate
+    idx = pd.bdate_range("2026-01-05", periods=6, name="date")
+    df = pd.DataFrame({"open": [100, 100, 101, 103, 104, 105.0], "high": [101, 101, 102, 104, 105, 106.0],
+                       "low": [99, 99, 100, 102, 103, 104.0], "close": [100, 100.5, 101.5, 103.5, 104.5, 105.5],
+                       "volume": 1e5}, index=idx)
+    base = dict(bar=1, setup="x", direction=1, entry=101.05, stop=98.95, expiry=1)
+    fixed = simulate(df, pd.DataFrame([{**base, "target_price": 103.5}]), target_r=2, cost_pct=0)
+    assert fixed.exit_reason[0] == "target" and fixed.exit[0] == 103.5 and fixed.exit_date[0] == idx[3]
+    default = simulate(df, pd.DataFrame([{**base, "target_price": np.nan}]), target_r=2, cost_pct=0)
+    assert default.target[0] == simulate(df, pd.DataFrame([base]), target_r=2, cost_pct=0).target[0]
+    behind = simulate(df, pd.DataFrame([{**base, "target_price": 100.0}]), target_r=2, cost_pct=0)
+    assert behind.target[0] == default.target[0]                       # not beyond the fill: R target
