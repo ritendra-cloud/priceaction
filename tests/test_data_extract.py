@@ -23,7 +23,7 @@ PKG_DIR = Path(pa_scanner.__file__).parent
 # ---- imports ----------------------------------------------------------------
 
 def test_package_imports_only_itself_and_libraries():
-    allowed = {"pa_scanner", "__future__", "pandas", "numpy", "yfinance", "requests"}
+    allowed = {"pa_scanner", "__future__", "pandas", "numpy", "yfinance", "requests", "plotly"}
     stdlib = set(sys.stdlib_module_names)
     for path in PKG_DIR.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):

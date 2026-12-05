@@ -11,23 +11,18 @@ Each candidate is scored by blending its stock's record for that setup with
 the whole universe's record: score = w*stock_avg_r + (1-w)*universe_avg_r,
 w = n/(n+10), n = the stock's past trades in that setup.
 
-Command line:
-    python -m pa_scanner.scanner [--lookback N] [--universe nifty500]
-                                 [--capital 1000000 --risk-pct 1] [--no-update]
+Command line: ``python -m pa_scanner scan`` (see pa_scanner/cli.py).
 """
 
 from __future__ import annotations
 
-import argparse
 import logging
 import math
 import time
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import DailyStore
@@ -137,11 +132,13 @@ def scan(
     store: DailyStore | None = None,
     capital: float | None = None,
     risk_per_trade_pct: float = 1.0,
+    patch_nse: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
     ``candidates.attrs["skipped"]`` counts the symbols left out, by reason.
     With ``capital``, candidates get a ``qty`` column (see position_size).
+    ``patch_nse`` fills the latest session from the NSE bhavcopy where Yahoo lacks it.
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -149,6 +146,8 @@ def scan(
     symbols = symbols if symbols is not None else load_universe(settings.universe)
     if update:
         store.update(symbols)
+    if patch_nse:
+        store.patch_latest_from_nse_eod(symbols)
     session = latest_completed_session(store.clock())
 
     candidate_rows: list[dict] = []
@@ -225,41 +224,3 @@ def _rank(rows: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
     ]
     out = out.sort_values("score", ascending=False, na_position="last", kind="stable")
     return out[CANDIDATE_COLUMNS].reset_index(drop=True)
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Scan the universe for today's price action setups.")
-    parser.add_argument("--lookback", type=int, default=1, help="include signals from the last N bars")
-    parser.add_argument("--universe", default=None, help="override Settings.universe")
-    parser.add_argument("--config", default=None, help="path to config.toml")
-    parser.add_argument("--no-update", action="store_true", help="skip the Yahoo update")
-    parser.add_argument("--capital", type=float, default=None, help="add a qty column")
-    parser.add_argument("--risk-pct", type=float, default=1.0, help="risk per trade, %% of capital")
-    parser.add_argument("--top", type=int, default=30, help="rows to print")
-    parser.add_argument("--out", default=str(PROJECT_ROOT / "output"), help="folder for CSV output")
-    args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-
-    settings = load_settings(args.config) if args.config else load_settings()
-    if args.universe:
-        settings.universe = args.universe
-    candidates, trades = scan(settings, lookback=args.lookback, update=not args.no_update,
-                              capital=args.capital, risk_per_trade_pct=args.risk_pct)
-
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    stamp = candidates.attrs["session"]
-    candidates.to_csv(out / f"candidates_{stamp}.csv", index=False)
-    summarize(trades[trades["exit_reason"] != "open"]).to_csv(out / f"setup_stats_{stamp}.csv")
-
-    pd.set_option("display.width", 200)
-    pd.set_option("display.max_columns", 30)
-    show = ["symbol", "setup", "side", "entry_stop", "stop_loss", "target", "risk_pct", "trend",
-            "stock_trades", "stock_avg_r", "universe_avg_r", "score"] + (["qty"] if args.capital else [])
-    print(f"\n{len(candidates)} candidates for {stamp} (skipped: {candidates.attrs['skipped']})")
-    print(candidates[show].head(args.top).round(2).to_string(index=False))
-    print(f"\nSaved to {out}/candidates_{stamp}.csv")
-
-
-if __name__ == "__main__":
-    main()

@@ -1,0 +1,103 @@
+"""Offline tests for the HTML report and the command line."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import pa_scanner.cli as cli
+import pa_scanner.scanner as scanner_mod
+from pa_scanner.data.calendar import latest_completed_session, previous_nse_session
+from pa_scanner.report import write_report
+
+SYMBOLS = [f"S{i}" for i in range(30)]
+
+
+def recent_sessions(n: int) -> pd.DatetimeIndex:
+    day = latest_completed_session()
+    days = [day]
+    while len(days) < n:
+        day = previous_nse_session(day)
+        days.append(day)
+    return pd.DatetimeIndex(sorted(days), name="date")
+
+
+def walk(n: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    drift = np.repeat(rng.choice([-0.004, 0.0, 0.004], size=n // 50 + 1), 50)[:n]
+    close = 100 * np.exp(np.cumsum(drift + rng.normal(0, 0.015, n)))
+    open_ = close * np.exp(rng.normal(0, 0.008, n))
+    high = np.maximum(open_, close) * np.exp(np.abs(rng.normal(0, 0.008, n)))
+    low = np.minimum(open_, close) * np.exp(-np.abs(rng.normal(0, 0.008, n)))
+    return pd.DataFrame({"Open": open_, "High": high, "Low": low, "Close": close, "Volume": 1e6},
+                        index=recent_sessions(n))
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    root = tmp_path / "hist" / "equities"
+    root.mkdir(parents=True)
+    for i, sym in enumerate(SYMBOLS):
+        walk(400, i).to_parquet(root / f"{sym}.NS.parquet")
+    config = tmp_path / "config.toml"
+    config.write_text(f'store_root = "{tmp_path / "hist"}"\nmin_bars = 100\nmin_price = 10\n'
+                      'min_avg_turnover_cr = 1\n')
+    monkeypatch.setattr(scanner_mod, "load_universe", lambda name: list(SYMBOLS))
+    monkeypatch.setattr(cli, "load_universe", lambda name: list(SYMBOLS))
+    return tmp_path, config
+
+
+def test_default_command_is_scan(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "cmd_scan", lambda args: seen.setdefault("args", args))
+    cli.main(["--lookback", "3"])
+    assert seen["args"].command == "scan" and seen["args"].lookback == 3
+    assert seen["args"].provider == "yahoo"
+
+
+def test_scan_writes_report(project):
+    tmp, config = project
+    out = tmp / "out"
+    report = cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
+                       "--lookback", "5", "--capital", "1000000", "--target-r", "1.5"])
+    folder = report.parent
+    assert folder.parent == out and folder.name == latest_completed_session().isoformat()
+    candidates = pd.read_csv(folder / "candidates.csv")
+    trades = pd.read_csv(folder / "trades.csv")
+    assert len(candidates) > 0 and len(trades) > 0 and "qty" in candidates
+    risk = (candidates.entry_stop - candidates.stop_loss).abs()
+    sign = np.where(candidates.side == "BUY", 1, -1)
+    assert np.allclose(candidates.target, candidates.entry_stop + sign * 1.5 * risk)   # --target-r
+    stats = pd.read_csv(folder / "setup_stats.csv", index_col=0)
+    assert "ALL" in stats.index
+
+    page = report.read_text()
+    assert page.count('<div class="chart"') == len(candidates)
+    assert "Per-setup backtest" in page and 'class="sortable"' in page
+    assert "Plotly" in page and "<script src=" not in page          # plotly.js embedded
+    for sym in candidates.symbol:
+        assert sym in page
+
+
+def test_backtest_command(project, capsys):
+    tmp, config = project
+    path = cli.main(["backtest", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out")])
+    stats = pd.read_csv(path, index_col=0)
+    assert "ALL" in stats.index and stats.loc["ALL", "trades"] > 100
+    assert "closed trades" in capsys.readouterr().out
+
+
+def test_chart_command(project):
+    tmp, config = project
+    path = cli.main(["chart", "s3", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out")])
+    page = path.read_text()
+    assert path.name.startswith("chart_S3_") and "every signal since" in page
+    assert "win (" in page or "loss (" in page
+
+
+def test_report_without_candidates(tmp_path):
+    empty = pd.DataFrame(columns=["symbol"])
+    trades = pd.DataFrame(columns=["setup", "r", "pct", "bars", "exit_reason"])
+    path = write_report(empty, trades, lambda s: None, "2026-12-04", out_root=tmp_path)
+    assert "No candidates today" in path.read_text()
