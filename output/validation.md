@@ -143,3 +143,49 @@ so `python -m pa_scanner scan` returns no candidates until that changes.**
 - Ideas worth testing, each judged by the same IS/OOS rule before switching anything on:
   long-only above a rising 200-day average, a market filter on the Nifty 50 trend,
   tighter wedge rules, or entering on the close instead of a stop.
+
+
+## Re-run on cleaned data (2026-12-05)
+
+The store held about 130,000 fake bars: flat, zero-volume rows on NSE
+holidays (e.g. 15 Jan 2026 in every stock) and on days a stock did not trade,
+plus a Yahoo outage on 18 Mar 2025 (1,976 stocks with a copy of the previous
+close). `DailyStore` now drops every bar that is not an ^NSEI session and every
+flat zero-volume bar, on every load and save (`store.clean_bars`). The one-off
+clean changed 2,317 of 2,595 files: 9,875 non-session bars and 120,346 flat
+zero-volume bars removed (backup in `data/research_history_backup_2026-12-05/`).
+
+Same rules, same split, target 2R. BEFORE → AFTER:
+
+| setup | period | trades | win | avg R | PF | status |
+|---|---|---|---|---|---|---|
+| h2_bull | IS | 1,830 → 1,832 | 37.2% → 37.2% | +0.036 → +0.036 | 1.06 → 1.06 |  |
+| h2_bull | OOS | 2,424 → 2,457 | 37.2% → 37.2% | +0.035 → +0.037 | 1.05 → 1.06 | DISABLED → DISABLED |
+| l2_bear | IS | 2,074 → 2,075 | 30.0% → 30.1% | -0.172 → -0.164 | 0.76 → 0.78 |  |
+| l2_bear | OOS | 2,746 → 2,766 | 33.0% → 32.8% | -0.081 → -0.087 | 0.89 → 0.88 | DISABLED → DISABLED |
+| h1_strong | IS | 449 → 451 | 33.6% → 34.6% | -0.037 → -0.007 | 0.95 → 0.99 |  |
+| h1_strong | OOS | 711 → 723 | 33.1% → 32.8% | -0.110 → -0.115 | 0.85 → 0.84 | DISABLED → DISABLED |
+| l1_strong | IS | 1,476 → 1,477 | 34.0% → 33.8% | -0.058 → -0.065 | 0.92 → 0.91 |  |
+| l1_strong | OOS | 2,071 → 2,096 | 30.7% → 30.7% | -0.162 → -0.157 | 0.78 → 0.79 | DISABLED → DISABLED |
+| wedge_bottom | IS | 2,424 → 2,420 | 38.5% → 38.5% | +0.047 → +0.044 | 1.08 → 1.07 |  |
+| wedge_bottom | OOS | 3,684 → 3,672 | 36.2% → 36.1% | +0.000 → -0.002 | 1.00 → 1.00 | DISABLED → DISABLED |
+| wedge_top | IS | 3,456 → 3,441 | 31.5% → 31.5% | -0.163 → -0.162 | 0.77 → 0.77 |  |
+| wedge_top | OOS | 4,979 → 5,003 | 31.8% → 31.8% | -0.146 → -0.144 | 0.79 → 0.80 | DISABLED → DISABLED |
+| db_bull_flag | IS | 2,007 → 2,006 | 36.9% → 36.9% | +0.021 → +0.023 | 1.03 → 1.04 |  |
+| db_bull_flag | OOS | 2,495 → 2,515 | 36.8% → 36.8% | +0.019 → +0.020 | 1.03 → 1.03 | DISABLED → DISABLED |
+| dt_bear_flag | IS | 1,804 → 1,805 | 30.8% → 30.6% | -0.164 → -0.156 | 0.77 → 0.78 |  |
+| dt_bear_flag | OOS | 2,498 → 2,504 | 32.3% → 32.3% | -0.116 → -0.114 | 0.84 → 0.84 | DISABLED → DISABLED |
+| failed_bo_long | IS | 1,036 → 1,039 | 39.7% → 39.7% | +0.077 → +0.077 | 1.13 → 1.13 |  |
+| failed_bo_long | OOS | 1,400 → 1,405 | 37.4% → 37.7% | +0.016 → +0.025 | 1.03 → 1.04 | DISABLED → DISABLED |
+| failed_bo_short | IS | 1,762 → 1,745 | 32.3% → 32.3% | -0.151 → -0.155 | 0.78 → 0.78 |  |
+| failed_bo_short | OOS | 2,579 → 2,562 | 33.8% → 33.7% | -0.082 → -0.083 | 0.88 → 0.88 | DISABLED → DISABLED |
+| ma_gap_bull | IS | 1,066 → 1,064 | 35.6% → 35.7% | -0.053 → -0.049 | 0.92 → 0.93 |  |
+| ma_gap_bull | OOS | 1,357 → 1,351 | 35.0% → 34.8% | -0.036 → -0.046 | 0.94 → 0.93 | DISABLED → DISABLED |
+| ma_gap_bear | IS | 519 → 516 | 28.3% → 27.9% | -0.275 → -0.279 | 0.62 → 0.62 |  |
+| ma_gap_bear | OOS | 846 → 846 | 27.1% → 27.2% | -0.300 → -0.295 | 0.60 → 0.61 | DISABLED → DISABLED |
+| ALL | IS | 19,903 → 19,871 | 34.1% → 34.1% | -0.074 → -0.073 | 0.89 → 0.89 |  |
+| ALL | OOS | 27,790 → 27,900 | 33.9% → 33.9% | -0.072 → -0.072 | 0.90 → 0.90 |  |
+
+**No setup changed status: all 12 remain disabled.** The Nifty 500 is liquid,
+so almost all fake bars were in smaller stocks outside it; the per-setup
+numbers moved by at most a few hundredths of an R.

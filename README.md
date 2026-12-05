@@ -189,6 +189,31 @@ protective stop one tick beyond its other end.
 - **ma_gap_bull**: buy the first touch of the 20 EMA after 20+ bars entirely above it.
 - **ma_gap_bear**: sell the first touch of the 20 EMA after 20+ bars entirely below it.
 
+## Data cleaning
+
+Every load and save of a stored file goes through one rule
+(`pa_scanner/data/store.py`, `clean_bars`):
+
+- bars on days that are not NSE sessions are dropped. The session master is
+  the stored ^NSEI history (no holiday bars, special sessions such as Budget
+  Saturday 1 Feb 2025 and Diwali Muhurat included), plus 1 Jan 2018 and
+  1 Jan 2019 which Yahoo's index lacks, plus the latest session if the index
+  is a day behind;
+- flat bars with zero volume (open = high = low = close) are dropped; other
+  zero-volume bars are kept and counted.
+
+Per-symbol counts go to `data_store_meta.json` ("clean"). To clean a store
+written before this rule: `python -m pa_scanner.data.store --clean` (copies
+it to `data/research_history_backup_<date>/` first). `data/calendar.py`
+lists NSE holidays 2017-2026; `calendar_vs_index()` shows where the list and
+^NSEI disagree.
+
+`scan --bse-backfill` (off by default): for stocks with fewer NSE bars than
+`--min-bars`, prepend their BSE (.BO) bars from before the first NSE bar, if
+the first 5 overlapping closes agree within 1%. Used for signals and backtest
+statistics only (price and turnover filters use NSE rows); such stocks show
+as `STOCK+`.
+
 ## How the backtest fills trades
 
 Daily bars hide the order of events inside a day, so every doubt goes

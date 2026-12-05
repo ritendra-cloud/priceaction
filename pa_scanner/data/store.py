@@ -23,6 +23,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import shutil
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -32,7 +33,9 @@ from typing import Callable, Iterable
 import pandas as pd
 
 from pa_scanner import PROJECT_ROOT
-from pa_scanner.data.calendar import IST, is_nse_session, latest_completed_session, previous_nse_session
+from pa_scanner.data.calendar import (
+    INDEX_GAP_SESSIONS, IST, is_nse_session, latest_completed_session, previous_nse_session,
+)
 from pa_scanner.data.history import atomic_parquet, validate
 from pa_scanner.data.ohlc import normalize_ohlc
 from pa_scanner.data.symbols import normalize_market_symbol, resolve_symbol_identity
@@ -71,6 +74,38 @@ class _NoProgress:
         pass
 
 
+MASTER_INDEX = "^NSEI"
+CLEAN_KEYS = ("non_session", "flat_zero_volume", "zero_volume_kept")
+
+
+def clean_bars(frame: pd.DataFrame, valid: frozenset | None, first_valid=None,
+               is_index: bool = False) -> tuple[pd.DataFrame, dict[str, int]]:
+    """THE cleaning rule for stored bars (store column names Open/High/Low/Close/Volume).
+
+    - drop bars whose date is not a valid session (``valid``, from or after
+      ``first_valid``; earlier bars cannot be judged and are kept);
+    - drop bars with Volume == 0 and Open == High == Low == Close (fake bars);
+      other zero-volume bars are kept and counted.
+    Index frames (``is_index``) are the session master and are not filtered.
+    Returns (clean frame, {"non_session": n, "flat_zero_volume": n, "zero_volume_kept": n}).
+    """
+    report = dict.fromkeys(CLEAN_KEYS, 0)
+    if frame is None or frame.empty or is_index:
+        return frame, report
+    keep = pd.Series(True, index=frame.index)
+    if valid is not None:
+        judged = frame.index >= first_valid if first_valid is not None else True
+        off = judged & ~frame.index.isin(list(valid))
+        report["non_session"] = int(off.sum())
+        keep &= ~off
+    zero = frame["Volume"] == 0
+    flat = zero & (frame["Open"] == frame["High"]) & (frame["High"] == frame["Low"]) & (frame["Low"] == frame["Close"])
+    report["flat_zero_volume"] = int((flat & keep).sum())
+    report["zero_volume_kept"] = int((zero & ~flat & keep).sum())
+    keep &= ~flat
+    return frame.loc[keep.to_numpy()], report
+
+
 class DailyStore:
     def __init__(
         self,
@@ -88,6 +123,8 @@ class DailyStore:
         self._nse_provider = nse_provider
         self.clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
         self.chunk_size = chunk_size
+        self._valid: tuple[frozenset, pd.Timestamp | None] | None = None
+        self.clean_reports: dict[str, dict[str, int]] = {}     # last clean per ticker
 
     # ---- paths and reading ---------------------------------------------------
 
@@ -108,12 +145,61 @@ class DailyStore:
         frame, _status = validate(pd.read_parquet(path))
         return frame
 
+    # ---- sessions and cleaning --------------------------------------------------
+
+    def valid_sessions(self) -> tuple[frozenset, pd.Timestamp | None]:
+        """(valid session dates, first date they cover).
+
+        Master calendar = the ^NSEI dates in the store (no holiday bars, special
+        sessions included), plus calendar.INDEX_GAP_SESSIONS (real sessions
+        Yahoo's index lacks) and the calendar sessions after the index's last
+        bar up to the latest completed session (index a day behind). Without a
+        stored ^NSEI the holiday calendar alone decides.
+        """
+        if self._valid is None:
+            end = latest_completed_session(self.clock())
+            index = self._read_raw(MASTER_INDEX)
+            if index is None or index.empty:
+                start = dt.date(2017, 1, 1)
+                days = {start + dt.timedelta(days=i) for i in range((end - start).days + 1)}
+                valid = {pd.Timestamp(d) for d in days if is_nse_session(d)}
+                self._valid = (frozenset(valid), pd.Timestamp(start))
+            else:
+                valid = set(index.index)
+                valid |= {pd.Timestamp(d) for d in INDEX_GAP_SESSIONS}
+                day = index.index.max().date()
+                while day < end:
+                    day += dt.timedelta(days=1)
+                    if is_nse_session(day):
+                        valid.add(pd.Timestamp(day))
+                self._valid = (frozenset(valid), index.index.min())
+        return self._valid
+
+    def clean(self, ticker: str, frame: pd.DataFrame) -> pd.DataFrame:
+        """Apply clean_bars (the one cleaning rule) and remember its report."""
+        ticker = self.ticker(ticker)
+        valid, first = self.valid_sessions()
+        out, report = clean_bars(frame, valid, first, is_index=ticker.startswith("^"))
+        self.clean_reports[ticker] = report
+        return out
+
+    def _save(self, ticker: str, frame: pd.DataFrame) -> pd.DataFrame:
+        """Clean, then write atomically. Every write of a bar file goes through here."""
+        frame = self.clean(ticker, frame)
+        atomic_parquet(frame, self.path(ticker))
+        if ticker == MASTER_INDEX:
+            self._valid = None                      # the session master changed
+        return frame
+
     def load(self, symbol: str) -> pd.DataFrame:
-        """Stored history of ``symbol`` in the OHLC contract."""
+        """Stored history of ``symbol`` in the OHLC contract, cleaned (see clean_bars)."""
         path = self.path(symbol)
         if not path.exists():
             raise FileNotFoundError(f"No stored history for {symbol} at {path}")
-        return normalize_ohlc(pd.read_parquet(path), now=self.clock())
+        raw, _status = validate(pd.read_parquet(path))
+        if raw is None:
+            raise ValueError(f"No valid rows stored for {symbol} at {path}")
+        return normalize_ohlc(self.clean(symbol, raw), now=self.clock())
 
     def symbols(self) -> list[str]:
         """Tickers that have a stored file."""
@@ -144,6 +230,7 @@ class DailyStore:
                 full_from: str | None = None) -> None:
         """``full_from``: this save was a full download from that date (kept on later saves)."""
         previous = meta.get(ticker, {}).get("full_history_from")
+        clean = self.clean_reports.get(ticker)
         meta[ticker] = {
             "source": source,
             "last_downloaded_at": dt.datetime.now(IST).isoformat(timespec="seconds"),
@@ -152,6 +239,8 @@ class DailyStore:
         }
         if full_from or previous:
             meta[ticker]["full_history_from"] = str(full_from or previous)
+        if clean and any(clean.values()):
+            meta[ticker]["clean"] = clean
 
     def sources(self, symbols: Iterable[str]) -> dict[str, int]:
         """Stored files by source of their last save: {"yahoo": n, "nse_eod": n, "legacy": n}."""
@@ -323,7 +412,7 @@ class DailyStore:
                                 continue
                         merged = pd.concat([old.loc[~old.index.isin(fresh.index)], fresh]).sort_index()
                         merged, _ = validate(merged)
-                        atomic_parquet(merged, self.path(ticker))
+                        merged = self._save(ticker, merged)
                         self._record(meta, ticker, "yahoo", merged, len(merged) - len(old))
                         if ticker in patches:
                             covered = {d.date().isoformat() for d in fresh.index}
@@ -343,7 +432,7 @@ class DailyStore:
                         if fresh is None:
                             progress.advance(1, "failed")
                             continue
-                        atomic_parquet(fresh, self.path(ticker))
+                        fresh = self._save(ticker, fresh)
                         self._record(meta, ticker, "yahoo", fresh, len(fresh), full_from=self.history_start)
                         patches.pop(ticker, None)
                         downloaded_full.append(ticker)
@@ -378,6 +467,45 @@ class DailyStore:
                 summary["up_to_date"], len(failed), len(skipped),
             )
         return summary
+
+    # ---- one-off cleaning of the whole store -------------------------------------
+
+    def clean_all(self, backup: bool = True) -> dict:
+        """Rewrite every stored file through clean_bars (atomic writes).
+
+        First copies the store to <root>_backup_<YYYY-MM-DD>/ (skipped if that
+        folder exists). Per-ticker reports go to data_store_meta.json ("clean").
+        """
+        today = dt.datetime.now(IST).date().isoformat()
+        backup_dir = self.root.parent / f"{self.root.name}_backup_{today}"
+        if backup:
+            if backup_dir.exists():
+                LOGGER.info("Backup %s exists; not copying again", backup_dir)
+            else:
+                shutil.copytree(self.root, backup_dir)
+        self._valid = None
+        meta = self.load_meta()
+        totals = dict.fromkeys(CLEAN_KEYS, 0)
+        files = changed = 0
+        per_ticker: dict[str, dict[str, int]] = {}
+        for path in sorted(self.root.glob("*/*.parquet")):
+            ticker = path.stem
+            raw, _ = validate(pd.read_parquet(path))
+            if raw is None:
+                continue
+            files += 1
+            cleaned = self.clean(ticker, raw)
+            report = self.clean_reports[ticker]
+            for key in CLEAN_KEYS:
+                totals[key] += report[key]
+            if len(cleaned) != len(raw):
+                atomic_parquet(cleaned, path)
+                changed += 1
+                per_ticker[ticker] = report
+                meta.setdefault(ticker, {})["clean"] = report
+        self._save_meta(meta)
+        return {"files": files, "changed": changed, "backup": str(backup_dir) if backup else None,
+                **totals, "per_ticker": per_ticker}
 
     # ---- NSE EOD patch -------------------------------------------------------
 
@@ -420,7 +548,7 @@ class DailyStore:
                 continue
             row = pd.DataFrame([record.as_ohlcv_row()], index=pd.DatetimeIndex([pd.Timestamp(session)]))
             merged, _ = validate(pd.concat([old, row]))
-            atomic_parquet(merged, self.path(ticker))
+            merged = self._save(ticker, merged)
             self._record(meta, ticker, "nse_eod", merged, len(merged) - len(old))
             patches.setdefault(ticker, []).append(session.isoformat())
             result["patched"].append(ticker)
@@ -441,8 +569,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--universe", default="nifty500")
     parser.add_argument("--benchmark", default="^NSEI")
     parser.add_argument("--patch-nse", action="store_true", help="fill the latest session from the NSE bhavcopy")
+    parser.add_argument("--clean", action="store_true",
+                        help="back up the store, then rewrite every file through the cleaning rule")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    if args.clean:
+        report = DailyStore().clean_all()
+        print(json.dumps({k: v for k, v in report.items() if k != "per_ticker"}, indent=2))
+        return
     symbols = [args.benchmark, *load_universe(args.universe)]
     store = DailyStore()
     print(json.dumps(store.update(symbols), indent=2))

@@ -101,7 +101,7 @@ def cmd_scan(args) -> str:
         store=store, capital=args.capital, risk_per_trade_pct=args.risk_pct,
         patch_nse=args.provider == "nse", max_position_pct=args.max_position_pct,
         include_disabled=True,          # hidden unless --all, but countable
-        reporter=reporter, refresh=args.refresh,
+        reporter=reporter, refresh=args.refresh, bse_backfill=args.bse_backfill,
     )
     sys.stderr.write("\n")
     text = render(candidates, settings.universe, top=args.top, color=use_color(args),
@@ -233,6 +233,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-turnover-cr", type=float,
                    help="skip stocks below this 20-day average close x volume, crore (default 5)")
     p.add_argument("--min-bars", type=_min_bars, help="history needed, bars (default 250, at least 60)")
+    p.add_argument("--bse-backfill", action="store_true",
+                   help="for stocks with less NSE history than --min-bars, prepend BSE bars from "
+                        "before the NSE listing (signals and stats only)")
     p.add_argument("--show-skipped", action="store_true",
                    help="list skipped stocks by reason; full list in output/skipped_<date>.csv")
     p.add_argument("--details", action="store_true", help="one sentence per stock under each table")

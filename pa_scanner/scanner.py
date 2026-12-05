@@ -25,7 +25,8 @@ import pandas as pd
 
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
-from pa_scanner.data.store import DailyStore
+from pa_scanner.data.store import MASTER_INDEX, DailyStore
+from pa_scanner.data.bse import bse_ticker, splice_bse
 from pa_scanner.data.universe import listing_dates, load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
@@ -43,7 +44,7 @@ CANDIDATE_COLUMNS = [
     "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
     "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left",
     "stock_trades", "stock_win_rate", "stock_avg_r",
-    "universe_trades", "universe_win_rate", "universe_avg_r", "score", "disabled",
+    "universe_trades", "universe_win_rate", "universe_avg_r", "score", "bse_rows", "disabled",
 ]
 MAX_POSITION_PCT = 20.0       # default cap: one position at most 20% of capital
 
@@ -82,10 +83,16 @@ def blend_score(stock_trades: int, stock_avg_r: float, universe_avg_r: float) ->
     return w * stock + (1 - w) * universe_avg_r
 
 
-def skip_check(df: pd.DataFrame, settings: Settings, session) -> tuple[str, float, str] | None:
-    """(reason, failing value, readable value) when a symbol is not scanned, else None."""
-    if len(df) < settings.min_bars:
-        return "too_few_bars", float(len(df)), f"history {len(df):,} bars"
+def skip_check(df: pd.DataFrame, settings: Settings, session,
+               bars: int | None = None) -> tuple[str, float, str] | None:
+    """(reason, failing value, readable value) when a symbol is not scanned, else None.
+
+    ``df`` is the NSE history (price, turnover and freshness use it alone);
+    ``bars`` is the history length for min_bars when BSE bars were spliced in.
+    """
+    bars = len(df) if bars is None else bars
+    if bars < settings.min_bars:
+        return "too_few_bars", float(bars), f"history {bars:,} bars"
     if df.index[-1].date() < session:
         return "stale", float((session - df.index[-1].date()).days), f"last bar {df.index[-1].date()}"
     if df["close"].iloc[-1] < settings.min_price:
@@ -180,6 +187,7 @@ def scan(
     include_disabled: bool = False,
     reporter: Reporter | None = None,
     refresh: bool = False,
+    bse_backfill: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -188,6 +196,9 @@ def scan(
     ``include_disabled`` also scans the disabled setups, marked in the ``disabled``
     column (the terminal hides them unless asked).
     ``patch_nse`` fills the latest session from the NSE bhavcopy where Yahoo lacks it.
+    ``bse_backfill`` prepends BSE bars from before NSE listing for stocks with
+    fewer than min_bars NSE bars (see pa_scanner.data.bse); candidates get
+    ``bse_rows``.
     ``reporter`` (pa_scanner.progress.Reporter) shows the four phases on stderr;
     the default prints nothing. ``refresh`` downloads even up-to-date symbols again.
     """
@@ -215,13 +226,15 @@ def scan(
     # [1/4] + [2/4]: bring the store up to date
     if update:
         report.start(1, "Checking data store")
-        plan = store.plan(symbols, refresh=refresh, listing_dates=listing)
+        # ^NSEI first: its dates are the session master for cleaning (store.valid_sessions)
+        to_update = [MASTER_INDEX, *[x for x in symbols if store.ticker(x) != MASTER_INDEX]]
+        plan = store.plan(to_update, refresh=refresh, listing_dates=listing)
         report.end(f"{len(plan.tickers):,} symbols, {len(plan.cached):,} already up to date for {day}"
                    + (f", {len(plan.backfill):,} to backfill (history starts too late)" if plan.backfill else "")
                    + (" (--refresh: downloading again)" if refresh else ""))
         report.phase(2, f"Downloading {plan.todo:,} symbols")
         with report.bar(len(plan.tickers), "Downloading") as bar:
-            summary = store.update(symbols, progress=bar, plan=plan)
+            summary = store.update(to_update, progress=bar, plan=plan)
         update_counts = {"downloaded": summary["updated"] + summary["full_downloads"]
                          + len([t for t in summary["rebuilt_after_break"] if t not in summary["failed"]]),
                          "cached": summary["cached"], "backfilled": len(summary["backfilled"]),
@@ -236,6 +249,13 @@ def scan(
         report.start(1, "Checking data store")
         report.end("offline: using the stored history as it is")
         report.phase(2, "Downloading skipped (--provider offline)")
+
+    # optional: BSE history before NSE listing for short-history stocks
+    bse_frames: dict[str, pd.DataFrame] = {}
+    bse_counts = {"spliced": 0, "rejected": 0, "nothing_earlier": 0}
+    bse_notes: dict[str, str] = {}
+    if bse_backfill:
+        bse_frames, bse_counts, bse_notes = _bse_backfill(store, symbols, settings, report, update)
 
     # [3/4] find today's setups; keep only the signals for phase 4
     disabled = () if include_disabled else settings.disabled_setups
@@ -253,21 +273,27 @@ def scan(
                 df = store.load(symbol)
                 if len(df):
                     last_dates.append(df.index[-1].date())
-                check = skip_check(df, settings, session)
+                history_df = bse_frames.get(symbol, df)          # NSE, or BSE + NSE
+                check = skip_check(df, settings, session, bars=len(history_df))
                 if check:
                     reason, value, detail = check
                     skipped[reason] = skipped.get(reason, 0) + 1
                     listed = listing.get(store.ticker(symbol))
                     if reason == "too_few_bars" and listed:
                         detail += f", listed {listed}"
+                    if reason == "too_few_bars" and symbol in bse_notes:
+                        detail += f"; BSE: {bse_notes[symbol]}"
                     skipped_rows.append(dict(symbol=symbol, reason=reason, value=value, detail=detail))
                     status = "skipped"
                 else:
-                    prepared = prepare(df)
+                    prepared = prepare(history_df)
                     signals = find_signals(prepared, tick=settings.tick, prepared=True, disabled=disabled)
                     found[symbol] = signals[signals["bar"] < len(prepared) - 1]
                     live = open_candidates(prepared, signals, lookback)
-                    candidate_rows += _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
+                    rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
+                    for row in rows:
+                        row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
+                    candidate_rows += rows
             except FileNotFoundError:
                 skipped["no_data"] = skipped.get("no_data", 0) + 1
                 skipped_rows.append(dict(symbol=symbol, reason="no_data", value=None, detail="no stored file"))
@@ -287,7 +313,8 @@ def scan(
         for symbol, signals in found.items():
             status = "ok"
             try:
-                history = simulate(store.load(symbol), signals, target_r=settings.target_r,
+                frame = bse_frames[symbol] if symbol in bse_frames else store.load(symbol)
+                history = simulate(frame, signals, target_r=settings.target_r,
                                    max_hold=settings.max_hold, cost_pct=settings.cost_pct)
                 if not history.empty:
                     trades_list.append(history.assign(symbol=symbol))
@@ -314,6 +341,7 @@ def scan(
     candidates.attrs["target_r"] = settings.target_r
     candidates.attrs["provider"] = provider
     candidates.attrs["skipped_rows"] = skipped_rows
+    candidates.attrs["bse_backfill"] = bse_counts if bse_backfill else None
     candidates.attrs["filters"] = {"min_price": settings.min_price,
                                    "min_turnover_cr": settings.min_avg_turnover_cr,
                                    "min_bars": settings.min_bars}
@@ -328,6 +356,58 @@ def scan(
         skipped or "none",
     )
     return candidates, trades
+
+
+def _stored_rows(store: DailyStore, symbol: str) -> int:
+    """Stored row count (reads the index only); 0 if there is no file."""
+    path = store.path(symbol)
+    if not path.exists():
+        return 0
+    return len(pd.read_parquet(path, columns=[]))
+
+
+def _bse_backfill(store: DailyStore, symbols: list[str], settings: Settings, report: Reporter,
+                  update: bool) -> tuple[dict[str, pd.DataFrame], dict[str, int], dict[str, str]]:
+    """For stocks with fewer than min_bars NSE rows: download their .BO history
+    (unless offline) and splice it in front. Returns (frames, counts, notes)."""
+    short = [s for s in symbols if 0 < _stored_rows(store, s) < settings.min_bars]
+    if update and short:
+        report.note(f"      BSE backfill: {len(short):,} stocks have fewer than {settings.min_bars} NSE bars")
+        with report.bar(len(short), "BSE .BO") as bar:
+            store.update([bse_ticker(s) for s in short], progress=bar)
+    frames: dict[str, pd.DataFrame] = {}
+    counts = {"spliced": 0, "rejected": 0, "nothing_earlier": 0}
+    notes: dict[str, str] = {}
+    rejected: list[str] = []
+    for symbol in short:
+        try:
+            nse = store.load(symbol)
+            bse = store.load(bse_ticker(symbol)) if store.path(bse_ticker(symbol)).exists() else None
+        except Exception as exc:
+            notes[symbol] = f"not spliced: {exc}"
+            counts["rejected"] += 1
+            continue
+        spliced, message = splice_bse(nse, bse)
+        if spliced is not None:
+            frames[symbol] = spliced
+            counts["spliced"] += 1
+            notes[symbol] = message
+        elif "differs" in message or "overlapping" in message:
+            counts["rejected"] += 1
+            notes[symbol] = f"not spliced: {message}"
+            rejected.append(f"  {symbol:<12}  {message}")
+            LOGGER.info("BSE splice refused for %s: %s", symbol, message)
+        else:
+            counts["nothing_earlier"] += 1
+            notes[symbol] = message
+    if short:
+        report.note(f"      BSE backfill: {counts['spliced']:,} spliced, {counts['rejected']:,} refused, "
+                    f"{counts['nothing_earlier']:,} with no earlier BSE bars")
+        for line in rejected[:20]:
+            report.note(line)
+        if len(rejected) > 20:
+            report.note(f"  +{len(rejected) - 20:,} more refused (see --show-skipped)")
+    return frames, counts, notes
 
 
 def _rank(rows: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:

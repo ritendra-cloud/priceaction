@@ -145,7 +145,7 @@ def _table(rows: pd.DataFrame, with_qty: bool) -> list[str]:
     for n, (_, row) in enumerate(rows.iterrows(), 1):
         u = bool(row["universe"])
         cells = [
-            str(n), stock(row["symbol"]), row["setup_names"], str(int(row["confluence"])),
+            str(n), stock(row["symbol"]) + ("+" if row.get("bse_rows", 0) else ""), row["setup_names"], str(int(row["confluence"])),
             fmt_inr(row["close"]), fmt_inr(row["entry_stop"]), fmt_inr(row["stop_loss"]),
             fmt_inr(row["t1"]), fmt_inr(row["t2"]), f"{fmt_inr(row['t3'])} ({row['t3_basis']})",
             f"{row['risk_pct']:.1f}", _stat(fmt_inr(row["n"], 0), u),
@@ -168,7 +168,7 @@ def _sentence(row, bullish: bool, with_qty: bool) -> str:
     verb = "buy above" if bullish else "sell below"
     qty = f" Qty {_qty(row)}." if with_qty else ""
     return (
-        f"{stock(row['symbol'])}  {'BULLISH' if bullish else 'BEARISH'}  {row['setup_names']}: "
+        f"{stock(row['symbol'])}{'+' if row.get('bse_rows', 0) else ''}  {'BULLISH' if bullish else 'BEARISH'}  {row['setup_names']}: "
         f"{verb} {fmt_inr(row['entry_stop'])}, stop loss {fmt_inr(row['stop_loss'])}, "
         f"T1 {fmt_inr(row['t1'])}, T2 {fmt_inr(row['t2'])}, T3 {fmt_inr(row['t3'])} ({row['t3_basis']}). "
         f"{_valid_for(int(row['orders_left']))}{qty}"
@@ -308,11 +308,16 @@ def render(
         "Shown         : " + ("everything (--all)" if show_all
                               else f"EDGE >= {min_edge:.2f} and enabled setups only; sorted by EDGE"),
     ]
+    bse = attrs.get("bse_backfill")
+    if bse is not None:
+        out.append(f"BSE backfill  : {fmt_inr(bse['spliced'], 0)} stocks with BSE bars before NSE listing, "
+                   f"{fmt_inr(bse['rejected'], 0)} refused (BSE/NSE close > 1% apart), "
+                   f"{fmt_inr(bse['nothing_earlier'], 0)} with nothing earlier")
     if with_qty and risk_pct is not None:
         cap = f", at most {max_position_pct:g}% of capital per position" if max_position_pct else ""
         out.append(f"Position size : QTY risks {risk_pct:g}% of capital at the stop loss{cap}")
 
-    any_universe = False
+    any_universe = any_bse = False
     for title, side, code, bullish in (("BULLISH (buy stop)", "BUY", GREEN, True),
                                        ("BEARISH (sell stop)", "SELL", RED, False)):
         shown_rows, hidden = select_rows(sides[side], min_edge, show_all)
@@ -325,6 +330,7 @@ def render(
             table = _table(shown, with_qty)
             out += [_paint(table[0], code, color), table[1], *table[2:]]
             any_universe |= bool(shown["universe"].any())
+            any_bse |= bool((shown.get("bse_rows", pd.Series(0, index=shown.index)) > 0).any())
         note = _hidden_line(hidden, min_edge)
         if note:
             out.append(_paint(note, DIM, color))
@@ -336,6 +342,8 @@ def render(
         f"N = past trades behind WIN% and EDGE. EDGE = average result in R after costs (backtest, target {target_r:g}R)."
         + (" * = whole universe (the stock has fewer than 10 trades of that setup)." if any_universe else ""),
         "CONFLUENCE = setups firing on the same stock and side; ENTRY and STOP LOSS come from the one with the best EDGE.",
+        *(["STOCK+ = history includes BSE bars from before the NSE listing (--bse-backfill)."]
+          if any_bse else []),
         _paint(FOOTER, DIM, color),
     ]
     return "\n".join(out)
