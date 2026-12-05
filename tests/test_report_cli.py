@@ -60,11 +60,12 @@ def test_scan_prints_and_writes_nothing_by_default(project, capsys):
     tmp, config = project
     out = tmp / "out"
     text = cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
-                     "--lookback", "5", "--capital", "1000000"])
+                     "--lookback", "5", "--capital", "1000000", "--all"])
     printed = capsys.readouterr().out
     assert text in printed and "\033[" not in printed            # not a TTY -> no colours
     assert "BULLISH (buy stop)" in printed and "BEARISH (sell stop)" in printed
-    assert "STOP LOSS" in printed and "QTY" in printed and "Not investment advice." in printed
+    assert "CONFLUENCE" in printed and "STOP LOSS" in printed and "Not investment advice." in printed
+    assert "Hidden:" not in printed
     assert not out.exists()
 
 

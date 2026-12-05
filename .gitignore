@@ -6,3 +6,5 @@ output/*
 !output/validation.md
 *.parquet
 .env
+!output/validation.json
+config.toml

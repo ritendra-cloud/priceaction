@@ -21,7 +21,7 @@ from pathlib import Path
 import pandas as pd
 
 from pa_scanner import PROJECT_ROOT
-from pa_scanner.config import Settings, load_settings
+from pa_scanner.config import Settings, load_settings, save_validation
 from pa_scanner.data.store import DailyStore
 from pa_scanner.data.universe import load_universe
 from pa_scanner.engine.backtest import simulate, summarize
@@ -124,6 +124,9 @@ def run(universe: str = "nifty500", out: Path = PROJECT_ROOT / "output") -> tupl
     out.mkdir(parents=True, exist_ok=True)
     stats.to_csv(out / "validation_stats.csv", index=False)
     decision.to_csv(out / "validation_decision.csv", index=False)
+    disabled = decision.loc[decision["verdict"] != "USABLE", "setup"].tolist()
+    save_validation(disabled, out / "validation.json", source="validation_decision.csv",
+                    target_r=settings.target_r)
     return stats, decision
 
 

@@ -9,10 +9,12 @@ three targets per stock. CSV and HTML files are optional.
 This is a research tool, not investment advice.
 
 **Status (2026-12-05): no setup passed the walk-forward check**
-(`output/validation.md`), so all 12 are disabled by default and `scan` returns
-no candidates. `backtest` and `chart` still test every setup. Put
-`disabled_setups = []` in `config.toml` to scan them anyway, and re-check with
-`python -m pa_scanner.validate` after changing any rule.
+(`output/validation.md`). The list of disabled setups is read from
+`output/validation.json` (written by `python -m pa_scanner.validate`), so all
+12 are disabled by default and `scan` hides them. `backtest` and `chart`
+still test every setup. Put `disabled_setups = []` in `config.toml` to
+override the validation, and re-check with `python -m pa_scanner.validate`
+after changing any rule.
 
 ## Install
 
@@ -74,20 +76,31 @@ Options shared by all commands:
 - `--config` another `config.toml`; `--out` another output folder.
 
 `scan` options: `--universe`, `--lookback N` (signals from the last N bars),
-`--capital` and `--risk-pct` (default 1; adds QTY = capital × risk% / risk
-per share), `--top N` (rows per side, default 20), `--no-color` (also off
-when `NO_COLOR` is set or output is piped), `-v` (progress logging),
-`--csv`, `--html`, `--open`.
+`--capital`, `--risk-pct` (default 1) and `--max-position-pct` (default 20):
+QTY = min(capital × risk% / risk per share, capital × max-position% / entry),
+shown as "(capped)" when the second is smaller. `--min-edge` (default 0.05),
+`--all` (also weak and disabled setups), `--details` (one sentence per
+stock), `--top N` (rows per side, default 20), `--no-color` (also off when
+`NO_COLOR` is set or output is piped), `-v` (progress logging), `--csv`,
+`--html`, `--open`.
 
 ### What `scan` prints
 
 A header (data date, universe, stocks scanned, setups found, disabled
-setups), then a green **BULLISH (buy stop)** and a red **BEARISH (sell stop)**
-table sorted by score:
+setups, filter), then a green **BULLISH (buy stop)** and a red **BEARISH
+(sell stop)** table:
 
-    #  STOCK  SETUP  CLOSE  ENTRY  STOP LOSS  T1  T2  T3 (basis)  RISK%  WIN%  EDGE  [QTY]
+    #  STOCK  SETUP  CONFLUENCE  CLOSE  ENTRY  STOP LOSS  T1  T2  T3 (basis)  RISK%  N  WIN%  EDGE  [QTY]
 
-and one sentence per stock, e.g.
+- One row per stock and side. When several setups fire together, SETUP
+  joins their names with " + ", CONFLUENCE counts them, and the prices come
+  from the setup with the best EDGE.
+- Sorted by EDGE (as shown, 2 decimals), then CONFLUENCE, then lower RISK%.
+- Shown only if EDGE >= `--min-edge` and the setup is enabled; a "Hidden:"
+  line under each table counts the rest (`--all` shows them, disabled
+  setups marked `[off]`).
+
+With `--details`, one sentence per stock follows each table, e.g.
 
     RELIANCE  BULLISH  High 2 buy: buy above 2,915.05, stop loss 2,860.95, T1 2,969.15,
     T2 3,023.25, T3 3,120.00 (MM leg). Valid for the next session only.
@@ -98,9 +111,9 @@ and one sentence per stock, e.g.
   failed breakouts the other side of the range (the extreme of the 20 bars
   before the signal). If that is not beyond T2, T3 = 3R. See
   `pa_scanner/engine/targets.py`.
-- WIN% and EDGE (average R after costs) are the stock's own backtest when
-  it has at least 10 trades of that setup, otherwise the whole universe,
-  marked `*`.
+- N, WIN% and EDGE (average R after costs) are the stock's own backtest
+  when it has at least 10 trades of that setup (N >= 10), otherwise the
+  whole universe, marked `*`.
 - Prices use Indian grouping (12,34,567.89) and are rounded to the 0.05 tick.
 
 ### Files (only when asked)
@@ -120,7 +133,7 @@ and one sentence per stock, e.g.
     min_bars = 250          # history needed before a stock is scanned
     min_price = 50          # rupees
     min_avg_turnover_cr = 5 # 20-day average turnover, crore rupees
-    disabled_setups = []    # scan these setups anyway (see below)
+    disabled_setups = []    # omit to use output/validation.json; [] = disable nothing
 
 ## The setups
 

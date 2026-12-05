@@ -43,16 +43,35 @@ CANDIDATE_COLUMNS = [
     "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
     "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left",
     "stock_trades", "stock_win_rate", "stock_avg_r",
-    "universe_trades", "universe_win_rate", "universe_avg_r", "score",
+    "universe_trades", "universe_win_rate", "universe_avg_r", "score", "disabled",
 ]
+MAX_POSITION_PCT = 20.0       # default cap: one position at most 20% of capital
 
 
-def position_size(capital: float, entry: float, stop: float, risk_per_trade_pct: float = 1.0) -> int:
-    """Shares to buy/sell so a stop-out loses ``risk_per_trade_pct`` % of capital."""
+def sized(
+    capital: float, entry: float, stop: float, risk_per_trade_pct: float = 1.0,
+    max_position_pct: float | None = None,
+) -> tuple[int, bool]:
+    """(qty, capped): qty = min(floor(capital x risk% / risk per share),
+    floor(capital x max_position% / entry)); capped is True when the second one is smaller."""
     risk_per_share = abs(entry - stop)
-    if risk_per_share <= 0 or capital <= 0:
-        return 0
-    return int(math.floor(capital * risk_per_trade_pct / 100 / risk_per_share))
+    if risk_per_share <= 0 or capital <= 0 or entry <= 0:
+        return 0, False
+    qty = int(math.floor(capital * risk_per_trade_pct / 100 / risk_per_share + 1e-9))
+    if max_position_pct is not None:
+        cap = int(math.floor(capital * max_position_pct / 100 / entry + 1e-9))
+        if cap < qty:
+            return cap, True
+    return qty, False
+
+
+def position_size(
+    capital: float, entry: float, stop: float, risk_per_trade_pct: float = 1.0,
+    max_position_pct: float | None = None,
+) -> int:
+    """Shares to buy/sell so a stop-out loses ``risk_per_trade_pct`` % of capital,
+    but at most ``max_position_pct`` % of capital in the position (None = no cap)."""
+    return sized(capital, entry, stop, risk_per_trade_pct, max_position_pct)[0]
 
 
 def blend_score(stock_trades: int, stock_avg_r: float, universe_avg_r: float) -> float:
@@ -149,17 +168,21 @@ def scan(
     capital: float | None = None,
     risk_per_trade_pct: float = 1.0,
     patch_nse: bool = False,
+    max_position_pct: float | None = MAX_POSITION_PCT,
+    include_disabled: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
     ``candidates.attrs["skipped"]`` counts the symbols left out, by reason.
-    With ``capital``, candidates get a ``qty`` column (see position_size).
+    With ``capital``, candidates get ``qty`` and ``qty_capped`` (see sized).
+    ``include_disabled`` also scans the disabled setups, marked in the ``disabled``
+    column (the terminal hides them unless asked).
     ``patch_nse`` fills the latest session from the NSE bhavcopy where Yahoo lacks it.
     """
     settings = settings or load_settings()
     started = time.monotonic()
     enabled = [name for name in SETUPS if name not in set(settings.disabled_setups)]
-    if not enabled:
+    if not enabled and not include_disabled:
         LOGGER.warning(
             "Every setup is disabled (Settings.disabled_setups, see output/validation.md): "
             "the scan will return no candidates. Set disabled_setups = [] in config.toml to scan anyway."
@@ -185,7 +208,8 @@ def scan(
                 continue
             prepared = prepare(df)
             signals = find_signals(
-                prepared, tick=settings.tick, disabled=settings.disabled_setups, prepared=True,
+                prepared, tick=settings.tick, prepared=True,
+                disabled=() if include_disabled else settings.disabled_setups,
             )
             last = len(prepared) - 1
             history = simulate(
@@ -207,16 +231,19 @@ def scan(
     trades = (pd.concat(trades_list, ignore_index=True) if trades_list
               else pd.DataFrame(columns=[*TRADE_COLUMNS, "symbol"]))
     candidates = _rank(pd.DataFrame(candidate_rows), trades)
-    if capital is not None and not candidates.empty:
-        candidates["qty"] = [
-            position_size(capital, e, s, risk_per_trade_pct)
-            for e, s in zip(candidates["entry_stop"], candidates["stop_loss"])
-        ]
+    candidates["disabled"] = candidates["setup"].isin(set(settings.disabled_setups)).astype(bool)
+    if capital is not None:
+        sizes = [sized(capital, e, s, risk_per_trade_pct, max_position_pct)
+                 for e, s in zip(candidates["entry_stop"], candidates["stop_loss"])]
+        candidates["qty"] = [q for q, _ in sizes]
+        candidates["qty_capped"] = [c for _, c in sizes]
     candidates.attrs["skipped"] = skipped
     candidates.attrs["session"] = session.isoformat()
     candidates.attrs["universe_size"] = total
     candidates.attrs["scanned"] = total - sum(skipped.values())
     candidates.attrs["disabled"] = [name for name in SETUPS if name in set(settings.disabled_setups)]
+    candidates.attrs["disabled_source"] = settings.disabled_source
+    candidates.attrs["target_r"] = settings.target_r
     LOGGER.info(
         "Scan for %s done in %.1fs: %d candidates from %d symbols; skipped %s",
         session, time.monotonic() - started, len(candidates), total - sum(skipped.values()),
@@ -228,7 +255,7 @@ def scan(
 def _rank(rows: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
     """Attach stock and universe statistics per setup, score and sort."""
     if rows.empty:
-        return pd.DataFrame(columns=CANDIDATE_COLUMNS)
+        return pd.DataFrame(columns=[c for c in CANDIDATE_COLUMNS if c != "disabled"])
     closed = trades[trades["exit_reason"] != "open"] if not trades.empty else trades
     universe = summarize(closed) if not closed.empty else pd.DataFrame()
     if not closed.empty:
@@ -248,4 +275,4 @@ def _rank(rows: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
         blend_score(n, s, u) for n, s, u in zip(out["stock_trades"], out["stock_avg_r"], out["universe_avg_r"])
     ]
     out = out.sort_values("score", ascending=False, na_position="last", kind="stable")
-    return out[CANDIDATE_COLUMNS].reset_index(drop=True)
+    return out[[c for c in CANDIDATE_COLUMNS if c != "disabled"]].reset_index(drop=True)

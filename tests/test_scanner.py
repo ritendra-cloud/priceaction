@@ -120,7 +120,8 @@ def test_scan_end_to_end(store):
         assert row.risk_pct == pytest.approx(risk / row.entry_stop * 100)
         assert row.trend in {"bull", "bear", "range"} and row.always_in in {-1, 0, 1}
         assert row.close == pytest.approx(frames[row.symbol]["close"].iloc[-1])
-        assert row.qty == position_size(1_000_000, row.entry_stop, row.stop_loss)
+        assert row.qty == position_size(1_000_000, row.entry_stop, row.stop_loss, max_position_pct=20)
+        assert row.qty * row.entry_stop <= 200_000
         assert row.score == pytest.approx(blend_score(row.stock_trades, row.stock_avg_r, row.universe_avg_r))
         # universe numbers match the trades table
         closed = trades[(trades.setup == row.setup) & (trades.exit_reason != "open")]
@@ -164,3 +165,14 @@ def test_tick_away_rounds_away_from_the_bar():
     assert tick_away(144.68, +1) == 144.70        # short stop goes up
     assert tick_away(150.95, +1) == 150.95        # already on the tick
     assert tick_away(150.95, -1) == 150.95
+
+
+def test_position_cap():
+    from pa_scanner.scanner import sized
+    # risk-based: 1% of 10 lakh / 5 = 2,000 shares = 2,10,000 > 20% of capital
+    assert sized(1_000_000, 105.0, 100.0, 1.0, 20) == (1904, True)       # floor(2,00,000 / 105)
+    assert sized(1_000_000, 105.0, 100.0, 1.0, None) == (2000, False)
+    assert sized(1_000_000, 100.0, 90.0, 1.0, 20) == (1000, False)       # 1,00,000 < cap
+    assert sized(1_000_000, 100.0, 103.0, 1.0, 20) == (2000, True)       # short: 3,333 by risk, capped
+    assert sized(1_000_000, 100.0, 95.0, 1.0, 20) == (2000, False)       # exactly the cap: not capped
+    assert position_size(1_000_000, 105.0, 100.0, max_position_pct=20) == 1904

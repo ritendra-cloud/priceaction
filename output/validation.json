@@ -1,0 +1,18 @@
+{
+  "disabled": [
+    "h2_bull",
+    "l2_bear",
+    "h1_strong",
+    "l1_strong",
+    "wedge_bottom",
+    "wedge_top",
+    "db_bull_flag",
+    "dt_bear_flag",
+    "failed_bo_long",
+    "failed_bo_short",
+    "ma_gap_bull",
+    "ma_gap_bear"
+  ],
+  "source": "validation_decision.csv",
+  "target_r": 2.0
+}

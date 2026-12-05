@@ -80,10 +80,13 @@ def cmd_scan(args) -> str:
     candidates, trades = scan(
         settings, lookback=args.lookback, update=args.provider != "offline",
         store=store, capital=args.capital, risk_per_trade_pct=args.risk_pct,
-        patch_nse=args.provider == "nse",
+        patch_nse=args.provider == "nse", max_position_pct=args.max_position_pct,
+        include_disabled=True,          # hidden unless --all, but countable
     )
     text = render(candidates, settings.universe, top=args.top, color=use_color(args),
-                  risk_pct=args.risk_pct if args.capital else None)
+                  risk_pct=args.risk_pct if args.capital else None,
+                  max_position_pct=args.max_position_pct, min_edge=args.min_edge,
+                  show_all=args.all, details=args.details)
     print(text)
     session = candidates.attrs["session"]
     if args.csv:
@@ -193,7 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lookback", type=int, default=1, help="signals from the last N bars (default 1)")
     p.add_argument("--capital", type=float, help="adds a qty column")
     p.add_argument("--risk-pct", type=float, default=1.0, help="risk per trade, %% of capital")
+    p.add_argument("--max-position-pct", type=float, default=20.0,
+                   help="cap one position at this %% of capital (default 20)")
     p.add_argument("--top", type=int, default=20, help="rows per side (default 20)")
+    p.add_argument("--min-edge", type=float, default=0.05,
+                   help="hide rows with EDGE below this, in R (default 0.05)")
+    p.add_argument("--all", action="store_true", help="show weak and disabled setups too")
+    p.add_argument("--details", action="store_true", help="one sentence per stock under each table")
     p.add_argument("--csv", action="store_true", help="also write candidates/trades/setup_stats CSVs")
     p.add_argument("--html", action="store_true", help="also write the HTML report with charts")
     p.add_argument("--open", action="store_true", help="write the HTML report and open it")

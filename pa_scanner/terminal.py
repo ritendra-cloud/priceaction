@@ -10,11 +10,13 @@ from __future__ import annotations
 import datetime as dt
 import math
 
+import numpy as np
 import pandas as pd
 
 from pa_scanner.engine.setups import SETUP_NAMES, SETUPS
 
-MIN_STOCK_TRADES = 10          # below this, WIN% and EDGE come from the whole universe
+MIN_STOCK_TRADES = 10          # below this, N, WIN% and EDGE come from the whole universe
+MIN_EDGE = 0.05                # default --min-edge
 GREEN, RED, BOLD, DIM, RESET = "\033[32m", "\033[31m", "\033[1m", "\033[2m", "\033[0m"
 FOOTER = "Entries are stop orders for the next session. If not triggered, the setup is cancelled. Not investment advice."
 SKIP_LABELS = {
@@ -54,52 +56,139 @@ def _paint(text: str, code: str, color: bool) -> str:
     return f"{code}{text}{RESET}" if color else text
 
 
-def _history(row) -> tuple[str, str]:
-    """WIN% and EDGE: stock-level with >= 10 trades, else universe-level marked '*'."""
+def history(row) -> tuple[int, float, float, bool]:
+    """(N, win rate, edge, is_universe): the stock's own record for the setup when it has
+    at least 10 trades, else the whole universe's."""
     if row["stock_trades"] >= MIN_STOCK_TRADES:
-        return f"{row['stock_win_rate']:.0%}", f"{row['stock_avg_r']:+.2f}"
-    if pd.isna(row["universe_win_rate"]):
-        return "-", "-"
-    return f"{row['universe_win_rate']:.0%}*", f"{row['universe_avg_r']:+.2f}*"
+        return int(row["stock_trades"]), row["stock_win_rate"], row["stock_avg_r"], False
+    return int(row["universe_trades"]), row["universe_win_rate"], row["universe_avg_r"], True
+
+
+def with_history(candidates: pd.DataFrame) -> pd.DataFrame:
+    """Candidates plus n / win / edge / universe columns (see history)."""
+    out = candidates.copy()
+    if "disabled" not in out:
+        out["disabled"] = False
+    stats = [history(r) for _, r in out.iterrows()]
+    out["n"] = [s[0] for s in stats]
+    out["win"] = pd.Series([s[1] for s in stats], index=out.index, dtype=float)
+    out["edge"] = pd.Series([s[2] for s in stats], index=out.index, dtype=float)
+    out["universe"] = [s[3] for s in stats]
+    return out
+
+
+def merge_setups(rows: pd.DataFrame) -> pd.DataFrame:
+    """One row per stock and side. SETUP joins the setup names with " + " (best EDGE
+    first); entry, stop, targets, N, WIN% and EDGE come from the setup with the best
+    EDGE (ties: lower risk); ``confluence`` counts the setups. ``rows`` needs with_history."""
+    if rows.empty:
+        return rows.assign(setup_names=pd.Series(dtype=str), confluence=pd.Series(dtype=int))
+    ordered = rows.assign(_edge=rows["edge"].fillna(-np.inf)).sort_values(
+        ["_edge", "risk_pct"], ascending=[False, True], kind="stable")
+    merged = []
+    for _, group in ordered.groupby(["symbol", "side"], sort=False):
+        best = group.iloc[0].copy()
+        best["setup_names"] = " + ".join(
+            setup_name(r.setup) + (" [off]" if r.disabled else "") for r in group.itertuples())
+        best["confluence"] = len(group)
+        merged.append(best)
+    return pd.DataFrame(merged).drop(columns="_edge").reset_index(drop=True)
+
+
+def sort_rows(rows: pd.DataFrame) -> pd.DataFrame:
+    """EDGE as shown (2 decimals) highest first; ties: more confluence, then lower RISK%."""
+    if rows.empty:
+        return rows
+    key = rows.assign(_edge=rows["edge"].round(2).fillna(-np.inf))
+    key = key.sort_values(["_edge", "confluence", "risk_pct"], ascending=[False, False, True], kind="stable")
+    return key.drop(columns="_edge").reset_index(drop=True)
+
+
+def select_rows(rows: pd.DataFrame, min_edge: float = MIN_EDGE, show_all: bool = False
+                ) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Filter one side's rows (with_history applied), merge and sort them.
+
+    Unless ``show_all``, a setup row is shown only if its setup is enabled and
+    EDGE >= min_edge. Returns (rows to show, hidden counts {"weak": n, "disabled": n}).
+    """
+    if show_all or rows.empty:
+        return sort_rows(merge_setups(rows)), {"weak": 0, "disabled": 0}
+    off = rows["disabled"].astype(bool)
+    weak = ~off & ~(rows["edge"] >= min_edge)
+    keep = rows[~off & ~weak]
+    return sort_rows(merge_setups(keep)), {"weak": int(weak.sum()), "disabled": int(off.sum())}
 
 
 def _valid_for(orders_left: int) -> str:
     return "Valid for the next session only." if orders_left <= 1 else f"Valid for the next {orders_left} sessions."
 
 
+def _qty(row) -> str:
+    return fmt_inr(row["qty"], 0) + (" (capped)" if row.get("qty_capped", False) else "")
+
+
+def _stat(text: str, universe: bool) -> str:
+    return text + ("*" if universe else "")
+
+
 def _table(rows: pd.DataFrame, with_qty: bool) -> list[str]:
-    columns = ["#", "STOCK", "SETUP", "CLOSE", "ENTRY", "STOP LOSS", "T1", "T2", "T3 (basis)",
-               "RISK%", "WIN%", "EDGE"] + (["QTY"] if with_qty else [])
-    left = {"STOCK", "SETUP", "T3 (basis)"}
+    columns = ["#", "STOCK", "SETUP", "CONFLUENCE", "CLOSE", "ENTRY", "STOP LOSS", "T1", "T2",
+               "T3 (basis)", "RISK%", "N", "WIN%", "EDGE"] + (["QTY"] if with_qty else [])
+    left = {"STOCK", "SETUP", "T3 (basis)", "QTY"}
     body = []
     for n, (_, row) in enumerate(rows.iterrows(), 1):
-        win, edge = _history(row)
+        u = bool(row["universe"])
         cells = [
-            str(n), stock(row["symbol"]), setup_name(row["setup"]), fmt_inr(row["close"]),
-            fmt_inr(row["entry_stop"]), fmt_inr(row["stop_loss"]), fmt_inr(row["t1"]),
-            fmt_inr(row["t2"]), f"{fmt_inr(row['t3'])} ({row['t3_basis']})",
-            f"{row['risk_pct']:.1f}", win, edge,
+            str(n), stock(row["symbol"]), row["setup_names"], str(int(row["confluence"])),
+            fmt_inr(row["close"]), fmt_inr(row["entry_stop"]), fmt_inr(row["stop_loss"]),
+            fmt_inr(row["t1"]), fmt_inr(row["t2"]), f"{fmt_inr(row['t3'])} ({row['t3_basis']})",
+            f"{row['risk_pct']:.1f}", _stat(fmt_inr(row["n"], 0), u),
+            "-" if pd.isna(row["win"]) else _stat(f"{row['win']:.0%}", u),
+            "-" if pd.isna(row["edge"]) else _stat(f"{row['edge']:+.2f}", u),
         ]
         if with_qty:
-            cells.append(fmt_inr(row["qty"], 0))
+            cells.append(_qty(row))
         body.append(cells)
     widths = [max(len(c), *(len(r[i]) for r in body)) for i, c in enumerate(columns)]
 
     def line(cells):
-        return "  ".join(c.ljust(w) if col in left else c.rjust(w) for c, w, col in zip(cells, widths, columns))
+        return "  ".join(c.ljust(w) if col in left else c.rjust(w)
+                         for c, w, col in zip(cells, widths, columns)).rstrip()
 
     return [line(columns), "  ".join("-" * w for w in widths), *(line(r) for r in body)]
 
 
 def _sentence(row, bullish: bool, with_qty: bool) -> str:
     verb = "buy above" if bullish else "sell below"
-    qty = f" Qty {fmt_inr(row['qty'], 0)}." if with_qty else ""
+    qty = f" Qty {_qty(row)}." if with_qty else ""
     return (
-        f"{stock(row['symbol'])}  {'BULLISH' if bullish else 'BEARISH'}  {setup_name(row['setup'])}: "
+        f"{stock(row['symbol'])}  {'BULLISH' if bullish else 'BEARISH'}  {row['setup_names']}: "
         f"{verb} {fmt_inr(row['entry_stop'])}, stop loss {fmt_inr(row['stop_loss'])}, "
         f"T1 {fmt_inr(row['t1'])}, T2 {fmt_inr(row['t2'])}, T3 {fmt_inr(row['t3'])} ({row['t3_basis']}). "
         f"{_valid_for(int(row['orders_left']))}{qty}"
     )
+
+
+def _hidden_line(hidden: dict[str, int], min_edge: float) -> str | None:
+    parts = []
+    if hidden["weak"]:
+        parts.append(f"{hidden['weak']} rows with edge below {min_edge:.2f}")
+    if hidden["disabled"]:
+        parts.append(f"{hidden['disabled']} rows from disabled setups")
+    return f"Hidden: {', '.join(parts)} (use --all to show)" if parts else None
+
+
+def _disabled_text(disabled: list[str], source: str | None) -> str:
+    if source == "config":
+        if not disabled:
+            return "none (validation overridden in config.toml)"
+        return ", ".join(setup_name(s) for s in disabled) + " (set in config.toml)"
+    if not disabled:
+        return "none (output/validation.json)"
+    if len(disabled) == len(SETUPS):
+        return (f"all {len(SETUPS)} (failed the walk-forward check, output/validation.json); "
+                "set disabled_setups = [] in config.toml to override")
+    return ", ".join(setup_name(s) for s in disabled) + " (output/validation.json)"
 
 
 def render(
@@ -108,50 +197,61 @@ def render(
     top: int = 20,
     color: bool = True,
     risk_pct: float | None = None,
+    max_position_pct: float | None = None,
+    min_edge: float = MIN_EDGE,
+    show_all: bool = False,
+    details: bool = False,
 ) -> str:
     """The full terminal report for a scan result (see scanner.scan)."""
     attrs = candidates.attrs
     session = dt.date.fromisoformat(attrs["session"])
     with_qty = "qty" in candidates.columns
     skipped = attrs.get("skipped", {})
-    disabled = attrs.get("disabled", [])
-    buys = candidates[candidates["side"] == "BUY"] if not candidates.empty else candidates
-    sells = candidates[candidates["side"] == "SELL"] if not candidates.empty else candidates
+    target_r = attrs.get("target_r", 2.0)
+    rows = with_history(candidates)
+    sides = {side: rows[rows["side"] == side] if not rows.empty else rows for side in ("BUY", "SELL")}
+    stocks = rows.groupby(["symbol", "side"]).ngroups if not rows.empty else 0
 
     skip_text = ", ".join(f"{n} {SKIP_LABELS.get(k, k)}" for k, n in skipped.items())
-    if len(disabled) == len(SETUPS):
-        disabled_text = (f"all {len(SETUPS)} (failed the walk-forward check, see output/validation.md); "
-                         "set disabled_setups = [] in config.toml to scan them")
-    else:
-        disabled_text = ", ".join(setup_name(s) for s in disabled) or "none"
-
     out = [
         _paint("PRICE ACTION SCANNER  (NSE daily bars, Al Brooks setups)", BOLD, color),
         f"Data as of    : {session:%a} {session.day} {session:%b %Y} (last completed session)",
         f"Universe      : {universe}, {attrs.get('scanned', '?')} of {attrs.get('universe_size', '?')} stocks scanned"
         + (f" (skipped: {skip_text})" if skip_text else ""),
-        f"Setups found  : {len(candidates)} ({len(buys)} bullish, {len(sells)} bearish)",
-        f"Disabled      : {disabled_text}",
+        f"Setups found  : {len(rows)} ({len(sides['BUY'])} bullish, {len(sides['SELL'])} bearish)"
+        f" on {stocks} stock/side rows",
+        f"Disabled      : {_disabled_text(attrs.get('disabled', []), attrs.get('disabled_source'))}",
+        "Shown         : " + ("everything (--all)" if show_all
+                              else f"EDGE >= {min_edge:.2f} and enabled setups only; sorted by EDGE"),
     ]
     if with_qty and risk_pct is not None:
-        out.append(f"Position size : QTY risks {risk_pct:g}% of capital if the stop loss is hit")
+        cap = f", at most {max_position_pct:g}% of capital per position" if max_position_pct else ""
+        out.append(f"Position size : QTY risks {risk_pct:g}% of capital at the stop loss{cap}")
 
-    any_universe_stats = False
-    for title, rows, code, bullish in (("BULLISH (buy stop)", buys, GREEN, True),
-                                       ("BEARISH (sell stop)", sells, RED, False)):
-        out += ["", _paint(f"{title}: {len(rows)}" + (f", top {top} shown" if len(rows) > top else ""),
-                           BOLD + code, color)]
-        if rows.empty:
+    any_universe = False
+    for title, side, code, bullish in (("BULLISH (buy stop)", "BUY", GREEN, True),
+                                       ("BEARISH (sell stop)", "SELL", RED, False)):
+        shown_rows, hidden = select_rows(sides[side], min_edge, show_all)
+        count = f"{len(shown_rows)}" + (f", top {top} shown" if len(shown_rows) > top else "")
+        out += ["", _paint(f"{title}: {count}", BOLD + code, color)]
+        shown = shown_rows.head(top)
+        if shown.empty:
             out.append("  none")
-            continue
-        shown = rows.head(top)
-        table = _table(shown, with_qty)
-        out += [_paint(table[0], code, color), table[1], *table[2:], ""]
-        out += [_sentence(row, bullish, with_qty) for _, row in shown.iterrows()]
-        any_universe_stats |= bool((shown["stock_trades"] < MIN_STOCK_TRADES).any())
+        else:
+            table = _table(shown, with_qty)
+            out += [_paint(table[0], code, color), table[1], *table[2:]]
+            any_universe |= bool(shown["universe"].any())
+        note = _hidden_line(hidden, min_edge)
+        if note:
+            out.append(_paint(note, DIM, color))
+        if details and not shown.empty:
+            out += [""] + [_sentence(row, bullish, with_qty) for _, row in shown.iterrows()]
 
-    out.append("")
-    out.append("WIN% = historical win rate, EDGE = average result in R after costs (backtest, target 2R)."
-               + (" * = whole universe, the stock has fewer than 10 trades of this setup." if any_universe_stats else ""))
-    out.append(_paint(FOOTER, DIM, color))
+    out += [
+        "",
+        f"N = past trades behind WIN% and EDGE. EDGE = average result in R after costs (backtest, target {target_r:g}R)."
+        + (" * = whole universe (the stock has fewer than 10 trades of that setup)." if any_universe else ""),
+        "CONFLUENCE = setups firing on the same stock and side; ENTRY and STOP LOSS come from the one with the best EDGE.",
+        _paint(FOOTER, DIM, color),
+    ]
     return "\n".join(out)
