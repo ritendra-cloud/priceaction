@@ -106,6 +106,11 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
   an ETA after 3 seconds). Piped, or with `--quiet`, each phase prints one
   summary line.
 - Ctrl+C stops cleanly: every chunk downloaded so far is already saved.
+- The header shows the provider (`OFFLINE: ...` with `--provider offline`),
+  where the stored data came from (`Data source: yahoo 2,540, nse_eod 20,
+  legacy 52`, from `data/research_history/data_store_meta.json`; files saved
+  before that record existed count as legacy) and a yellow warning when more
+  than 5% of the stored symbols end before the latest session.
 
 ### What `scan` prints
 

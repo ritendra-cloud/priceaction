@@ -5,6 +5,10 @@ Files (Yahoo column names, split/dividend adjusted, auto_adjust=True):
     benchmark/^NSEI.parquet       indices
     nse_eod_patches.json          dates appended from the NSE bhavcopy (raw
                                   prices), replaced by Yahoo on the next update
+    data_store_meta.json          per ticker, the last save: source (yahoo /
+                                  nse_eod), last_downloaded_at (IST),
+                                  last_bar_date, rows_added. Files without an
+                                  entry predate it and count as "legacy".
 
 ``load`` returns the OHLC contract from ohlc.py (lower-case float columns,
 "date" index, completed sessions only).
@@ -28,7 +32,7 @@ from typing import Callable, Iterable
 import pandas as pd
 
 from pa_scanner import PROJECT_ROOT
-from pa_scanner.data.calendar import latest_completed_session, previous_nse_session
+from pa_scanner.data.calendar import IST, latest_completed_session, previous_nse_session
 from pa_scanner.data.history import atomic_parquet, validate
 from pa_scanner.data.ohlc import normalize_ohlc
 from pa_scanner.data.symbols import normalize_market_symbol, resolve_symbol_identity
@@ -39,6 +43,8 @@ LOGGER = logging.getLogger(__name__)
 REFETCH_ROWS = 5            # re-download the last 5 stored days to pick up corrections
 BREAK_THRESHOLD = 0.02      # stored vs fresh close differs by >2% => new split/bonus
 PATCH_FILE = "nse_eod_patches.json"
+META_FILE = "data_store_meta.json"
+LEGACY = "legacy"
 
 
 @dataclass
@@ -112,6 +118,43 @@ class DailyStore:
 
     # ---- NSE patch sidecar ---------------------------------------------------
 
+    # ---- source records ------------------------------------------------------
+
+    def load_meta(self) -> dict[str, dict]:
+        path = self.root / META_FILE
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("Could not read %s (%s); treating sources as unknown", path, exc)
+            return {}
+
+    def _save_meta(self, meta: dict[str, dict]) -> None:
+        path = self.root / META_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(dict(sorted(meta.items())), indent=1) + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    def _record(self, meta: dict, ticker: str, source: str, frame: pd.DataFrame, rows_added: int) -> None:
+        meta[ticker] = {
+            "source": source,
+            "last_downloaded_at": dt.datetime.now(IST).isoformat(timespec="seconds"),
+            "last_bar_date": frame.index.max().date().isoformat(),
+            "rows_added": int(rows_added),
+        }
+
+    def sources(self, symbols: Iterable[str]) -> dict[str, int]:
+        """Stored files by source of their last save: {"yahoo": n, "nse_eod": n, "legacy": n}."""
+        meta = self.load_meta()
+        counts: dict[str, int] = {}
+        for ticker in dict.fromkeys(self.ticker(s) for s in symbols if str(s).strip()):
+            if self.path(ticker).exists():
+                source = meta.get(ticker, {}).get("source", LEGACY)
+                counts[source] = counts.get(source, 0) + 1
+        return counts
+
     def _load_patches(self) -> dict[str, list[str]]:
         path = self.root / PATCH_FILE
         try:
@@ -181,6 +224,7 @@ class DailyStore:
         plan = plan or self.plan(symbols, refresh=refresh)
         session = plan.session
         patches = self._load_patches()
+        meta = self.load_meta()
         progress = progress or _NoProgress()
         LOGGER.info(
             "Update to %s: %d symbols, %d already up to date, %d incremental, %d full",
@@ -233,6 +277,7 @@ class DailyStore:
                         merged = pd.concat([old.loc[~old.index.isin(fresh.index)], fresh]).sort_index()
                         merged, _ = validate(merged)
                         atomic_parquet(merged, self.path(ticker))
+                        self._record(meta, ticker, "yahoo", merged, len(merged) - len(old))
                         if ticker in patches:
                             covered = {d.date().isoformat() for d in fresh.index}
                             patches[ticker] = [d for d in patches[ticker] if d not in covered]
@@ -251,6 +296,7 @@ class DailyStore:
                             progress.advance(1, "failed")
                             continue
                         atomic_parquet(fresh, self.path(ticker))
+                        self._record(meta, ticker, "yahoo", fresh, len(fresh))
                         patches.pop(ticker, None)
                         downloaded_full.append(ticker)
                         progress.advance(1, "ok")
@@ -259,6 +305,7 @@ class DailyStore:
             raise
         finally:
             self._save_patches(patches)
+            self._save_meta(meta)
             elapsed = time.monotonic() - started
             self.last_summary = summary = {
                 "session": session.isoformat(),
@@ -302,6 +349,7 @@ class DailyStore:
         session = latest_completed_session(self.clock())
         previous = previous_nse_session(session)
         patches = self._load_patches()
+        meta = self.load_meta()
         result: dict[str, list[str]] = defaultdict(list)
         for ticker in dict.fromkeys(self.ticker(s) for s in symbols):
             old = self._read_raw(ticker)
@@ -322,9 +370,12 @@ class DailyStore:
             row = pd.DataFrame([record.as_ohlcv_row()], index=pd.DatetimeIndex([pd.Timestamp(session)]))
             merged, _ = validate(pd.concat([old, row]))
             atomic_parquet(merged, self.path(ticker))
+            self._record(meta, ticker, "nse_eod", merged, len(merged) - len(old))
             patches.setdefault(ticker, []).append(session.isoformat())
             result["patched"].append(ticker)
         self._save_patches(patches)
+        if result.get("patched"):
+            self._save_meta(meta)
         LOGGER.info(
             "NSE EOD patch for %s: %s", session,
             ", ".join(f"{k} {len(v)}" for k, v in result.items()) or "nothing to do",

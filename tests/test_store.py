@@ -231,12 +231,14 @@ def test_nse_patch_then_overwritten_by_yahoo(env):
     assert store.load("AAA")["close"].iloc[-1] == 999.0
     sidecar = json.loads((store.root / "nse_eod_patches.json").read_text())
     assert sidecar == {"AAA.NS": ["2026-12-04"]}
+    assert store.sources(["AAA"]) == {"nse_eod": 1}
 
     # The patched row differs from Yahoo by far more than 2%, but it is not a break:
     summary = store.update(["AAA"])
     assert summary["updated"] == 1 and summary["rebuilt_after_break"] == []
     assert store.load("AAA")["close"].iloc[-1] == truth["AAA.NS"]["Close"].iloc[-1]
     assert not (store.root / "nse_eod_patches.json").exists()
+    assert store.sources(["AAA"]) == {"yahoo": 1}
 
 
 def test_patch_does_not_bridge_gaps(env):

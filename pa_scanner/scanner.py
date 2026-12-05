@@ -196,6 +196,8 @@ def scan(
     report = reporter or Reporter.silent()
     session = latest_completed_session(store.clock())
     day = f"{session:%a} {session.day} {session:%b %Y}"
+    provider = "offline" if not update else ("nse" if patch_nse else "yahoo")
+    update_counts: dict[str, int] = {}
 
     # [1/4] + [2/4]: bring the store up to date
     if update:
@@ -206,9 +208,14 @@ def scan(
         report.phase(2, f"Downloading {plan.todo:,} symbols")
         with report.bar(len(plan.tickers), "Downloading") as bar:
             summary = store.update(symbols, progress=bar, plan=plan)
+        update_counts = {"downloaded": summary["updated"] + summary["full_downloads"]
+                         + len([t for t in summary["rebuilt_after_break"] if t not in summary["failed"]]),
+                         "cached": summary["cached"], "failed": len(summary["failed"]),
+                         "skipped": len(summary["skipped"])}
         if patch_nse:
             patched = store.patch_latest_from_nse_eod(symbols)
-            report.note(f"NSE bhavcopy: {len(patched.get('patched', [])):,} symbols filled for {day}")
+            update_counts["nse_patched"] = len(patched.get("patched", []))
+            report.note(f"NSE bhavcopy: {update_counts['nse_patched']:,} symbols filled for {day}")
         report.failures(summary["failed_reasons"], summary["skipped"], session.isoformat())
     else:
         report.start(1, "Checking data store")
@@ -220,6 +227,7 @@ def scan(
     candidate_rows: list[dict] = []
     found: dict[str, pd.DataFrame] = {}
     skipped: dict[str, int] = {}
+    last_dates: list = []                 # last stored date of every symbol with a file
     total = len(symbols)
     report.phase(3, "Scanning setups")
     with report.bar(total, "Scanning") as bar:
@@ -227,6 +235,8 @@ def scan(
             status = "ok"
             try:
                 df = store.load(symbol)
+                if len(df):
+                    last_dates.append(df.index[-1].date())
                 reason = skip_reason(df, settings, session)
                 if reason:
                     skipped[reason] = skipped.get(reason, 0) + 1
@@ -278,6 +288,12 @@ def scan(
     candidates.attrs["disabled"] = [name for name in SETUPS if name in set(settings.disabled_setups)]
     candidates.attrs["disabled_source"] = settings.disabled_source
     candidates.attrs["target_r"] = settings.target_r
+    candidates.attrs["provider"] = provider
+    candidates.attrs["update"] = update_counts
+    candidates.attrs["sources"] = store.sources(symbols)
+    candidates.attrs["with_data"] = len(last_dates)
+    candidates.attrs["stale"] = sum(d < session for d in last_dates)
+    candidates.attrs["data_as_of"] = max(last_dates).isoformat() if last_dates else None
     LOGGER.info(
         "Scan for %s done in %.1fs: %d candidates from %d symbols; skipped %s",
         session, time.monotonic() - started, len(candidates), total - sum(skipped.values()),

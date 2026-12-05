@@ -17,7 +17,9 @@ from pa_scanner.engine.setups import SETUP_NAMES, SETUPS
 
 MIN_STOCK_TRADES = 10          # below this, N, WIN% and EDGE come from the whole universe
 MIN_EDGE = 0.05                # default --min-edge
-GREEN, RED, BOLD, DIM, RESET = "\033[32m", "\033[31m", "\033[1m", "\033[2m", "\033[0m"
+GREEN, RED, YELLOW, BOLD, DIM, RESET = (
+    "\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[2m", "\033[0m")
+STALE_WARN_SHARE = 0.05        # warn when more than 5% of stored symbols are behind
 FOOTER = "Entries are stop orders for the next session. If not triggered, the setup is cancelled. Not investment advice."
 SKIP_LABELS = {
     "low_price": "low price", "low_turnover": "low turnover", "too_few_bars": "short history",
@@ -182,6 +184,39 @@ def _hidden_line(hidden: dict[str, int], min_edge: float) -> str | None:
     return f"Hidden: {', '.join(parts)} (use --all to show)" if parts else None
 
 
+def _day(iso: str | None) -> str:
+    if not iso:
+        return "?"
+    d = dt.date.fromisoformat(iso)
+    return f"{d:%a} {d.day} {d:%b %Y}"
+
+
+def _data_lines(attrs: dict, session: dt.date, color: bool) -> list[str]:
+    """Provider, data sources and the stale-data warning."""
+    lines = []
+    provider = attrs.get("provider")
+    counts = attrs.get("update") or {}
+    if provider == "offline":
+        lines.append(_paint(f"OFFLINE: no downloads, using stored data as of {_day(attrs.get('data_as_of'))}",
+                            YELLOW, color))
+    elif provider:
+        detail = ", ".join(f"{fmt_inr(counts[k], 0)} {k}" for k in ("downloaded", "cached", "failed", "skipped")
+                           if k in counts)
+        if provider == "nse":
+            detail += f", NSE bhavcopy filled {fmt_inr(counts.get('nse_patched', 0), 0)}"
+        lines.append(f"Provider      : {provider}" + (f" ({detail})" if detail else ""))
+    sources = attrs.get("sources")
+    if sources:
+        order = ["yahoo", "nse_eod", "legacy"] + sorted(set(sources) - {"yahoo", "nse_eod", "legacy"})
+        lines.append("Data source   : " + ", ".join(f"{k} {fmt_inr(sources[k], 0)}" for k in order if k in sources))
+    with_data, stale = attrs.get("with_data") or 0, attrs.get("stale") or 0
+    if with_data and stale / with_data > STALE_WARN_SHARE:
+        lines.append(_paint(f"WARNING: {fmt_inr(stale, 0)} of {fmt_inr(with_data, 0)} stored symbols "
+                            f"({stale / with_data:.1%}) end before {session:%a} {session.day} {session:%b %Y} "
+                            "(not updated, suspended or delisted)", YELLOW, color))
+    return lines
+
+
 def _disabled_text(disabled: list[str], source: str | None) -> str:
     if source == "config":
         if not disabled:
@@ -220,6 +255,7 @@ def render(
     out = [
         _paint("PRICE ACTION SCANNER  (NSE daily bars, Al Brooks setups)", BOLD, color),
         f"Data as of    : {session:%a} {session.day} {session:%b %Y} (last completed session)",
+        *_data_lines(attrs, session, color),
         f"Universe      : {universe}, {_count(attrs.get('scanned'))} of {_count(attrs.get('universe_size'))} stocks scanned"
         + (f" (skipped: {skip_text})" if skip_text else ""),
         f"Setups found  : {len(rows)} ({len(sides['BUY'])} bullish, {len(sides['SELL'])} bearish)"

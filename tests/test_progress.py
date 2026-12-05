@@ -166,3 +166,39 @@ def test_update_keeps_saved_chunks_on_ctrl_c(tmp_path, monkeypatch):
     assert sorted(store.symbols()) == ["S0.NS", "S1.NS"]                  # first chunk saved
     assert store.last_summary["interrupted"] and store.last_summary["full_downloads"] == 2
     assert isinstance(store.load("S0"), pd.DataFrame)
+
+
+# ---- source records (data_store_meta.json) --------------------------------------
+
+def test_every_save_records_its_source(tmp_path, monkeypatch):
+    import json
+    full = sessions("2026-10-01", "2026-12-04")
+    truth = {"AAA.NS": make_frame(full, 100), "BBB.NS": make_frame(full, 200)}
+    monkeypatch.setattr(yahoo.yf, "download", FakeYahoo(truth))
+    store = DailyStore(root=tmp_path / "hist", history_start="2026-10-01",
+                       downloader=YahooDownloader(unavailable_dir=tmp_path / "u"), clock=lambda: SAT_DEC_5)
+    save(store, "AAA.NS", truth["AAA.NS"].loc[:"2026-11-27"])       # 5 rows behind
+    save(store, "OLD.NS", truth["BBB.NS"])                           # never saved by the store: legacy
+    store.update(["AAA", "BBB"])
+    meta = json.loads((store.root / "data_store_meta.json").read_text())
+    assert meta["AAA.NS"]["source"] == "yahoo" and meta["AAA.NS"]["rows_added"] == 5
+    assert meta["BBB.NS"]["rows_added"] == len(full) and meta["BBB.NS"]["last_bar_date"] == "2026-12-04"
+    assert meta["AAA.NS"]["last_downloaded_at"].endswith("+05:30")
+    assert store.sources(["AAA", "BBB", "OLD", "MISSING"]) == {"yahoo": 2, "legacy": 1}
+
+
+def test_header_provider_sources_and_stale_warning():
+    from pa_scanner.terminal import render
+    from tests.test_terminal import frame
+    df = frame([])
+    df.attrs.update(provider="yahoo", update={"downloaded": 1933, "cached": 496, "failed": 0, "skipped": 0},
+                    sources={"legacy": 52, "yahoo": 2540, "nse_eod": 20}, with_data=2612, stale=100)
+    text = render(df, "all_nse", color=True)
+    assert "Provider      : yahoo (1,933 downloaded, 496 cached, 0 failed, 0 skipped)" in text
+    assert "Data source   : yahoo 2,540, nse_eod 20, legacy 52" in text
+    assert "WARNING" not in text                                      # 3.8% stale
+    df.attrs.update(stale=200, provider="offline", data_as_of="2026-12-04")
+    text = render(df, "all_nse", color=True)
+    assert "\033[33mWARNING: 200 of 2,612 stored symbols (7.7%) end before Fri 4 Dec 2026" in text
+    assert "\033[33mOFFLINE: no downloads, using stored data as of Fri 4 Dec 2026" in text
+    assert "Provider" not in text
