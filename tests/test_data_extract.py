@@ -6,6 +6,7 @@ import ast
 import datetime as dt
 import io
 import json
+import sys
 import zipfile
 from pathlib import Path
 
@@ -23,8 +24,7 @@ PKG_DIR = Path(pa_scanner.__file__).parent
 
 def test_package_imports_only_itself_and_libraries():
     allowed = {"pa_scanner", "__future__", "pandas", "numpy", "yfinance", "requests"}
-    stdlib = {"ast", "dataclasses", "datetime", "io", "json", "logging", "os", "pathlib",
-              "tempfile", "threading", "time", "typing", "zipfile", "zoneinfo"}
+    stdlib = set(sys.stdlib_module_names)
     for path in PKG_DIR.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
@@ -68,8 +68,9 @@ def test_calendar_sessions():
 
 def test_latest_completed_session():
     ist = calendar.IST
-    assert calendar.latest_completed_session(dt.datetime(2026, 12, 4, 15, 29, tzinfo=ist)) == dt.date(2026, 12, 3)
-    assert calendar.latest_completed_session(dt.datetime(2026, 12, 4, 15, 30, tzinfo=ist)) == dt.date(2026, 12, 4)
+    # 15:30 close + 15-minute buffer
+    assert calendar.latest_completed_session(dt.datetime(2026, 12, 4, 15, 44, tzinfo=ist)) == dt.date(2026, 12, 3)
+    assert calendar.latest_completed_session(dt.datetime(2026, 12, 4, 15, 45, tzinfo=ist)) == dt.date(2026, 12, 4)
     assert calendar.latest_completed_session(dt.datetime(2026, 12, 6, 12, 0, tzinfo=ist)) == dt.date(2026, 12, 4)
 
 

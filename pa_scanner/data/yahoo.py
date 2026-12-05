@@ -138,19 +138,104 @@ class YahooDownloader:
             return None
         if isinstance(frame.columns, pd.MultiIndex):
             frame.columns = frame.columns.droplevel(1)
-        actions = self._corporate_actions(frame)
-        if not set(OHLCV).issubset(frame.columns):
-            self._mark_unavailable(symbol, "Missing OHLCV columns")
+        cleaned, reason = self._finish(frame)
+        if cleaned is None:
+            self._mark_unavailable(symbol, reason)
             return None
         self._clear_unavailable(symbol)
+        return cleaned
+
+    def _finish(self, frame: pd.DataFrame) -> tuple[pd.DataFrame | None, str]:
+        """Single-level Yahoo frame -> clean OHLCV with attrs, or (None, reason)."""
+        actions = self._corporate_actions(frame)
+        if not set(OHLCV).issubset(frame.columns):
+            return None, "Missing OHLCV columns"
         frame = self._clean_ohlcv(frame[OHLCV].copy())
         if frame.empty:
-            self._mark_unavailable(symbol, "No complete OHLCV rows")
-            return None
+            return None, "No complete OHLCV rows"
         if getattr(frame.index, "tz", None) is not None:
             frame.index = frame.index.tz_localize(None)
         frame.columns.name = None
         frame.attrs["corporate_actions"] = actions
         frame.attrs["corporate_action_fingerprint"] = json.dumps(actions, sort_keys=True, separators=(",", ":"))
         frame.attrs["history_adjustment_basis"] = ADJUSTMENT_BASIS
-        return frame
+        return frame, ""
+
+    @staticmethod
+    def _split_batch(raw: pd.DataFrame | None, tickers: list[str]) -> dict[str, pd.DataFrame]:
+        """Split a multi-ticker yf.download result into one frame per ticker."""
+        if raw is None or raw.empty:
+            return {}
+        if not isinstance(raw.columns, pd.MultiIndex):
+            return {tickers[0]: raw} if len(tickers) == 1 else {}
+        for level in range(raw.columns.nlevels):
+            present = set(raw.columns.get_level_values(level))
+            if present & set(tickers):
+                return {
+                    ticker: raw.xs(ticker, axis=1, level=level).dropna(how="all")
+                    for ticker in tickers
+                    if ticker in present
+                }
+        return {}
+
+    def download_batch(
+        self,
+        symbols: list[str],
+        start: str | dt.date = DEFAULT_START,
+        end: str | dt.date | None = None,
+        chunk_size: int = 50,
+        retries: int = 3,
+        backoff_seconds: float = 2.0,
+        on_chunk=None,
+    ) -> dict[str, pd.DataFrame]:
+        """Download many tickers, ``chunk_size`` per yf.download call.
+
+        Each chunk gets up to ``retries`` attempts; later attempts ask only for
+        the tickers still missing and wait backoff_seconds * 2**(attempt-1).
+        Tickers still empty after the last attempt get an unavailable marker
+        and are skipped for ``retry_hours``. ``on_chunk(n)`` is called after
+        each chunk with the number of tickers it covered.
+        Returns {ticker: frame} in the same shape as ``download``.
+        """
+        wanted = list(dict.fromkeys(symbols))
+        todo = [s for s in wanted if self.force or not self._recently_unavailable(s)]
+        results: dict[str, pd.DataFrame] = {}
+        for offset in range(0, len(todo), chunk_size):
+            chunk = todo[offset:offset + chunk_size]
+            pending = list(chunk)
+            reasons = {ticker: "No Yahoo data" for ticker in chunk}
+            for attempt in range(retries):
+                if not pending:
+                    break
+                if attempt:
+                    time.sleep(backoff_seconds * 2 ** (attempt - 1))
+                try:
+                    raw = yf.download(
+                        pending,
+                        start=str(start),
+                        end=str(end) if end is not None else None,
+                        interval="1d",
+                        group_by="ticker",
+                        auto_adjust=True,
+                        actions=True,
+                        progress=False,
+                        threads=True,
+                    )
+                except Exception as exc:
+                    LOGGER.debug("Batch download failed (attempt %s): %s", attempt + 1, exc)
+                    for ticker in pending:
+                        reasons[ticker] = str(exc)
+                    continue
+                for ticker, frame in self._split_batch(raw, pending).items():
+                    cleaned, reason = self._finish(frame)
+                    if cleaned is None:
+                        reasons[ticker] = reason
+                    else:
+                        results[ticker] = cleaned
+                        self._clear_unavailable(ticker)
+                pending = [ticker for ticker in pending if ticker not in results]
+            for ticker in pending:
+                self._mark_unavailable(ticker, reasons[ticker])
+            if on_chunk is not None:
+                on_chunk(len(chunk))
+        return results

@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 NSE_CLOSE_TIME_IST = dt.time(15, 30)
+# A session counts as completed only 15 minutes after the close.
+COMPLETION_BUFFER = dt.timedelta(minutes=15)
 
 # NSE Capital Market circular NSE/CMTR/71775 plus the 15-Jan-2026 amendment
 # NSE/CMTR/72260. Only 2026 is listed: other years fall back to weekdays.
@@ -68,9 +70,15 @@ def _ist_now(now: dt.datetime | None = None) -> dt.datetime:
     return current.astimezone(IST)
 
 
-def latest_completed_session(now: dt.datetime | None = None) -> dt.date:
-    """Latest NSE session whose 15:30 IST close has passed."""
+def latest_completed_session(
+    now: dt.datetime | None = None, buffer: dt.timedelta = COMPLETION_BUFFER,
+) -> dt.date:
+    """Latest NSE session whose 15:30 IST close plus ``buffer`` has passed.
+
+    ``now`` may be naive (taken as IST) or tz-aware; default is the real clock.
+    """
     current = _ist_now(now)
-    if is_nse_session(current.date()) and current.time() >= NSE_CLOSE_TIME_IST:
+    completed_at = (dt.datetime.combine(current.date(), NSE_CLOSE_TIME_IST) + buffer).time()
+    if is_nse_session(current.date()) and current.time() >= completed_at:
         return current.date()
     return previous_nse_session(current.date())

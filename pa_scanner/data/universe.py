@@ -17,10 +17,11 @@ import pandas as pd
 import requests
 
 from pa_scanner import UNIVERSE_DIR
-from pa_scanner.data.symbols import normalize_market_symbol
+from pa_scanner.data.symbols import canonical_symbol, normalize_market_symbol
 
 LOGGER = logging.getLogger(__name__)
 
+NIFTY_50_URL: Final[str] = "https://archives.nseindia.com/content/indices/ind_nifty50list.csv"
 NIFTY_500_URL: Final[str] = "https://archives.nseindia.com/content/indices/ind_nifty500list.csv"
 NSE_EQUITY_LIST_URL: Final[str] = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 
@@ -235,3 +236,63 @@ def get_main_nse_equity_symbols(
 def build_nse_universe(cache_dir: str | Path = UNIVERSE_DIR) -> tuple[list[str], dict[str, int | str]]:
     """Return the official NSE EQ-series Yahoo symbol universe."""
     return get_main_nse_equity_symbols(cache_dir=cache_dir)
+
+
+# ---- load_universe -------------------------------------------------------------
+
+UNIVERSES: Final[tuple[str, ...]] = ("nifty50", "nifty500", "top1000", "nifty_it", "all_nse", "curated")
+
+
+def _bare(tickers: list[str]) -> list[str]:
+    """RELIANCE.NS -> RELIANCE. BSE tickers keep .BO so the data layer can't mistake them for NSE."""
+    out = []
+    for ticker in tickers:
+        ticker = normalize_market_symbol(ticker)
+        out.append(ticker if ticker.endswith(".BO") else canonical_symbol(ticker))
+    return list(dict.fromkeys(out))
+
+
+def _nifty50_tickers(cache_dir: Path, refresh: bool) -> list[str]:
+    path = cache_dir / "nifty50_universe.csv"
+    if refresh or not path.exists():
+        response = requests.get(NIFTY_50_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        response.raise_for_status()
+        frame = pd.read_csv(io.StringIO(response.text))
+        frame.columns = frame.columns.astype(str).str.strip()
+        symbols = frame["Symbol"].astype(str).str.strip().str.upper() + ".NS"
+        pd.DataFrame({"Symbol": symbols}).to_csv(path, index=False)
+    return _load_symbol_csv(path)
+
+
+def load_universe(name: str, cache_dir: str | Path = UNIVERSE_DIR, refresh: bool = False) -> list[str]:
+    """Symbols of a universe WITHOUT the .NS suffix (RELIANCE, TCS, ...).
+
+    nifty50   universe/nifty50_universe.csv (downloaded from NSE the first time)
+    nifty500  universe/nifty500_universe.csv
+    top1000   universe/top1000_universe.csv
+    nifty_it  universe/nifty_it_symbols.csv
+    all_nse   universe/nse_equity_universe.csv (EQUITY_L), series EQ only
+    curated   universe/curated.csv (BSE names keep their .BO suffix)
+
+    Offline by default; ``refresh=True`` re-downloads nifty50 / nifty500 / all_nse from NSE.
+    """
+    cache_dir = Path(cache_dir)
+    if name == "nifty50":
+        tickers = _nifty50_tickers(cache_dir, refresh)
+    elif name == "nifty500":
+        if refresh:
+            NiftyUniverseProvider(cache_dir=cache_dir).get_metadata(refresh=True)
+            meta = pd.read_csv(cache_dir / "nifty500_metadata.csv")
+            meta[["Symbol"]].to_csv(cache_dir / "nifty500_universe.csv", index=False)
+        tickers = _load_symbol_csv(cache_dir / "nifty500_universe.csv")
+    elif name == "top1000":
+        tickers = get_top1000_symbols(cache_dir)
+    elif name == "nifty_it":
+        tickers = get_nifty_it_symbols(cache_dir)
+    elif name == "all_nse":
+        tickers, _info = get_main_nse_equity_symbols(cache_dir, max_age_days=0 if refresh else 10**6)
+    elif name == "curated":
+        tickers = get_curated_symbols(cache_dir)
+    else:
+        raise ValueError(f"Unknown universe {name!r}; choose from {', '.join(UNIVERSES)}")
+    return _bare(tickers)
