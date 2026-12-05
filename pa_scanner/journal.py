@@ -1,0 +1,458 @@
+"""Paper journal: every scan signal tracked forward, next to random entries.
+
+    python -m pa_scanner journal update                 # resolve open rows (also run by every scan)
+    python -m pa_scanner journal mark RELIANCE take "clean H2 at the EMA"
+    python -m pa_scanner journal report
+
+File: output/paper_journal.csv. Rows are appended once per signal, keyed on
+symbol + setup + signal_date, and past rows are never rewritten except for
+the outcome columns (OUTCOME_COLUMNS) and my_take / my_note. The file is
+read and written as text, so every other cell stays exactly as written.
+
+Baseline: each scan day also adds 5 random liquid stocks (they passed the
+same skip checks as the scan) with a long "random" signal on the last bar:
+buy stop one tick above its high, stop one tick below its low, 1 bar to
+trigger, T1/T2 = 1R/2R, T3 = 3R.
+
+Outcome rules (the backtest's, see engine/backtest.py):
+  Fill: the stop order works on the ``expiry`` bars after the signal bar; long
+    fills when high >= entry, at the open if it gaps above (shorts mirror).
+    Not filled in time -> "expired".
+  Exit, per part of the position:
+    entry bar   : the stop counts if touched; a target only if the bar CLOSED
+                  beyond it (a fill already beyond a target exits at the fill);
+    later bars  : open beyond the stop -> all out at the open; open beyond a
+                  target -> that part out at the open; then stop touched ->
+                  out at the stop (the stop wins on a bar that touches both);
+                  then targets touched -> out at the target;
+    30 bars after the entry bar: whatever is left exits at that bar's close.
+  r_t1 / r_t2 / r_t3: the whole position aimed at T1 / T2 / T3.
+  r_scaled: 1/3 out at each of T1, T2, T3; after the bar on which T1 is hit
+    the stop moves to breakeven (the fill) for the rest (Brooks scaling out).
+  Costs: 0.1% of the fill per round trip. r = (P&L - costs) / initial risk.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from pa_scanner import research
+from pa_scanner.engine.bars import prepare
+from pa_scanner.engine.setups import SETUP_NAMES
+from pa_scanner.engine.targets import compute_targets
+from pa_scanner import PROJECT_ROOT
+
+JOURNAL_FILE = PROJECT_ROOT / "output" / "paper_journal.csv"
+MAX_HOLD = 30
+COST_PCT = 0.1
+RANDOM_PER_DAY = 5
+RANDOM = "random"
+MIN_CLOSED = 100          # "too early" until this many closed signal trades ...
+MIN_DAYS = 90             # ... over at least this many calendar days
+
+ENTRY_COLUMNS = [
+    "added_on", "kind", "symbol", "setup", "signal_date", "side", "setups", "confluence",
+    "close", "entry", "stop", "t1", "t2", "t3", "t3_basis", "expiry", "qty", "risk_pct",
+    "filters", "n_filters", "provider", "data_date",
+]
+DECISION_COLUMNS = ["my_take", "my_note"]
+OUTCOME_COLUMNS = [
+    "status", "fill_date", "fill", "exit_date", "r_t1", "r_t2", "r_t3", "r_scaled", "updated_at",
+]
+COLUMNS = ENTRY_COLUMNS + DECISION_COLUMNS + OUTCOME_COLUMNS
+DONE = {"closed", "expired"}
+
+
+# ---- file --------------------------------------------------------------------------------
+
+def read(path: str | Path = JOURNAL_FILE) -> list[dict]:
+    path = Path(path)
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as handle:
+        return [{c: row.get(c) or "" for c in COLUMNS} for row in csv.DictReader(handle)]
+
+
+def _rewrite(rows: list[dict], path: Path) -> None:
+    """Write all rows (only outcome / decision cells were changed by the caller)."""
+    tmp = path.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(tmp, path)
+
+
+def _append(rows: list[dict], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+        if new:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+def key(row: dict) -> tuple[str, str, str]:
+    return bare(row["symbol"]), row["setup"], row["signal_date"]
+
+
+def bare(symbol: str) -> str:
+    symbol = str(symbol).upper()
+    return symbol[:-3] if symbol.endswith(".NS") else symbol
+
+
+def _price(x) -> str:
+    return "" if x is None or pd.isna(x) else f"{float(x):.2f}"
+
+
+def _r(x) -> str:
+    return "" if x is None or pd.isna(x) else f"{float(x):.4f}"
+
+
+# ---- recording -------------------------------------------------------------------------------
+
+def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[dict]:
+    """Journal rows for the enabled candidates of a scan (one per symbol + setup + signal date)."""
+    if candidates.empty:
+        return []
+    live = candidates[~candidates.get("disabled", pd.Series(False, index=candidates.index)).astype(bool)]
+    rows = []
+    for _, c in live.iterrows():
+        same = live[(live.symbol == c.symbol) & (live.side == c.side) & (live.signal_date == c.signal_date)]
+        qty = c.get("qty")
+        rows.append({
+            "added_on": session, "kind": "signal", "symbol": bare(c.symbol), "setup": c.setup,
+            "signal_date": str(c.signal_date), "side": c.side,
+            "setups": " + ".join(SETUP_NAMES.get(s, s) for s in same.setup), "confluence": str(len(same)),
+            "close": _price(c.close), "entry": _price(c.entry_stop), "stop": _price(c.stop_loss),
+            "t1": _price(c.t1), "t2": _price(c.t2), "t3": _price(c.t3), "t3_basis": c.t3_basis,
+            "expiry": str(int(c.expiry)), "qty": "" if qty is None or pd.isna(qty) else str(int(qty)),
+            "risk_pct": f"{float(c.risk_pct):.2f}", "filters": c.get("filters", "") or "",
+            "n_filters": str(int(c.get("n_filters", 0) or 0)), "provider": provider,
+            "data_date": session, "my_take": "", "my_note": "", "status": "pending",
+        })
+    return rows
+
+
+def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd.DataFrame,
+                n: int = RANDOM_PER_DAY, tick: float = 0.05) -> list[dict]:
+    """``n`` random stocks from ``eligible`` (seeded by the session date) with a long random signal."""
+    from pa_scanner.scanner import passed_filters, tick_away
+    pool = sorted(set(eligible))
+    if not pool:
+        return []
+    rng = np.random.default_rng(int(session.replace("-", "")))
+    rows = []
+    for symbol in rng.choice(pool, size=min(n, len(pool)), replace=False):
+        p = prepare(store.load(symbol))
+        b = len(p) - 1
+        if str(p.index[b].date()) != session:
+            continue
+        entry = tick_away(float(p["high"].iat[b]) + tick, 1, tick)
+        stop = tick_away(float(p["low"].iat[b]) - tick, -1, tick)
+        sig = pd.Series({"bar": b, "direction": 1, "entry": entry, "stop": stop, "setup": RANDOM})
+        targets = compute_targets(p, sig, tick)
+        passed = passed_filters(research.compute_filters(p, ctx), b, 1, RANDOM)
+        rows.append({
+            "added_on": session, "kind": RANDOM, "symbol": bare(symbol), "setup": RANDOM,
+            "signal_date": session, "side": "BUY", "setups": "Random entry", "confluence": "1",
+            "close": _price(p["close"].iat[b]), "entry": _price(entry), "stop": _price(stop),
+            "t1": _price(targets["t1"]), "t2": _price(targets["t2"]), "t3": _price(targets["t3"]),
+            "t3_basis": targets["t3_basis"], "expiry": "1", "qty": "",
+            "risk_pct": f"{(entry - stop) / entry * 100:.2f}", "filters": " ".join(passed),
+            "n_filters": str(len(passed)), "provider": provider, "data_date": session,
+            "my_take": "", "my_note": "", "status": "pending",
+        })
+    return rows
+
+
+def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
+           ctx: pd.DataFrame | None = None) -> dict:
+    """Append the scan's new signals and (once per day) the random baseline. Returns counts."""
+    path = Path(path)
+    attrs = candidates.attrs
+    session, provider = attrs["session"], attrs.get("provider") or ""
+    existing = read(path)
+    seen = {key(r) for r in existing}
+    new = [r for r in signal_rows(candidates, provider, session) if key(r) not in seen]
+    have_random = any(r["kind"] == RANDOM and r["signal_date"] == session for r in existing)
+    baseline = []
+    if not have_random:
+        from pa_scanner.scanner import index_context
+        ctx = index_context(store) if ctx is None else ctx
+        baseline = [r for r in random_rows(store, attrs.get("eligible", []), session, provider, ctx)
+                    if key(r) not in seen]
+    if new or baseline:
+        _append(new + baseline, path)
+    return {"signals": len(new), "random": len(baseline),
+            "duplicates": len(signal_rows(candidates, provider, session)) - len(new)}
+
+
+# ---- outcomes ----------------------------------------------------------------------------------
+
+def walk(direction: int, fill: float, stop: float, targets: list[float], o, h, l, c, entry_bar: int,
+         max_hold: int = MAX_HOLD, breakeven: bool = False) -> tuple[list[float], int] | None:
+    """Exit price of each equal part (one per target) and the bar the last part left,
+    or None while the trade is still open at the end of the data (rules: module docstring)."""
+    d = 1 if direction > 0 else -1
+    exits: list[float | None] = [None] * len(targets)
+    current = stop
+    last = entry_bar + max_hold
+
+    def beyond(price, level):           # at or past ``level`` in the trade's favour
+        return (price - level) * d >= 0
+
+    def hits_stop(price):
+        return (current - price) * d >= 0
+
+    for j in range(entry_bar, min(last, len(o) - 1) + 1):
+        worst, best = (l[j], h[j]) if d > 0 else (h[j], l[j])
+        hit = False
+        open_parts = [k for k, e in enumerate(exits) if e is None]
+        if j == entry_bar:
+            for k in open_parts:
+                if beyond(fill, targets[k]):
+                    exits[k], hit = fill, True
+            open_parts = [k for k in open_parts if exits[k] is None]
+            if hits_stop(worst):
+                for k in open_parts:
+                    exits[k] = current
+            else:
+                for k in open_parts:
+                    if beyond(c[j], targets[k]):
+                        exits[k], hit = targets[k], True
+        elif hits_stop(o[j]):
+            for k in open_parts:
+                exits[k] = o[j]
+        else:
+            for k in open_parts:
+                if beyond(o[j], targets[k]):
+                    exits[k], hit = o[j], True
+            open_parts = [k for k in open_parts if exits[k] is None]
+            if hits_stop(worst):
+                for k in open_parts:
+                    exits[k] = current
+            else:
+                for k in open_parts:
+                    if beyond(best, targets[k]):
+                        exits[k], hit = targets[k], True
+        if all(e is not None for e in exits):
+            return [float(e) for e in exits], j
+        if j == last:
+            return [float(e if e is not None else c[j]) for e in exits], j
+        if hit and breakeven:
+            current = fill
+    return None
+
+
+def r_multiple(direction: int, fill: float, stop: float, exits: list[float], cost_pct: float = COST_PCT) -> float:
+    d = 1 if direction > 0 else -1
+    risk = (fill - stop) * d
+    gross = float(np.mean([(e - fill) * d for e in exits]))
+    return (gross - cost_pct / 100 * fill) / risk
+
+
+def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: float = COST_PCT) -> dict:
+    """Outcome cells for one journal row from the stock's daily bars ``df``."""
+    d = 1 if row["side"] == "BUY" else -1
+    entry, stop = float(row["entry"]), float(row["stop"])
+    t1, t2, t3 = float(row["t1"]), float(row["t2"]), float(row["t3"])
+    o, h, l, c = (df[k].to_numpy(float) for k in ("open", "high", "low", "close"))
+    dates = df.index
+    signal = pd.Timestamp(row["signal_date"])
+    b = int(dates.searchsorted(signal, side="right")) - 1        # the signal bar (or the last before it)
+    expiry = int(row["expiry"] or 1)
+    out = {"status": "pending"}
+    fill_bar = None
+    for j in range(b + 1, min(b + expiry, len(df) - 1) + 1):
+        if (h[j] >= entry) if d > 0 else (l[j] <= entry):
+            fill_bar = j
+            break
+    if fill_bar is None:
+        if len(df) - 1 >= b + expiry:
+            out["status"] = "expired"
+        return out
+    fill = max(o[fill_bar], entry) if d > 0 else min(o[fill_bar], entry)
+    out.update(status="open", fill_date=str(dates[fill_bar].date()), fill=_price(fill))
+    runs = {
+        "r_t1": walk(d, fill, stop, [t1], o, h, l, c, fill_bar, max_hold),
+        "r_t2": walk(d, fill, stop, [t2], o, h, l, c, fill_bar, max_hold),
+        "r_t3": walk(d, fill, stop, [t3], o, h, l, c, fill_bar, max_hold),
+        "r_scaled": walk(d, fill, stop, [t1, t2, t3], o, h, l, c, fill_bar, max_hold, breakeven=True),
+    }
+    for name, result in runs.items():
+        if result is not None:
+            out[name] = _r(r_multiple(d, fill, stop, result[0], cost_pct))
+    if all(result is not None for result in runs.values()):
+        out["status"] = "closed"
+        out["exit_date"] = str(dates[max(result[1] for result in runs.values())].date())
+    return out
+
+
+def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = None) -> dict:
+    """Resolve every row that is not closed or expired. Returns counts by status."""
+    path = Path(path)
+    rows = read(path)
+    if not rows:
+        return {}
+    stamp = (now or dt.datetime.now()).strftime("%Y-%m-%d %H:%M")
+    frames: dict[str, pd.DataFrame | None] = {}
+    changed = False
+    for row in rows:
+        if row["status"] in DONE:
+            continue
+        symbol = row["symbol"]
+        if symbol not in frames:
+            try:
+                frames[symbol] = store.load(symbol)
+            except Exception:
+                frames[symbol] = None
+        df = frames[symbol]
+        if df is None or df.empty:
+            continue
+        result = resolve(row, df)
+        new = {c: result.get(c, "") for c in OUTCOME_COLUMNS if c != "updated_at"}
+        if any(row[c] != new[c] for c in new):
+            row.update(new, updated_at=stamp)
+            changed = True
+    if changed:
+        _rewrite(rows, path)
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["status"] or "pending"] = counts.get(row["status"] or "pending", 0) + 1
+    return counts
+
+
+# ---- decisions ---------------------------------------------------------------------------------
+
+def mark(symbol: str, take: str, note: str = "", day: str | None = None,
+         path: str | Path = JOURNAL_FILE) -> int:
+    """Set my_take (take / skip) and my_note on the signal rows of ``symbol`` added on ``day``
+    (default: the latest completed session). Returns the number of rows marked."""
+    from pa_scanner.data.calendar import latest_completed_session
+    if take not in ("take", "skip"):
+        raise ValueError("decision must be take or skip")
+    path = Path(path)
+    day = day or latest_completed_session().isoformat()
+    rows = read(path)
+    name = bare(symbol)
+    mine = [r for r in rows if r["kind"] == "signal" and r["symbol"] == name]
+    hits = [r for r in mine if r["added_on"] == day]
+    if not hits:
+        last = max((r["added_on"] for r in mine), default=None)
+        hint = f"; its latest rows were added on {last} (use --date {last})" if last else ""
+        raise ValueError(f"No journal signal for {name} added on {day}{hint}")
+    for r in hits:
+        r["my_take"], r["my_note"] = take, note
+    _rewrite(rows, path)
+    return len(hits)
+
+
+# ---- report ------------------------------------------------------------------------------------
+
+def frame(path: str | Path = JOURNAL_FILE) -> pd.DataFrame:
+    rows = read(path)
+    df = pd.DataFrame(rows, columns=COLUMNS)
+    for col in ("r_t1", "r_t2", "r_t3", "r_scaled"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["n_filters"] = pd.to_numeric(df["n_filters"], errors="coerce").fillna(0).astype(int)
+    return df
+
+
+def day_t(closed: pd.DataFrame, column: str = "r_scaled") -> float:
+    """t-statistic of the per-signal-day average (trades on one day are not independent)."""
+    days = closed.groupby("signal_date")[column].mean()
+    if len(days) < 2 or days.std(ddof=1) == 0:
+        return float("nan")
+    return float(days.mean() / (days.std(ddof=1) / np.sqrt(len(days))))
+
+
+def group_stats(rows: pd.DataFrame) -> dict:
+    closed = rows[rows.status == "closed"]
+    n = len(closed)
+    return {"trades": n,
+            "win_t1": (closed.r_t1 > 0).mean() if n else np.nan,
+            "win_t2": (closed.r_t2 > 0).mean() if n else np.nan,
+            "avg_r_t2": closed.r_t2.mean() if n else np.nan,
+            "avg_r_scaled": closed.r_scaled.mean() if n else np.nan,
+            "t_daily": day_t(closed) if n else np.nan}
+
+
+def summary_line(path: str | Path = JOURNAL_FILE) -> str | None:
+    """'Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)' (avg R = r_scaled)."""
+    df = frame(path)
+    if df.empty:
+        return None
+    sig, rnd = df[df.kind == "signal"], df[df.kind == RANDOM]
+    closed = sig[sig.status == "closed"]
+    rnd_closed = rnd[rnd.status == "closed"]
+
+    def avg(x):
+        return f"{x.r_scaled.mean():+.2f}" if len(x) else "-"
+    return (f"Journal: {df.added_on.nunique()} days, {len(sig):,} signals, {len(closed):,} closed, "
+            f"avg R {avg(closed)} (random {avg(rnd_closed)})")
+
+
+def report(path: str | Path = JOURNAL_FILE) -> str:
+    df = frame(path)
+    if df.empty:
+        return f"Paper journal: no rows yet ({path}). Every scan adds its signals."
+    sig = df[df.kind == "signal"]
+    rnd = df[df.kind == RANDOM]
+    days = sorted(df.added_on.unique())
+    span = (dt.date.fromisoformat(days[-1]) - dt.date.fromisoformat(days[0])).days
+    decided = sig[sig.status != "pending"]
+    triggered = decided[decided.status.isin(["open", "closed"])]
+    closed = sig[sig.status == "closed"]
+    out = [
+        f"PAPER JOURNAL  ({path})",
+        f"Days tracked  : {len(days)} ({days[0]} to {days[-1]})",
+        f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries)",
+        f"Triggered     : " + (f"{len(triggered) / len(decided):.0%} of {len(decided):,} with a decided entry "
+                               f"({(decided.status == 'expired').sum():,} expired, "
+                               f"{(sig.status == 'pending').sum():,} still waiting)" if len(decided) else "none decided yet"),
+        f"Closed        : {len(closed):,} signal trades, {(sig.status == 'open').sum():,} still open",
+    ]
+    if len(closed) < MIN_CLOSED or span < MIN_DAYS:
+        out.append(f"Too early: need ~{MIN_CLOSED} closed trades and ~3 months "
+                   f"(have {len(closed):,} closed over {span} days)")
+    groups: list[tuple[str, pd.DataFrame]] = [
+        ("all signals", sig), ("my take", sig[sig.my_take == "take"]),
+        ("my skip", sig[sig.my_take == "skip"]), ("random baseline", rnd), ("", None),
+    ]
+    groups += [(f"setup: {SETUP_NAMES.get(s, s)}", g) for s, g in sig.groupby("setup")]
+    groups.append(("", None))
+    groups += [(f"filters passed: {k}", g) for k, g in sig.groupby("n_filters")]
+    table = [["GROUP", "TRADES", "WIN% T1", "WIN% T2", "AVG R T2", "AVG R SCALED", "T (DAILY)"]]
+    for name, g in groups:
+        if g is None:
+            table.append([""] * 7)
+            continue
+        s = group_stats(g)
+        table.append([name, f"{s['trades']:,}", _pct(s["win_t1"]), _pct(s["win_t2"]),
+                      _signed(s["avg_r_t2"]), _signed(s["avg_r_scaled"]), _signed(s["t_daily"], 1)])
+    widths = [max(len(r[i]) for r in table) for i in range(7)]
+    out.append("")
+    for n, r in enumerate(table):
+        out.append("  ".join(cell.ljust(widths[i]) if i == 0 else cell.rjust(widths[i])
+                             for i, cell in enumerate(r)).rstrip())
+        if n == 0:
+            out.append("  ".join("-" * w for w in widths))
+    out += ["", "R after 0.1% costs. AVG R SCALED: 1/3 out at T1, T2, T3, stop to breakeven after T1. "
+                "T (DAILY): t-stat of per-day averages of R SCALED (about 2 or more = unlikely to be luck)."]
+    return "\n".join(out)
+
+
+def _pct(x) -> str:
+    return "-" if pd.isna(x) else f"{x:.0%}"
+
+
+def _signed(x, decimals: int = 2) -> str:
+    return "-" if pd.isna(x) else f"{x:+.{decimals}f}"

@@ -23,6 +23,7 @@ import time
 import numpy as np
 import pandas as pd
 
+from pa_scanner import research
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
@@ -42,11 +43,39 @@ SHRINK_TRADES = 10            # w = n / (n + 10)
 
 CANDIDATE_COLUMNS = [
     "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
-    "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left",
+    "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left", "expiry",
+    "filters", "n_filters",
     "stock_trades", "stock_win_rate", "stock_avg_r",
     "universe_trades", "universe_win_rate", "universe_avg_r", "score", "bse_rows", "disabled",
 ]
 MAX_POSITION_PCT = 20.0       # default cap: one position at most 20% of capital
+FILTER_NAMES = {               # the context filters of pa_scanner.research (edge_research.md)
+    "F1": "market always-in", "F2": "strong trend", "F3": "not barbwire",
+    "F4": "signal bar", "F5": "at the EMA", "F6": "relative strength",
+}
+
+
+def index_context(store: DailyStore) -> pd.DataFrame:
+    """^NSEI context for the F1 / F6 filters; empty (both filters fail) without ^NSEI."""
+    try:
+        return research.index_context(store)
+    except Exception as exc:
+        LOGGER.debug("No ^NSEI context: %s", exc)
+        return pd.DataFrame(columns=["idx_close", "idx_ema", "idx_always_in", "idx_ret60"],
+                            index=pd.DatetimeIndex([], name="date"), dtype=float)
+
+
+def passed_filters(flags: dict, bar: int, direction: int, setup: str) -> list[str]:
+    """Context filters passed at ``bar`` (flags from research.compute_filters).
+    F5 (location) applies to pullback setups and the random baseline only."""
+    side = 0 if direction > 0 else 1
+    out = []
+    for name in FILTER_NAMES:
+        if name == "F5" and setup not in research.PULLBACK and setup != research.RANDOM:
+            continue
+        if bool(flags[name][side][bar]):
+            out.append(name)
+    return out
 
 
 def sized(
@@ -149,15 +178,19 @@ def tick_away(price: float, direction: int, tick: float = 0.05) -> float:
 
 def _candidate_rows(
     symbol: str, prepared: pd.DataFrame, live: pd.DataFrame, target_r: float, tick: float = 0.05,
+    ctx: pd.DataFrame | None = None,
 ) -> list[dict]:
     """One row per live signal. Entry and stop are moved onto the tick grid, away from the
-    signal bar (long entry up, long stop down; shorts mirror), so the order prices are valid."""
+    signal bar (long entry up, long stop down; shorts mirror), so the order prices are valid.
+    With ``ctx`` (index_context) each row lists the context filters it passes."""
     rows = []
+    flags = research.compute_filters(prepared, ctx) if ctx is not None and len(live) else None
     for sig in live.itertuples(index=False):
         b = int(sig.bar)
         entry = tick_away(sig.entry, sig.direction, tick)
         stop = tick_away(sig.stop, -sig.direction, tick)
         sig = sig._replace(entry=entry, stop=stop)
+        passed = passed_filters(flags, b, int(sig.direction), sig.setup) if flags is not None else []
         risk = abs(sig.entry - sig.stop)
         bull, bear = bool(prepared["bull_trend"].iat[b]), bool(prepared["bear_trend"].iat[b])
         rows.append({
@@ -169,7 +202,8 @@ def _candidate_rows(
             "risk_pct": float(risk / sig.entry * 100),
             "trend": "bull" if bull else "bear" if bear else "range",
             "always_in": int(prepared["always_in"].iat[b]),
-            "orders_left": int(sig.orders_left),
+            "orders_left": int(sig.orders_left), "expiry": int(sig.expiry),
+            "filters": " ".join(passed), "n_filters": len(passed),
         })
     return rows
 
@@ -258,6 +292,8 @@ def scan(
         bse_frames, bse_counts, bse_notes = _bse_backfill(store, symbols, settings, report, update)
 
     # [3/4] find today's setups; keep only the signals for phase 4
+    ctx = index_context(store)
+    eligible: list[str] = []              # passed every skip check (random baseline pool)
     disabled = () if include_disabled else settings.disabled_setups
     candidate_rows: list[dict] = []
     found: dict[str, pd.DataFrame] = {}
@@ -286,11 +322,12 @@ def scan(
                     skipped_rows.append(dict(symbol=symbol, reason=reason, value=value, detail=detail))
                     status = "skipped"
                 else:
+                    eligible.append(symbol)
                     prepared = prepare(history_df)
                     signals = find_signals(prepared, tick=settings.tick, prepared=True, disabled=disabled)
                     found[symbol] = signals[signals["bar"] < len(prepared) - 1]
                     live = open_candidates(prepared, signals, lookback)
-                    rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick)
+                    rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, ctx)
                     for row in rows:
                         row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
                     candidate_rows += rows
@@ -341,6 +378,7 @@ def scan(
     candidates.attrs["target_r"] = settings.target_r
     candidates.attrs["provider"] = provider
     candidates.attrs["skipped_rows"] = skipped_rows
+    candidates.attrs["eligible"] = eligible
     candidates.attrs["bse_backfill"] = bse_counts if bse_backfill else None
     candidates.attrs["filters"] = {"min_price": settings.min_price,
                                    "min_turnover_cr": settings.min_avg_turnover_cr,

@@ -1,20 +1,44 @@
 # Price Action Scanner: NSE, daily bars, Al Brooks setups
 
 Scans NSE stocks every evening for Al Brooks style price action setups on
-daily bars, ranks them by how each setup has actually performed (on that
-stock and across the universe) in a conservative backtest, and prints
-everything needed to place the orders in the terminal: entry, stop loss and
-three targets per stock. CSV and HTML files are optional.
+daily bars and prints a WATCHLIST in the terminal: entry, stop loss, three
+targets and the Brooks context filters each setup passes. You judge them;
+every signal is recorded in a paper journal and tracked forward next to
+random entries. CSV and HTML files are optional.
 
 This is a research tool, not investment advice.
 
-**Status (2026-12-05): no setup passed the walk-forward check**
-(`output/validation.md`). The list of disabled setups is read from
-`output/validation.json` (written by `python -m pa_scanner.validate`), so all
-12 are disabled by default and `scan` hides them. `backtest` and `chart`
-still test every setup. Put `disabled_setups = []` in `config.toml` to
-override the validation, and re-check with `python -m pa_scanner.validate`
-after changing any rule.
+**Status (2026-12-05): no setup has a proven edge.** None passed the
+walk-forward check (`output/validation.md`), and none survived the
+context-filter research (`output/edge_research.md`). `output/validation.json`
+still lists all 12 as disabled, but `scan` is now a watchlist: it shows every
+setup under the header "WATCHLIST: setups are not proven to have an edge. Use
+your own judgment." A `disabled_setups` list you write in `config.toml` still
+hides those setups.
+
+## Paper journal
+
+Every scan first resolves open journal rows from the updated bars, then
+appends each new signal once (key: symbol + setup + signal date) to
+`output/paper_journal.csv`, plus, once a day, 5 random liquid stocks with a
+long "random" signal (buy stop above the last bar, stop below it) as a
+baseline. Past rows are never rewritten except the outcome columns and your
+decision. `--no-journal` skips all of it.
+
+    python -m pa_scanner journal update                        # resolve open rows (scan does this too)
+    python -m pa_scanner journal mark RELIANCE take "clean H2"  # or skip; today's rows of that stock
+    python -m pa_scanner journal report                        # results by group
+
+Outcomes use the backtest rules: the order triggers or expires; a gap fills
+at the open; then whichever of stop / T1 / T2 / T3 comes first (the stop wins
+on a bar touching both); whatever is left exits at the close 30 bars after
+entry. Each row gets `r_t1`, `r_t2`, `r_t3` (the whole position aimed at that
+target) and `r_scaled` (1/3 out at each target, stop to breakeven after T1),
+after 0.1% costs. The report groups all signals, your takes, your skips,
+the random baseline, each setup and each filter count, with a t-stat on
+daily averages. It says "Too early" until there are ~100 closed trades over
+~3 months. The scan header shows one line, e.g.
+`Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)`.
 
 ## Install
 
@@ -78,8 +102,9 @@ Options shared by all commands:
 `scan` options: `--universe`, `--lookback N` (signals from the last N bars),
 `--capital`, `--risk-pct` (default 1) and `--max-position-pct` (default 20):
 QTY = min(capital × risk% / risk per share, capital × max-position% / entry),
-shown as "(capped)" when the second is smaller. `--min-edge` (default 0.05),
-`--all` (also weak and disabled setups), `--min-price` (default 50),
+shown as "(capped)" when the second is smaller. `--min-edge` (hide rows
+with HIST R below it; default off), `--all` (also disabled setups),
+`--no-journal`, `--min-price` (default 50),
 `--min-turnover-cr` (default 5; 20-day average close × volume),
 `--min-bars` (default 250, at least 60: new listings then use universe
 stats), `--show-skipped` (skipped stocks by reason with the failing value,
@@ -126,15 +151,17 @@ A header (data date, universe, stocks scanned, setups found, disabled
 setups, filter), then a green **BULLISH (buy stop)** and a red **BEARISH
 (sell stop)** table:
 
-    #  STOCK  SETUP  CONFLUENCE  CLOSE  ENTRY  STOP LOSS  T1  T2  T3 (basis)  RISK%  N  WIN%  EDGE  [QTY]
+    #  STOCK  SETUP  CONFLUENCE  FILTERS  CLOSE  ENTRY  STOP LOSS  T1  T2  T3 (basis)  RISK%  N  HIST WIN%  HIST R  [QTY]
 
 - One row per stock and side. When several setups fire together, SETUP
   joins their names with " + ", CONFLUENCE counts them, and the prices come
-  from the setup with the best EDGE.
-- Sorted by EDGE (as shown, 2 decimals), then CONFLUENCE, then lower RISK%.
-- Shown only if EDGE >= `--min-edge` and the setup is enabled; a "Hidden:"
-  line under each table counts the rest (`--all` shows them, disabled
-  setups marked `[off]`).
+  from the setup passing the most context filters (ties: lower risk).
+- FILTERS lists the context filters passed at the signal bar (context, not a
+  score): F1 market always-in, F2 strong trend, F3 not barbwire, F4 good
+  signal bar, F5 at the EMA (pullback setups only), F6 relative strength vs
+  Nifty. The definitions are in `pa_scanner/research.py`.
+- Sorted by CONFLUENCE, then filters passed, then lower RISK%.
+- N, HIST WIN% and HIST R are greyed: backtest history, not a forecast.
 
 With `--details`, one sentence per stock follows each table, e.g.
 
@@ -147,7 +174,7 @@ With `--details`, one sentence per stock follows each table, e.g.
   failed breakouts the other side of the range (the extreme of the 20 bars
   before the signal). If that is not beyond T2, T3 = 3R. See
   `pa_scanner/engine/targets.py`.
-- N, WIN% and EDGE (average R after costs) are the stock's own backtest
+- N, HIST WIN% and HIST R (average R after costs) are the stock's own backtest
   when it has at least 10 trades of that setup (N >= 10), otherwise the
   whole universe, marked `*`.
 - Prices use Indian grouping (12,34,567.89) and are rounded to the 0.05 tick.
@@ -169,7 +196,7 @@ With `--details`, one sentence per stock follows each table, e.g.
     min_bars = 250          # history needed before a stock is scanned
     min_price = 50          # rupees
     min_avg_turnover_cr = 5 # 20-day average turnover, crore rupees
-    disabled_setups = []    # omit to use output/validation.json; [] = disable nothing
+    disabled_setups = ["wedge_top"]   # optional: setups to hide from the watchlist
 
 ## The setups
 

@@ -3,7 +3,7 @@
 import pandas as pd
 
 from pa_scanner.engine.setups import SETUPS
-from pa_scanner.terminal import FOOTER, fmt_inr, merge_setups, render, select_rows, with_history
+from pa_scanner.terminal import FOOTER, WATCHLIST, fmt_inr, merge_setups, render, select_rows, with_history
 
 
 def test_fmt_inr():
@@ -48,28 +48,43 @@ def table_rows(text, title):
 
 def test_merge_same_stock_and_side():
     rows = with_history(pd.DataFrame([
-        row(setup="db_bull_flag", entry_stop=2920.0, stop_loss=2850.0, stock_avg_r=0.10, risk_pct=2.4),
-        row(setup="h2_bull", stock_avg_r=0.30),                                       # best edge
-        row(setup="wedge_bottom", stock_trades=3, universe_avg_r=-0.02),               # universe edge
-        row(symbol="RELIANCE", side="SELL", setup="l2_bear", stock_avg_r=0.2),         # other side
+        row(setup="db_bull_flag", entry_stop=2920.0, stop_loss=2850.0, risk_pct=2.4, filters="F1", n_filters=1),
+        row(setup="h2_bull", filters="F1 F2 F4", n_filters=3),                        # most filters
+        row(setup="wedge_bottom", filters="F1", n_filters=1, risk_pct=1.0),           # lower risk than db
+        row(symbol="RELIANCE", side="SELL", setup="l2_bear"),                         # other side
         row(symbol="TCS", setup="h2_bull"),
     ]))
     merged = merge_setups(rows).set_index(["symbol", "side"])
     assert len(merged) == 3
     rel = merged.loc[("RELIANCE", "BUY")]
-    assert rel.setup_names == "High 2 buy + Double bottom flag + Wedge bottom"
+    assert rel.setup_names == "High 2 buy + Wedge bottom + Double bottom flag"
     assert rel.confluence == 3
-    assert (rel.entry_stop, rel.stop_loss, rel.edge) == (2915.05, 2860.95, 0.30)   # from h2_bull
+    assert (rel.entry_stop, rel.stop_loss, rel.filters) == (2915.05, 2860.95, "F1 F2 F4")   # from h2_bull
     assert merged.loc[("RELIANCE", "SELL")].confluence == 1
     assert merged.loc[("TCS", "BUY")].confluence == 1
 
 
 def test_render_shows_one_row_per_stock_and_side():
-    df = frame([row(setup="db_bull_flag", stock_avg_r=0.10), row(setup="h2_bull", stock_avg_r=0.30)])
+    df = frame([row(setup="db_bull_flag", stock_avg_r=0.10), row(setup="h2_bull", stock_avg_r=0.30,
+                                                                 filters="F3", n_filters=1)])
     text = render(df, "nifty500", color=False)
     lines = table_rows(text, "BULLISH")
     assert len(lines) == 1 and "High 2 buy + Double bottom flag" in lines[0]
-    assert lines[0].split()[-3:] == ["12", "50%", "+0.30"]          # N, WIN%, EDGE of the best setup
+    assert lines[0].split()[-3:] == ["12", "50%", "+0.30"]          # N, HIST WIN%, HIST R of h2_bull
+    assert " F3 " in lines[0]
+
+
+def test_watchlist_header_and_legend():
+    text = render(frame([row(filters="F1 F2 F4", n_filters=3)]), "x", color=False)
+    assert WATCHLIST in text and "Disabled" not in text
+    assert "sorted by confluence, then filters passed, then lower RISK%" in text
+    assert "F1 F2 F4" in table_rows(text, "BULLISH")[0]
+    assert "F1 market always-in, F2 strong trend" in text
+    header = next(l for l in text.splitlines() if "STOCK" in l)
+    assert "HIST WIN%" in header and "HIST R" in header and "EDGE" not in header
+    df = frame([row()])
+    df.attrs["journal"] = "Journal: 3 days, 12 signals, 0 closed, avg R - (random -)"
+    assert "Journal: 3 days, 12 signals" in render(df, "x", color=False)
 
 
 # ---- N and universe fallback ---------------------------------------------------------
@@ -84,54 +99,54 @@ def test_n_uses_stock_only_with_10_trades():
 
 # ---- sort order ----------------------------------------------------------------------
 
-def test_sorted_by_edge_then_confluence_then_risk():
+def test_sorted_by_confluence_then_filters_then_risk():
     df = frame([
-        row(symbol="LOW", stock_avg_r=0.08),
-        row(symbol="TOP", stock_avg_r=0.40),
-        row(symbol="TIE_RISKY", stock_avg_r=0.2, risk_pct=5.0),
-        row(symbol="TIE_SAFE", stock_avg_r=0.2, risk_pct=1.0),
-        row(symbol="TIE_CONF", stock_avg_r=0.2, risk_pct=9.0),
-        row(symbol="TIE_CONF", setup="db_bull_flag", stock_avg_r=0.1, risk_pct=9.0),
-        row(symbol="ALMOST", stock_avg_r=0.2004, risk_pct=8.0),     # shows as +0.20: a tie
+        row(symbol="BEST_EDGE", stock_avg_r=0.90, n_filters=0, filters=""),
+        row(symbol="CONF", n_filters=0, filters="", risk_pct=9.0),
+        row(symbol="CONF", setup="db_bull_flag", n_filters=0, filters="", risk_pct=9.0),
+        row(symbol="F3_RISKY", n_filters=3, filters="F1 F2 F3", risk_pct=5.0),
+        row(symbol="F3_SAFE", n_filters=3, filters="F1 F2 F3", risk_pct=1.0),
+        row(symbol="F1", n_filters=1, filters="F1", risk_pct=0.5),
     ])
     lines = table_rows(render(df, "x", color=False), "BULLISH")
-    assert [l.split()[1] for l in lines] == ["TOP", "TIE_CONF", "TIE_SAFE", "TIE_RISKY", "ALMOST", "LOW"]
-    edges = [float(l.split()[-1]) for l in lines]
-    assert edges == sorted(edges, reverse=True)
+    assert [l.split()[1] for l in lines] == ["CONF", "F3_SAFE", "F3_RISKY", "F1", "BEST_EDGE"]
 
 
 # ---- filters -------------------------------------------------------------------------
 
-def test_hide_weak_and_disabled_unless_all():
+def test_min_edge_off_by_default_disabled_hidden_unless_all():
     df = frame([
         row(symbol="GOOD", stock_avg_r=0.06),
-        row(symbol="WEAK", stock_avg_r=0.049),
         row(symbol="NEG", stock_avg_r=-0.3),
         row(symbol="OFF", setup="wedge_bottom", stock_avg_r=0.9, disabled=True),
     ], disabled=["wedge_bottom"])
     text = render(df, "x", color=False)
-    assert [l.split()[1] for l in table_rows(text, "BULLISH")] == ["GOOD"]
-    assert "Hidden: 2 rows with edge below 0.05, 1 rows from disabled setups (use --all to show)" in text
+    assert sorted(l.split()[1] for l in table_rows(text, "BULLISH")) == ["GOOD", "NEG"]
+    assert "Hidden: 1 rows from disabled setups (use --all to show)" in text
     assert "Disabled      : Wedge bottom (set in config.toml)" in text
 
     everything = render(df, "x", color=False, show_all=True)
-    assert [l.split()[1] for l in table_rows(everything, "BULLISH")] == ["OFF", "GOOD", "WEAK", "NEG"]
+    assert len(table_rows(everything, "BULLISH")) == 3
     assert "Wedge bottom [off]" in everything and "Hidden" not in everything
 
-    stricter = render(df, "x", color=False, min_edge=0.1)
-    assert "Hidden: 3 rows with edge below 0.10" in stricter
+    stricter = render(df, "x", color=False, min_edge=0.05)
+    assert [l.split()[1] for l in table_rows(stricter, "BULLISH")] == ["GOOD"]
+    assert "Hidden: 1 rows with HIST R below 0.05, 1 rows from disabled setups" in stricter
+    assert "all enabled setups with HIST R >= 0.05" in stricter
 
 
 def test_select_rows_counts_setup_rows():
     rows = with_history(pd.DataFrame([row(stock_avg_r=0.0), row(setup="db_bull_flag", stock_avg_r=0.0)]))
     shown, hidden = select_rows(rows)
+    assert len(shown) == 1 and hidden == {"weak": 0, "disabled": 0}
+    shown, hidden = select_rows(rows, min_edge=0.05)
     assert shown.empty and hidden == {"weak": 2, "disabled": 0}
 
 
 # ---- header, details, qty, colours ---------------------------------------------------
 
 def test_disabled_header():
-    assert "Disabled      : none (validation overridden in config.toml)" in render(frame([]), "x", color=False)
+    assert "Disabled" not in render(frame([]), "x", color=False)
     text = render(frame([], disabled=list(SETUPS), source="validation"), "x", color=False)
     assert "all 12 (failed the walk-forward check, output/validation.json)" in text
     assert text.count("  none") == 2
@@ -156,9 +171,11 @@ def test_qty_capped_colours_and_top():
     assert "at most 20% of capital per position" in text
     assert "BULLISH (buy stop): 5, top 2 shown" in text
     header = next(l for l in text.splitlines() if "STOCK" in l)
-    assert ["CONFLUENCE", "N", "WIN%", "EDGE", "QTY"] == [w for w in header.replace("\033[32m", "")
-                                                         .replace("\033[0m", "").split()
-                                                         if w in {"CONFLUENCE", "N", "WIN%", "EDGE", "QTY"}]
+    words = header.replace("\033[32m", "").replace("\033[0m", "").split()
+    assert ["CONFLUENCE", "FILTERS", "N", "R", "QTY"] == [w for w in words
+                                                          if w in {"CONFLUENCE", "FILTERS", "N", "R", "QTY"}]
+    data = next(l for l in text.splitlines() if l.startswith("1 ") or l.startswith(" 1 "))
+    assert "\033[2m" in data                                      # HIST columns greyed
 
 
 def test_filters_line_and_skipped_listing():

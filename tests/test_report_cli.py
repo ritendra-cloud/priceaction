@@ -56,7 +56,7 @@ def test_default_command_is_scan(monkeypatch):
     assert seen["args"].provider == "yahoo"
 
 
-def test_scan_prints_and_writes_nothing_by_default(project, capsys):
+def test_scan_prints_and_writes_only_the_journal_by_default(project, capsys):
     tmp, config = project
     out = tmp / "out"
     text = cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
@@ -65,8 +65,8 @@ def test_scan_prints_and_writes_nothing_by_default(project, capsys):
     assert text in printed and "\033[" not in printed            # not a TTY -> no colours
     assert "BULLISH (buy stop)" in printed and "BEARISH (sell stop)" in printed
     assert "CONFLUENCE" in printed and "STOP LOSS" in printed and "Not investment advice." in printed
-    assert "Hidden:" not in printed
-    assert not out.exists()
+    assert "Hidden:" not in printed and "WATCHLIST" in printed
+    assert [f.name for f in out.iterdir()] == ["paper_journal.csv"]     # only the journal
 
 
 def test_scan_csv_and_html_on_request(project, capsys):
@@ -159,3 +159,25 @@ def test_ctrl_c_stops_cleanly(project, monkeypatch, capsys):
     assert stop.value.code == 130
     err = capsys.readouterr().err
     assert "Stopped by user after 0/" in err and err.count("Stopped by user") == 1
+
+
+def test_scan_twice_adds_no_journal_duplicates(project, capsys):
+    tmp, config = project
+    out = tmp / "out"
+    args = ["scan", "--provider", "offline", "--config", str(config), "--out", str(out), "--lookback", "5"]
+    cli.main(args)
+    path = out / "paper_journal.csv"
+    first = path.read_text()
+    rows = pd.read_csv(path, dtype=str, keep_default_na=False)
+    assert len(rows) > 0 and (rows.kind == "random").sum() == 5
+    assert not rows.duplicated(["symbol", "setup", "signal_date"]).any()
+    cli.main(args)
+    assert path.read_text().count("\n") == first.count("\n")          # nothing appended
+    err = capsys.readouterr().err
+    assert "Journal: 0 new signals, 0 random baseline" in err
+
+    symbol = rows[rows.kind == "signal"].symbol.iloc[0]
+    cli.main(["journal", "mark", symbol, "take", "looks clean", "--out", str(out)])
+    marked = pd.read_csv(path, dtype=str, keep_default_na=False)
+    assert set(marked[marked.symbol == symbol].query("kind == 'signal'").my_take) == {"take"}
+    assert "PAPER JOURNAL" in cli.main(["journal", "report", "--out", str(out)])

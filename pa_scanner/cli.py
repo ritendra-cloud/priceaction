@@ -4,6 +4,11 @@
     python -m pa_scanner scan --universe nifty50 --capital 1000000 --csv --html --open
     python -m pa_scanner backtest --universe nifty500
     python -m pa_scanner chart RELIANCE --open
+    python -m pa_scanner journal report           # paper journal: update | mark SYMBOL take|skip ["note"] | report
+
+The scan is a WATCHLIST: no setup passed validation (output/edge_research.md),
+so all of them are shown for your own judgment, and every signal is recorded in
+output/paper_journal.csv and tracked forward (see pa_scanner/journal.py).
 
 --provider chooses the data refresh before running:
     yahoo    update the local history from Yahoo (default)
@@ -23,6 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from pa_scanner import journal
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import DailyStore
@@ -35,7 +41,7 @@ from pa_scanner.scanner import scan
 from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
-COMMANDS = ("scan", "backtest", "chart")
+COMMANDS = ("scan", "backtest", "chart", "journal")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
@@ -93,6 +99,10 @@ def cmd_scan(args) -> str:
     """Results to stdout, progress to stderr (so ``scan > today.txt`` keeps only the
     results); CSVs / HTML only when asked. Returns the results text."""
     settings = _settings(args)
+    if settings.disabled_source == "validation":
+        # Watchlist: validation disables every setup, but the scan shows them all for the
+        # reader to judge. A disabled_setups list written in config.toml still applies.
+        settings.disabled_setups, settings.disabled_source = [], "watchlist"
     store = _store(settings)
     reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out)
     args.reporter = reporter                    # main() asks it whether Ctrl+C was reported
@@ -103,6 +113,13 @@ def cmd_scan(args) -> str:
         include_disabled=True,          # hidden unless --all, but countable
         reporter=reporter, refresh=args.refresh, bse_backfill=args.bse_backfill,
     )
+    if not args.no_journal:
+        path = Path(args.out) / journal.JOURNAL_FILE.name
+        journal.update(store, path)                         # outcomes first, with today's bars
+        added = journal.record(candidates, store, path)
+        reporter.note(f"Journal: {added['signals']:,} new signals, {added['random']:,} random baseline, "
+                      f"{added['duplicates']:,} already recorded ({path})")
+        candidates.attrs["journal"] = journal.summary_line(path)
     sys.stderr.write("\n")
     text = render(candidates, settings.universe, top=args.top, color=use_color(args),
                   risk_pct=args.risk_pct if args.capital else None,
@@ -205,6 +222,23 @@ def cmd_chart(args) -> Path:
     return path
 
 
+# ---- journal ----------------------------------------------------------------------------------
+
+def cmd_journal(args) -> str:
+    path = Path(args.out) / journal.JOURNAL_FILE.name
+    if args.action == "update":
+        counts = journal.update(_store(_settings(args)), path)
+        text = ("Journal is empty: run a scan first." if not counts else
+                "Journal updated: " + ", ".join(f"{n:,} {s}" for s, n in sorted(counts.items())))
+    elif args.action == "mark":
+        n = journal.mark(args.symbol, args.decision, args.note or "", day=args.date, path=path)
+        text = f"Marked {n} row{'s' if n != 1 else ''} of {journal.bare(args.symbol)}: {args.decision}"
+    else:
+        text = journal.report(path)
+    print(text)
+    return text
+
+
 # ---- parser ------------------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -226,9 +260,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-position-pct", type=float, default=20.0,
                    help="cap one position at this %% of capital (default 20)")
     p.add_argument("--top", type=int, default=20, help="rows per side (default 20)")
-    p.add_argument("--min-edge", type=float, default=0.05,
-                   help="hide rows with EDGE below this, in R (default 0.05)")
+    p.add_argument("--min-edge", type=float, default=None,
+                   help="hide rows with HIST R below this, in R (default: off)")
     p.add_argument("--all", action="store_true", help="show weak and disabled setups too")
+    p.add_argument("--no-journal", action="store_true",
+                   help="do not update or append to output/paper_journal.csv")
     p.add_argument("--min-price", type=float, help="skip stocks below this close, rupees (default 50)")
     p.add_argument("--min-turnover-cr", type=float,
                    help="skip stocks below this 20-day average close x volume, crore (default 5)")
@@ -258,6 +294,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("symbol")
     p.add_argument("--open", action="store_true")
     p.set_defaults(func=cmd_chart)
+
+    p = sub.add_parser("journal", help="paper journal: update, mark, report")
+    actions = p.add_subparsers(dest="action", required=True)
+    actions.add_parser("update", parents=[common], help="resolve open journal rows from the stored bars")
+    m = actions.add_parser("mark", parents=[common], help="record your decision on today's signal(s) of a stock")
+    m.add_argument("symbol")
+    m.add_argument("decision", choices=("take", "skip"))
+    m.add_argument("note", nargs="?", default="")
+    m.add_argument("--date", help="the scan date of the rows (default: latest completed session)")
+    actions.add_parser("report", parents=[common], help="results so far, by group")
+    p.set_defaults(func=cmd_journal)
     return parser
 
 
@@ -272,6 +319,11 @@ def main(argv: list[str] | None = None):
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:
         return args.func(args)
+    except ValueError as exc:
+        if args.command != "journal":
+            raise
+        sys.stderr.write(f"{exc}\n")
+        raise SystemExit(1) from None
     except KeyboardInterrupt:
         reporter = getattr(args, "reporter", None)
         if reporter is None or not reporter.stopped:     # a progress bar already said so
