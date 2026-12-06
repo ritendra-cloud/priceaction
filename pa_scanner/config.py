@@ -13,6 +13,8 @@ Other keys, all optional (missing keys keep the default):
     min_price = 50
     disabled_setups = ["wedge_bottom"]   # omit to use output/validation.json;
                                          # [] = disable nothing (overrides validation)
+    band_ema_set = "20-60"               # band + cloud pullback setup: "20-60" or "40-120"
+    band_trendline_required = false      # true: only with a trendline break
 """
 
 from __future__ import annotations
@@ -151,6 +153,8 @@ class Settings:
     min_bars: int = 250                   # history needed before a symbol is scanned
     min_price: float = 50                 # rupees
     min_avg_turnover_cr: float = 5        # average daily turnover, crore rupees
+    band_ema_set: str = "20-60"           # band + cloud setup: EMA lengths "20-60" or "40-120"
+    band_trendline_required: bool = False # band + cloud setup: only with a down trendline break
     # None = take the list from output/validation.json; [] = disable nothing
     disabled_setups: list[str] | None = None
     # "validation" or "config": where disabled_setups came from (filled in automatically)

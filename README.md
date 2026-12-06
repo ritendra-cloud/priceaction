@@ -112,6 +112,37 @@ data_store_meta.json; list them with
 
     .venv/bin/python -m pa_scanner.data.store --price-breaks --universe all_nse
 
+## Band + cloud breakout, pullback buy
+
+`band_cloud_pullback_long` (short = mirror, only with `--shorts`), in
+`pa_scanner/engine/band_cloud.py`:
+
+1. **Breakout:** a close above the EMA band (EMAs 20/30/40/50/60, a port of
+   BigBeluga's Multi-Timeframe Trend Analysis, MPL 2.0) and above the Ichimoku
+   cloud (9/26/52, the cloud on a bar uses the spans from 26 bars earlier),
+   with no such close on the 5 bars before it. The band must turn green (all
+   EMAs up) within 3 bars.
+2. **Pullback:** a lower low within 15 bars. A close below the lower of the
+   band bottom and the cloud top cancels the setup.
+3. **Entry:** buy above the first good High 1 / High 2 bull signal bar.
+4. **Stop:** one tick below the pullback low. Skip the setup if the stop is
+   more than 8% away.
+5. **Targets:** 1R / 2R / the breakout leg as a measured move.
+
+Tags: down trendline break (swing pivots of 5 bars), EMA set, band, cloud and
+MTF. Every BUY card shows a `Trend` line: band colour, cloud position and the
+EMA colours on 1D / 2D / 1W / 2W / 1M (shown, not used in rules).
+`pa stock SYMBOL` prints the band EMAs, the cloud, the trendline points and the
+5 x 5 MTF grid.
+
+Settings: `band_ema_set = "20-60"` (or `"40-120"`, the video's doubled set)
+and `band_trendline_required = false`.
+
+**Validation:** `python -m pa_scanner.band_research` writes
+`output/band_cloud_research.md`. It uses Nifty 500, TRAIN 2017-2021, TEST
+2022-2024 and 8 pre-registered combinations. None passed, so the setup is a
+watchlist setup like the others.
+
 ## Install
 
 Python 3.11 or newer.
@@ -290,6 +321,8 @@ With `--details`, one sentence per stock follows each table, e.g.
     min_price = 50          # rupees
     min_avg_turnover_cr = 5 # 20-day average turnover, crore rupees
     disabled_setups = ["wedge_top"]   # optional: setups to hide from the watchlist
+    band_ema_set = "20-60"            # band + cloud setup: "20-60" or "40-120"
+    band_trendline_required = false   # band + cloud setup: only with a trendline break
 
 ## The setups
 
@@ -308,6 +341,8 @@ protective stop one tick beyond its other end.
 - **failed_bo_short**: sell when a break above the 20-bar high reverses straight back down.
 - **ma_gap_bull**: buy the first touch of the 20 EMA after 20+ bars entirely above it.
 - **ma_gap_bear**: sell the first touch of the 20 EMA after 20+ bars entirely below it.
+- **band_cloud_pullback_long / _short**: the band + cloud breakout and pullback (section above).
+  Its stop is the pullback low, not the signal bar.
 
 ## Data cleaning
 
@@ -345,7 +380,8 @@ stop, the entry bar only counts the target if it closed beyond it, and
 ## Layout
 
 - `pa_scanner/data/`: Yahoo and NSE downloads, local history store, NSE calendar, universes
-- `pa_scanner/engine/`: bar features, setups, targets, backtest
+- `pa_scanner/engine/`: bar features, setups, targets, backtest, SMC, order blocks,
+  EMA band (`ema_band.py`, MPL 2.0), Ichimoku, trendlines, band + cloud setup
 - `pa_scanner/scanner.py`: daily scan and ranking
 - `pa_scanner/terminal.py`: the terminal output
 - `pa_scanner/progress.py`: progress bars and phase lines (stderr)

@@ -271,8 +271,55 @@ def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
 
 # ---- pa stock ------------------------------------------------------------------------------
 
+def trend_lines(prepared: pd.DataFrame, ema_set: str = "20-60") -> list[str]:
+    """`pa stock` block: band EMAs and state, cloud, trendline points, the 5 x 5 MTF grid."""
+    from pa_scanner.engine import band_cloud
+    from pa_scanner.engine.ema_band import TIMEFRAMES
+    f = band_cloud.features(prepared, ema_set)
+    i = len(f) - 1
+    lengths = f.attrs["lengths"]
+    lead = " " * 14
+
+    def day(bar: int) -> str:
+        return cards.short_day(prepared.index[int(bar)].date())
+
+    emas = [f"EMA {L} {fmt_inr(f[f'ema_{L}'].iat[i])} {'up' if f[f'ema_{L}_up'].iat[i] else 'down'}"
+            for L in lengths]
+    out = [f"  {'Band'.ljust(12)}{f['band_state'].iat[i]}, {int(f['up_count'].iat[i])}/{len(lengths)} EMAs up "
+           f"(EMA {ema_set}): top {fmt_inr(f['band_top'].iat[i])}, bottom {fmt_inr(f['band_bottom'].iat[i])}"]
+    out += [lead + x for x in cards._join_parts(emas, cards.TEXT_WIDTH - 14)]
+    if f["cloud_pos"].iat[i]:
+        out.append(f"  {'Cloud'.ljust(12)}close {f['cloud_pos'].iat[i]} the cloud "
+                   f"({'green' if f['cloud_green'].iat[i] else 'red'}): top {fmt_inr(f['cloud_top'].iat[i])}, "
+                   f"bottom {fmt_inr(f['cloud_bottom'].iat[i])}")
+    else:
+        out.append(f"  {'Cloud'.ljust(12)}not formed yet (needs 78 bars)")
+    for label, pre, kind, word in (("Trendline", "dl_", "down", "trendline_break_up"),
+                                   ("", "ul_", "up", "trendline_break_down")):
+        if f[pre + "p1_bar"].iat[i] < 0:
+            text = f"no {kind} trendline (the last two swing {'highs' if kind == 'down' else 'lows'} " \
+                   f"are not {'falling' if kind == 'down' else 'rising'})"
+        else:
+            hits = f.index[f[word].to_numpy() & (f[pre + "p2_bar"].to_numpy() == f[pre + "p2_bar"].iat[i])]
+            broke = (f"; closed {'above' if kind == 'down' else 'below'} it on {cards.short_day(hits[-1].date())}"
+                     if len(hits) else "")
+            text = (f"{kind}: {fmt_inr(f[pre + 'p1'].iat[i])} on {day(f[pre + 'p1_bar'].iat[i])} -> "
+                    f"{fmt_inr(f[pre + 'p2'].iat[i])} on {day(f[pre + 'p2_bar'].iat[i])}, "
+                    f"today {fmt_inr(f[pre + 'value'].iat[i])}{broke}")
+        out.append(f"  {label.ljust(12)}{text}")
+    grid = f.attrs["mtf"]
+    total = int(f["mtf_up_count"].iat[i])
+    out.append(f"  {'MTF'.ljust(12)}{total}/{5 * len(lengths)} up (current 2-day bar, week and month as of "
+               "the last close)")
+    out.append(lead + "     " + "".join(f"{L:>6}" for L in lengths))
+    for tf in TIMEFRAMES:
+        out.append(lead + f"{tf:<5}" + "".join(f"{'up' if grid[f'{tf}_{L}'][i] else 'down':>6}" for L in lengths))
+    return out
+
+
 def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, color: bool = False,
-                 max_position_pct: float | None = 20, skip_note: str | None = None) -> str:
+                 max_position_pct: float | None = 20, skip_note: str | None = None,
+                 trend: list[str] | None = None) -> str:
     """One stock: zone, structure, order blocks, liquidity, and a card per setup today."""
     name = stock(symbol.upper())
     session = dt.date.fromisoformat(candidates.attrs["session"])
@@ -322,6 +369,8 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             body = textwrap.wrap(text, cards.TEXT_WIDTH - 14) if label == "In short" else [text]
             out.append(f"  {label.ljust(12)}{body[0]}")
             out += [" " * 14 + x for x in body[1:]]
+    if trend:
+        out += trend
     out.append("")
     setups = []
     for side in ("BUY", "SELL"):

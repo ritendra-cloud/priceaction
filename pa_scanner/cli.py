@@ -273,8 +273,14 @@ def cmd_stock(args) -> str:
         note = check[2] if check else None
     except FileNotFoundError:
         pass
+    trend = None
+    try:
+        from pa_scanner.engine.bars import prepare
+        trend = daily.trend_lines(prepare(store.load(symbol)), settings.band_ema_set)
+    except (FileNotFoundError, ValueError, IndexError):
+        pass
     text = daily.stock_report(symbol, rows, candidates, color=use_color(args),
-                              max_position_pct=args.max_position_pct, skip_note=note)
+                              max_position_pct=args.max_position_pct, skip_note=note, trend=trend)
     print(text, flush=True)
     return text
 

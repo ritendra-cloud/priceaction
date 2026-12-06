@@ -62,7 +62,10 @@ SETUP_PHRASES = {
     "failed_bo_short": "breakout above a 20-day high that failed",
     "smc_ob_long": "bounce from a bullish order block after structure turned up",
     "smc_ob_short": "rejection from a bearish order block after structure turned down",
+    "band_cloud_pullback_long": "price broke above the EMA band and the Ichimoku cloud and pulled back",
+    "band_cloud_pullback_short": "price broke below the EMA band and the Ichimoku cloud and pulled back",
 }
+BAND_SETUPS = {"band_cloud_pullback_long", "band_cloud_pullback_short"}
 
 
 def rating_label(total) -> str:
@@ -145,10 +148,32 @@ def _phrase(tag: str, long: bool) -> tuple[int, str] | None:
     return None
 
 
+def _tags(row) -> list[str]:
+    return [t.strip() for t in str(row.get("tags", "") or "").split(" | ")]
+
+
+def band_phrases(row, long: bool) -> list[str]:
+    """The band + cloud setup in words, from its tags: what happened, then the trendline."""
+    tags = _tags(row)
+    ago = next((int(m.group(1)) for t in tags if (m := re.match(r"band breakout (\d+) bars ago", t))), None)
+    count = next((t for t in tags if re.fullmatch(r"(High|Low) [12]", t)), None)
+    when = "" if ago is None else f" {ago} day{'s' if ago != 1 else ''} ago"
+    first = (f"price broke {'above' if long else 'below'} the EMA band and the Ichimoku cloud{when}, "
+             f"pulled back without closing back inside, and this bar turned {'up' if long else 'down'}"
+             + (f" ({count})" if count else ""))
+    out = [first]
+    if "trendline break" in tags:
+        out.append(f"the {'down' if long else 'up'} trendline also broke")
+    return out
+
+
 def why(row, long: bool, limit: int = 3) -> list[str]:
     """Up to ``limit`` positive phrases: the setup first (it is why the card exists), then the
     other positive tags by their rating points, ties in tag order."""
-    items = [(99, 0, SETUP_PHRASES.get(row["setup"], row["setup"]))]
+    if row["setup"] in BAND_SETUPS:
+        items = [(99, -1 + k, p) for k, p in enumerate(band_phrases(row, long))]
+    else:
+        items = [(99, 0, SETUP_PHRASES.get(row["setup"], row["setup"]))]
     for order, tag in enumerate(str(row.get("tags", "")).split(" | "), 1):
         hit = _phrase(tag.strip(), long) if tag.strip() else None
         if hit:
@@ -164,13 +189,18 @@ def why(row, long: bool, limit: int = 3) -> list[str]:
 
 def watch_out(row, long: bool, fo_warning: bool = False) -> list[str]:
     """Up to 2 negatives in plain English, most important first."""
-    tags = [t.strip() for t in str(row.get("tags", "")).split(" | ")]
+    tags = _tags(row)
     out = []
     if fo_warning:
         out.append("F&O only: an overnight short needs futures or options")
+    if row["setup"] in BAND_SETUPS and "no trendline break" in tags:
+        out.append("no trendline break (the video's author would skip this)")
     if f"swing {'up' if long else 'down'} but internal {'down' if long else 'up'}" in tags:
         out.append(f"the short-term structure broke {'down' if long else 'up'} against the "
                    f"{'up' if long else 'down'}trend")
+    cloud = row.get("cloud_pos")
+    if row["setup"] not in BAND_SETUPS and isinstance(cloud, str) and cloud and cloud != ("above" if long else "below"):
+        out.append("below or inside the cloud" if long else "above or inside the cloud")
     bad_half = "premium" if long else "discount"
     if bad_half in tags:
         out.append("price is in the upper half of its range, buying high" if long
@@ -188,6 +218,25 @@ def watch_out(row, long: bool, fo_warning: bool = False) -> list[str]:
     if bool(row.get("universe", False)):
         out.append("fewer than 10 past trades of this setup on this stock")
     return out[:2]
+
+
+def trend_text(row) -> str | None:
+    """'Band green (5/5 EMAs up) | above cloud (green) | MTF 18/25 up', or None without the columns."""
+    up, n = row.get("band_up"), row.get("band_n")
+    if up is None or n is None or pd.isna(up) or pd.isna(n):
+        return None
+    up, n = int(up), int(n)
+    state = "green" if up == n else "purple" if up == 0 else "mixed"
+    parts = [f"Band {state} ({up}/{n} EMAs up)"]
+    cloud = row.get("cloud_pos")
+    if isinstance(cloud, str) and cloud:
+        parts.append(f"{cloud} cloud ({'green' if bool(row.get('cloud_green')) else 'red'})")
+    else:
+        parts.append("no cloud yet")
+    mtf, mtf_n = row.get("mtf_up"), row.get("mtf_n")
+    if mtf is not None and not pd.isna(mtf) and int(mtf) >= 0:
+        parts.append(f"MTF {int(mtf)}/{int(mtf_n)} up")
+    return " | ".join(parts)
 
 
 def _sentence(parts: list[str]) -> str:
@@ -242,7 +291,9 @@ def card(n: int, row, session: dt.date, color: bool = True, max_position_pct: fl
         capped = f"   (capped at {max_position_pct:g}% of capital)" if row.get("qty_capped", False) else ""
         out.append(f"{lead}{'Quantity'.ljust(LABEL_WIDTH)}{fmt_inr(qty, 0)} shares   cost {fmt_inr(qty * entry, 0)}   "
                    f"loss at stop {fmt_inr(qty * abs(entry - stop), 0)}{capped}")
-    out += _wrapped("Why", why(row, long))
+    if long and trend_text(row):
+        out.append(f"{lead}{'Trend'.ljust(LABEL_WIDTH)}{trend_text(row)}")
+    out += _wrapped("Why", why(row, long), max_lines=3 if row["setup"] in BAND_SETUPS else 2)
     bad = watch_out(row, long, fo_warning)
     if bad:
         out += [_paint(line, YELLOW, color) for line in _wrapped("Watch out", bad)]

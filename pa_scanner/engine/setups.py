@@ -235,6 +235,8 @@ SETUP_NAMES: dict[str, str] = {
     "failed_bo_long": "Failed breakdown buy", "failed_bo_short": "Failed breakout sell",
     "ma_gap_bull": "MA gap buy", "ma_gap_bear": "MA gap sell",
     "smc_ob_long": "SMC OB buy", "smc_ob_short": "SMC OB sell",     # pa_scanner/ratings.py
+    "band_cloud_pullback_long": "Band + cloud breakout, pullback buy",       # engine/band_cloud.py
+    "band_cloud_pullback_short": "Band + cloud breakdown, pullback sell",
 }
 
 SIGNAL_COLUMNS = ["bar", "date", "setup", "direction", "entry", "stop", "expiry"]

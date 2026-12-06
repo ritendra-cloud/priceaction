@@ -30,6 +30,7 @@ from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
 from pa_scanner.data.bse import bse_ticker, splice_bse
 from pa_scanner.data.universe import listing_dates, load_universe
+from pa_scanner.engine import band_cloud
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
 from pa_scanner.engine.setups import SETUPS, find_signals
@@ -47,8 +48,10 @@ CANDIDATE_COLUMNS = [
     "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left", "expiry",
     "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "ob_stop",
     "stock_trades", "stock_win_rate", "stock_avg_r",
-    "universe_trades", "universe_win_rate", "universe_avg_r", "score", "bse_rows", "disabled",
+    "universe_trades", "universe_win_rate", "universe_avg_r", "score", "bse_rows",
+    "band_up", "band_n", "cloud_pos", "cloud_green", "mtf_up", "mtf_n", "disabled",
 ]
+BAND_SETUPS = set(band_cloud.SETUP.values())
 MAX_POSITION_PCT = 20.0       # default cap: one position at most 20% of capital
 FILTER_NAMES = {               # the context filters of pa_scanner.research (edge_research.md)
     "F1": "market always-in", "F2": "strong trend", "F3": "not barbwire",
@@ -184,12 +187,15 @@ def tick_away(price: float, direction: int, tick: float = 0.05) -> float:
 def _candidate_rows(
     symbol: str, prepared: pd.DataFrame, live: pd.DataFrame, target_r: float, tick: float = 0.05,
     ctx: pd.DataFrame | None = None, features: tuple[dict, dict] | None = None,
+    band: pd.DataFrame | None = None,
 ) -> list[dict]:
     """One row per live signal. Entry and stop are moved onto the tick grid, away from the
     signal bar (long entry up, long stop down; shorts mirror), so the order prices are valid.
     With ``ctx`` (index_context) each row lists the context filters it passes; with
     ``features`` (ratings.stock_features) it also gets PA / SMC / OB / TOTAL, the tag list
-    and the E4 OB stop (Brooks setups whose signal bar sits in an order block)."""
+    and the E4 OB stop (Brooks setups whose signal bar sits in an order block). With ``band``
+    (engine.band_cloud.features) every row gets the Trend columns (band_up, cloud_pos, ...) and
+    band + cloud rows get their own tags (trendline, EMA set, band, cloud, MTF)."""
     rows = []
     F, flags = features if features is not None else (None, None)
     if flags is None and ctx is not None and len(live):
@@ -216,16 +222,29 @@ def _candidate_rows(
         })
         if sig.setup in ratings.SMC_OB.values():                 # T3 from the SMC levels
             rows[-1].update(t3=float(sig.t3), t3_basis=sig.t3_basis)
-    brooks = [r for r in rows if r["setup"] not in ratings.SMC_OB.values()]
+        if sig.setup in BAND_SETUPS:                             # T3 from the breakout leg
+            rows[-1].update(t3=float(sig.t3), t3_basis=sig.t3_basis)
+            if band is not None:
+                rows[-1]["_band_tags"] = band_cloud.tags(sig, band, len(prepared) - 1)
+        if band is not None:
+            rows[-1].update(band_cloud.trend_columns(band, b))
+    # the band setup is left out of the Brooks confluence count, so other ratings do not change
+    brooks = [r for r in rows if r["setup"] not in ratings.SMC_OB.values() and r["setup"] not in BAND_SETUPS]
     for row in rows:
         b, d = row.pop("_bar"), row.pop("_direction")
+        extra = row.pop("_band_tags", [])
         if F is None:
             continue
         fires = row["setup"] not in ratings.SMC_OB.values()
         confluence = sum(r["side"] == row["side"] and r["signal_date"] == row["signal_date"] for r in brooks)
+        if row["setup"] in BAND_SETUPS:
+            confluence += 1
         row.update(ratings.rate(F, b, d, row["entry_stop"], row["stop_loss"], fires=fires,
                                 confluence=confluence if fires else 0, n_filters=row["n_filters"]))
-        row["ob_stop"] = ratings.ob_stop(F, b, d, tick) if fires else float("nan")
+        if extra:
+            row["tags"] = " | ".join([t for t in (row["tags"],) if t] + extra)
+        brooks_setup = fires and row["setup"] not in BAND_SETUPS
+        row["ob_stop"] = ratings.ob_stop(F, b, d, tick) if brooks_setup else float("nan")
     return rows
 
 
@@ -355,13 +374,18 @@ def scan(
                                            disabled=[x for x in disabled if x in SETUPS])
                     smc = ratings.smc_ob_signals(features[0], prepared.index, settings.tick)
                     smc = smc[~smc["setup"].isin(set(disabled))]
-                    if len(smc):
-                        signals = pd.concat([signals, smc], ignore_index=True).sort_values(
+                    band = band_cloud.features(prepared, settings.band_ema_set)
+                    bsig = band_cloud.signals(prepared, band, settings.tick,
+                                              trendline_required=settings.band_trendline_required)
+                    bsig = bsig[~bsig["setup"].isin(set(disabled))]
+                    extra = [x for x in (smc, bsig) if len(x)]
+                    if extra:
+                        signals = pd.concat([signals, *extra], ignore_index=True).sort_values(
                             ["bar", "setup"], kind="stable").reset_index(drop=True)
                     found[symbol] = signals[signals["bar"] < len(prepared) - 1]
                     live = open_candidates(prepared, signals, lookback)
                     rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, ctx,
-                                           features=features)
+                                           features=features, band=band)
                     for row in rows:
                         row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
                     candidate_rows += rows

@@ -154,7 +154,8 @@ def test_default_settings_disable_everything_and_scan_warns(store, caplog):
     default = settings()
     default.disabled_setups = Settings().disabled_setups          # the validated default
     candidates, trades = scan(default, lookback=5, update=False, symbols=["S8", "S12"], store=daily)
-    smc_only = {"smc_ob_long", "smc_ob_short"}          # not part of the validation (pa_scanner/ratings.py)
+    smc_only = {"smc_ob_long", "smc_ob_short",          # not part of the validation (pa_scanner/ratings.py)
+                "band_cloud_pullback_long", "band_cloud_pullback_short"}     # nor engine/band_cloud.py
     assert set(candidates["setup"]) <= smc_only and set(trades["setup"]) <= smc_only
     assert "Every setup is disabled" in caplog.text
 
