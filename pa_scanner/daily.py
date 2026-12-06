@@ -45,6 +45,7 @@ pa skip SYMBOL [note]   record that you passed on it
 pa stock SYMBOL         everything about one stock today: setups, zone, order blocks, structure
 pa journal              how the paper trades have done so far
 pa zones                the full discount list (pa zones --zone premium for the other end)
+pa band                 every band + Ichimoku cloud pullback setup today, as cards
 pa scan                 all setups as cards (--table for the wide table, --details for more)
 pa help                 this sheet
 Settings live in config.toml in the project folder; a flag overrides them for one run,
@@ -239,6 +240,13 @@ def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
         out += cards.side_lines(sells, session, "SELL", daily["top_buys"], color, daily["max_position_pct"],
                                 fo_warning=fo is None, more="pa scan --shorts --top {n}")
 
+    # 1c. band + cloud pullback (all of them, also those beyond the top cards)
+    marks_cards = {stock(s): "(card above)" for s in shown["symbol"]} if not shown.empty else {}
+    out += band_section(c, "BUY", "1c. BAND + CLOUD PULLBACK BUYS", max(daily["top_buys"], 15), color, marks_cards)
+    if daily["show_shorts"]:
+        out += band_section(c, "SELL", "1d. BAND + CLOUD PULLBACK SELLS, F&O ONLY", max(daily["top_buys"], 15),
+                            color, fo=fo)
+
     # 2. discount, turning up
     a, b = zones.select(rows, "discount")
     top = daily["top_zones"]
@@ -267,6 +275,55 @@ def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
             f"pa skip {example}".ljust(24) + "record that you passed",
             "pa help".ljust(24) + "all commands"]
     return "\n".join(out)
+
+
+# ---- band + cloud pullback ------------------------------------------------------------------
+
+BAND_SETUPS = cards.BAND_SETUPS
+
+
+def band_candidates(candidates: pd.DataFrame) -> pd.DataFrame:
+    """Only the band + cloud pullback rows (attrs kept)."""
+    if candidates.empty or "setup" not in candidates:
+        return candidates
+    out = candidates[candidates["setup"].isin(BAND_SETUPS)].copy()
+    out.attrs = dict(candidates.attrs)
+    return out
+
+
+def band_table(rows: pd.DataFrame, long: bool = True, marks: dict | None = None) -> list[str]:
+    """One line per stock: rating, entry, stop, T3, days since the breakout, H1/H2, trendline, trend."""
+    import re
+    marks = marks or {}
+    head = (f" #  {'STOCK':<12}{'RATING':>7}  {'BUY ABOVE' if long else 'SELL BELOW':>10}  {'STOP':>10}  "
+            f"{'RISK':>5}  {'T3':>10}  {'BROKE OUT':>9}  {'BAR':<6} {'TRENDLINE':<9}  TREND")
+    out = [head]
+    for n, (_, r) in enumerate(rows.iterrows(), 1):
+        tags = cards._tags(r)
+        ago = next((m.group(1) for t in tags if (m := re.match(r"band breakout (\d+) bars ago", t))), "?")
+        bar = next((t for t in tags if re.fullmatch(r"(High|Low) [12]", t)), "")
+        bar = bar.replace("High ", "H").replace("Low ", "L")
+        trend = cards.trend_text(r) or ""
+        trend = trend.replace(" EMAs up", "").replace("Band ", "band ").replace(" up", "")
+        out.append(f"{n:>2}  {stock(r['symbol']):<12}{int(r['total']):>4}/30  {fmt_inr(r['entry_stop']):>10}  "
+                   f"{fmt_inr(r['stop_loss']):>10}  {r['risk_pct']:>4.1f}%  {fmt_inr(r['t3']):>10}  "
+                   f"{ago + 'd ago':>9}  {bar:<6} {'yes' if 'trendline break' in tags else 'no':<9}  {trend}"
+                   + (f"  {marks[stock(r['symbol'])]}" if stock(r["symbol"]) in marks else ""))
+    return out
+
+
+def band_section(c: pd.DataFrame, side: str, title: str, top: int, color: bool,
+                 marks: dict | None = None, fo: set[str] | None = None) -> list[str]:
+    rows = cards.side_rows(band_candidates(c), side, fo=fo if side == "SELL" else None)
+    out = ["", _paint(rule(f"{title} ({len(rows)})"), BOLD, color)]
+    if rows.empty:
+        return out + ["None today."]
+    out += band_table(rows.head(top), long=side == "BUY", marks=marks)
+    if len(rows) > top:
+        out.append(f"   {len(rows) - top} more: pa band")
+    out.append("Breakout above the EMA band and the cloud, then a pullback; full cards: pa band. "
+               "Not proven: none of 8 variants passed the 2022-2024 test.")
+    return out
 
 
 # ---- pa stock ------------------------------------------------------------------------------

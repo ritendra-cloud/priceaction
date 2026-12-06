@@ -50,7 +50,7 @@ from pa_scanner.scanner import scan
 from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
-COMMANDS = ("daily", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal")
+COMMANDS = ("daily", "band", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
@@ -76,6 +76,8 @@ def apply_defaults(args) -> None:
     if hasattr(args, "top") and args.top is None:
         if args.command == "zones":
             args.top = d["top_zones"] if d else 25
+        elif args.command == "band":
+            args.top = 0                     # 0 = every band + cloud setup
         else:
             args.top = d["top_buys"] if d else 10
     if hasattr(args, "shorts"):
@@ -240,6 +242,36 @@ def cmd_daily(args) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(daily.render(result, d, settings.universe, color=False, fo=fo) + "\n", encoding="utf-8")
     print(f"Saved: {path}", file=sys.stderr)
+    return text
+
+
+def cmd_band(args) -> str:
+    """Every band + Ichimoku cloud pullback setup today as cards (same data and cache as `pa`)."""
+    settings = _watchlist(_settings(args))
+    d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
+    d.update(show_shorts=args.shorts, risk_pct=args.risk_pct, max_position_pct=args.max_position_pct,
+             capital=args.capital or d["capital"])
+    store = _store(settings)
+    reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
+    args.reporter = reporter
+    result = daily.run(settings, d, store, reporter, Path(args.out), update=args.provider != "offline",
+                       patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh)
+    c = daily.band_candidates(result.candidates)
+    session = dt.date.fromisoformat(c.attrs["session"])
+    reporter.finish(f"{'Reusing results from ' + (result.saved_at or 'earlier') + ': ' if result.reused else ''}"
+                    f"{c.attrs.get('scanned', 0):,} NSE stocks, data as of {cards.long_day(session)}")
+    color = use_color(args)
+    out = [f"BAND + ICHIMOKU CLOUD PULLBACK  |  {cards.long_day(session)}  |  EMA set {settings.band_ema_set}"
+           + ("  |  trendline break required" if settings.band_trendline_required else ""),
+           "Not proven: none of the 8 tested variants passed 2022-2024 (output/band_cloud_research.md).", ""]
+    sides = [("BUY", None)] + ([("SELL", cards.load_fo_symbols())] if args.shorts else [])
+    for side, fo in sides:
+        rows = cards.side_rows(c, side, fo=fo)
+        out.append(f"{'BUY' if side == 'BUY' else 'SELL (F&O only)'}: {len(rows)}")
+        out += cards.side_lines(rows, session, side, args.top or len(rows) or 1, color, d["max_position_pct"],
+                                more="pa band --top {n}") + [""]
+    text = "\n".join(out).rstrip()
+    print(text, flush=True)
     return text
 
 
@@ -507,6 +539,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh", action="store_true", help="download every symbol again, then rescan")
     p.set_defaults(func=cmd_daily)
 
+    p = sub.add_parser("band", parents=[common, money],
+                       help="every band + Ichimoku cloud pullback setup today, as cards")
+    p.add_argument("--universe", choices=UNIVERSES)
+    p.add_argument("--top", type=int, help="cards per side (default: all)")
+    p.add_argument("--shorts", action="store_true", help="also the sell setups (F&O stocks only)")
+    p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
+    p.add_argument("-q", "--quiet", action="store_true", help="no live progress line, just the summary")
+    p.add_argument("--fresh", action="store_true", help="rescan even if today's results could be reused")
+    p.add_argument("--refresh", action="store_true", help="download every symbol again, then rescan")
+    p.set_defaults(func=cmd_band)
+
     for decision in ("take", "skip"):
         p = sub.add_parser(decision, parents=[common], help=f"journal: you {'took' if decision == 'take' else 'passed on'}"
                                                             " today's trade in SYMBOL")
@@ -559,7 +602,7 @@ def main(argv: list[str] | None = None):
         ensure_config()                 # config.toml with the [daily] defaults, if missing
     apply_defaults(args)
     # scan keeps the terminal clean (warnings only); backtest/chart show progress
-    quiet = args.command in ("daily", "stock", "scan", "zones", "help", "take", "skip") and not getattr(args, "verbose", False)
+    quiet = args.command in ("daily", "band", "stock", "scan", "zones", "help", "take", "skip") and not getattr(args, "verbose", False)
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:

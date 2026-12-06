@@ -300,3 +300,25 @@ def test_candidate_rows_and_journal_carry_the_band_tags():
     assert logged[0]["setup"] == "band_cloud_pullback_long"
     assert "EMA 20-60" in logged[0]["tags"] and "trendline" in logged[0]["tags"]
     assert logged[0]["setups"] == "Band + cloud breakout, pullback buy"
+
+
+# ---- daily section and `pa band` ---------------------------------------------------------------------
+
+def test_daily_band_section_lists_every_band_buy():
+    from pa_scanner import daily
+    rows = [band_row(symbol="AAA"), band_row(symbol="BBB", total=12), candidate(symbol="CCC")]
+    lines = daily.band_section(frame(rows), "BUY", "1c. BAND + CLOUD PULLBACK BUYS", 15, False,
+                               marks={"AAA": "(card above)"})
+    text = "\n".join(lines)
+    assert "1c. BAND + CLOUD PULLBACK BUYS (2)" in text
+    assert "AAA" in text and "BBB" in text and "CCC" not in text
+    aaa = next(x for x in lines if " AAA " in x)
+    assert "6d ago" in aaa and "H2" in aaa and "yes" in aaa and "(card above)" in aaa
+    empty = daily.band_section(frame([candidate()]), "BUY", "1c. X", 15, False)
+    assert empty[-1] == "None today."
+
+
+def test_pa_band_command_is_routed():
+    from pa_scanner import cli
+    assert "band" in cli.COMMANDS
+    assert "pa band" in __import__("pa_scanner.daily", fromlist=["HELP"]).HELP
