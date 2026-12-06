@@ -30,6 +30,15 @@ where it is CONFIRMED: a pivot at bar p of size n is known at bar p + n.
     trailing    top / bottom reset to each new swing pivot high / low, then
                 top = max(top, high), bottom = min(bottom, low) every bar.
 
+Alerts: every currentAlerts flag the script sets is a per-bar event in
+``smc_event`` (space-separated, empty on most bars):
+    SWING_BOS_UP / SWING_BOS_DN / SWING_CHOCH_UP / SWING_CHOCH_DN, the same with
+    INTERNAL_, SWING_BULL_OB_MITIGATED / SWING_BEAR_OB_MITIGATED / INTERNAL_..._MITIGATED
+    (Pine: swing/internal Bullish/BearishOrderBlock, set when a block is removed),
+    EQH / EQL (Pine: equalHighs / equalLows). Fair value gap alerts are left out
+    with the gaps. On an EQH/EQL bar, eq_level / eq_prev_level / eq_prev_date give
+    the new pivot, the earlier one and the earlier one's date.
+
 Use ``smc_features(df)``; ``smc_events(df)`` lists the structure breaks,
 pivots, equal highs/lows and order blocks for checking against a chart.
 """
@@ -141,6 +150,7 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
                   ("internal", "high"): np.nan, ("internal", "low"): np.nan}
     top = bottom = np.nan
     eqh = eqh_prev = eql = eql_prev = np.nan
+    eqh_bar = eql_bar = -1
     last_event = {"swing": "", "internal": ""}
     last_event_bar = {"swing": -1, "internal": -1}
     events: list[dict] = []
@@ -149,6 +159,8 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
     sweep_high_levels: list[tuple[float, float]] = []
 
     for i in range(n):
+        alerts: list[str] = []                 # currentAlerts of this bar
+        eq_info = (np.nan, np.nan, -1)         # (level, earlier level, earlier pivot bar)
         # ---- pivots (getCurrentStructure: swing, internal, equal highs/lows) ----
         for name, st in (("swing", swing), ("internal", internal), ("equal", equal)):
             if i == 0:
@@ -161,7 +173,9 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
                 p, level = st.low, l[p_bar]
                 if name == "equal" and not np.isnan(p.current) and not np.isnan(atr200[i]) \
                         and abs(p.current - level) < eq_threshold * atr200[i]:
-                    eql_prev, eql = p.current, level
+                    eql_prev, eql, eql_bar = p.current, level, i
+                    alerts.append("EQL")
+                    eq_info = (level, p.current, p.bar)
                     events.append(dict(kind="EQL", bar=i, pivot_bar=p_bar, level=level, other=p.current))
                 p.last, p.current, p.crossed, p.bar = p.current, level, False, p_bar
                 if name == "swing":
@@ -171,7 +185,9 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
                 p, level = st.high, h[p_bar]
                 if name == "equal" and not np.isnan(p.current) and not np.isnan(atr200[i]) \
                         and abs(p.current - level) < eq_threshold * atr200[i]:
-                    eqh_prev, eqh = p.current, level
+                    eqh_prev, eqh, eqh_bar = p.current, level, i
+                    alerts.append("EQH")
+                    eq_info = (level, p.current, p.bar)
                     events.append(dict(kind="EQH", bar=i, pivot_bar=p_bar, level=level, other=p.current))
                 p.last, p.current, p.crossed, p.bar = p.current, level, False, p_bar
                 if name == "swing":
@@ -200,6 +216,7 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
                 trend[name] = BULLISH if up else BEARISH
                 event = _event_name(tag, up)
                 now[name], last_event[name], last_event_bar[name] = event, event, i
+                alerts.append(f"{name.upper()}_{event}")
                 window = slice(p.bar, i)
                 if up:
                     k = p.bar + int(np.argmin(parsed_low[window]))
@@ -226,6 +243,9 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
                         ob.touches += 1
                     ob.in_zone = overlap
                 if (ob.bias == BEARISH and h[i] > ob.top) or (ob.bias == BULLISH and l[i] < ob.bottom):
+                    alert = f"{name.upper()}_{'BULL' if ob.bias == BULLISH else 'BEAR'}_OB_MITIGATED"
+                    if alert not in alerts:            # Pine sets one flag per kind and bar
+                        alerts.append(alert)
                     events.append(dict(kind=f"{name}_ob_mitigated", bar=i, ob_bar=ob.ob_bar,
                                        ob_top=ob.top, ob_bottom=ob.bottom, bias=ob.bias))
                     continue
@@ -263,7 +283,12 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
             "trailing_top": top, "trailing_bottom": bottom,
             "top_strength": "" if np.isnan(top) else ("strong" if trend["swing"] == BEARISH else "weak"),
             "bottom_strength": "" if np.isnan(bottom) else ("strong" if trend["swing"] == BULLISH else "weak"),
+            "smc_event": " ".join(alerts),
+            "eq_level": eq_info[0], "eq_prev_level": eq_info[1],
+            "eq_prev_date": df.index[eq_info[2]] if eq_info[2] >= 0 else pd.NaT,
             "eqh": eqh, "eqh_prev": eqh_prev, "eql": eql, "eql_prev": eql_prev,
+            "bars_since_eqh": i - eqh_bar if eqh_bar >= 0 else np.nan,
+            "bars_since_eql": i - eql_bar if eql_bar >= 0 else np.nan,
             "liquidity_sweep_low": sweep_low, "liquidity_sweep_high": sweep_high,
         }
         zone, pos = "none", np.nan

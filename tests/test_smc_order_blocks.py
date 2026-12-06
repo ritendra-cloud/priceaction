@@ -168,3 +168,37 @@ def test_no_look_ahead_order_blocks():
     short, full = order_block_features(df.iloc[:400]), order_block_features(df)
     pdt.assert_frame_equal(short.iloc[:399], full.iloc[:399])
     assert full.ob_event.str.contains("NEW_").any()
+
+
+# ---- alerts (currentAlerts as per-bar events) ----------------------------------------------
+
+def test_alert_events_per_bar():
+    df = frame(path(SHAPE))
+    ev, f = events(df)
+    bos = int(ev[ev.kind == "swing_BOS_UP"].bar.iloc[0])
+    assert "SWING_BOS_UP" in f.smc_event.iat[bos].split()
+    choch = int(ev[ev.kind == "swing_CHOCH_DN"].bar.iloc[0])
+    assert "SWING_CHOCH_DN" in f.smc_event.iat[choch].split()
+    mit = int(ev[(ev.kind == "swing_ob_mitigated") & (ev.ob_bar == 19)].bar.iloc[0])
+    assert "SWING_BULL_OB_MITIGATED" in f.smc_event.iat[mit].split()
+    # every structure break in the event list shows up on its bar, and nothing else is invented
+    for e in ev[ev.kind.str.contains("BOS|CHOCH")].itertuples():
+        assert e.kind.upper() in f.smc_event.iat[e.bar].split()
+    names = {x for cell in f.smc_event for x in cell.split()}
+    assert names <= {f"{s}_{t}_{d}" for s in ("SWING", "INTERNAL") for t in ("BOS", "CHOCH") for d in ("UP", "DN")} \
+        | {f"{s}_{b}_OB_MITIGATED" for s in ("SWING", "INTERNAL") for b in ("BULL", "BEAR")} | {"EQH", "EQL"}
+
+
+def test_equal_highs_event_and_bars_since():
+    # two peaks at 120 and 120.05 (within 0.1 x ATR) -> EQH when the second is confirmed
+    shape = [(0, 110), (5, 100), (12, 120), (19, 105), (26, 120.05), (33, 108), (40, 112)]
+    df = frame(path(shape))
+    ev, f = events(df, eq_size=3, atr_length=5)
+    eqh = ev[ev.kind == "EQH"].iloc[0]
+    bar = int(eqh.bar)
+    assert (bar, eqh.pivot_bar) == (29, 26) and f.smc_event.iat[bar] == "EQH"
+    assert f.eq_level.iat[bar] == df.high.iat[26] and f.eq_prev_level.iat[bar] == df.high.iat[12]
+    assert f.eq_prev_date.iat[bar] == df.index[12]
+    assert f.bars_since_eqh.iat[bar] == 0 and f.bars_since_eqh.iat[bar + 4] == 4
+    assert np.isnan(f.bars_since_eqh.iat[bar - 1]) and np.isnan(f.eq_level.iat[bar + 1])
+    assert f.eqh.iat[-1] == df.high.iat[26] and f.eqh_prev.iat[-1] == df.high.iat[12]
