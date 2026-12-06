@@ -124,7 +124,7 @@ def cmd_scan(args) -> str:
     text = render(candidates, settings.universe, top=args.top, color=use_color(args),
                   risk_pct=args.risk_pct if args.capital else None,
                   max_position_pct=args.max_position_pct, min_edge=args.min_edge,
-                  show_all=args.all, details=args.details)
+                  show_all=args.all, details=args.details, min_total=args.min_total)
     print(text, flush=True)
     session = candidates.attrs["session"]
     if args.show_skipped:
@@ -263,6 +263,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-edge", type=float, default=None,
                    help="hide rows with HIST R below this, in R (default: off)")
     p.add_argument("--all", action="store_true", help="show weak and disabled setups too")
+    p.add_argument("--min-total", type=int, default=0,
+                   help="hide rows with a TOTAL rating (PA + SMC + OB, 0-30) below this (default 0)")
     p.add_argument("--no-journal", action="store_true",
                    help="do not update or append to output/paper_journal.csv")
     p.add_argument("--min-price", type=float, help="skip stocks below this close, rupees (default 50)")

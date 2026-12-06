@@ -77,7 +77,8 @@ def test_render_shows_one_row_per_stock_and_side():
 def test_watchlist_header_and_legend():
     text = render(frame([row(filters="F1 F2 F4", n_filters=3)]), "x", color=False)
     assert WATCHLIST in text and "Disabled" not in text
-    assert "sorted by confluence, then filters passed, then lower RISK%" in text
+    assert "sorted by TOTAL, then confluence, then lower RISK%" in text
+    assert "Ratings: PA + SMC + OB, 0-30. Not proven to predict returns." in text
     assert "F1 F2 F4" in table_rows(text, "BULLISH")[0]
     assert "F1 market always-in, F2 strong trend" in text
     header = next(l for l in text.splitlines() if "STOCK" in l)
@@ -99,17 +100,30 @@ def test_n_uses_stock_only_with_10_trades():
 
 # ---- sort order ----------------------------------------------------------------------
 
-def test_sorted_by_confluence_then_filters_then_risk():
+def test_sorted_by_total_then_confluence_then_risk():
     df = frame([
-        row(symbol="BEST_EDGE", stock_avg_r=0.90, n_filters=0, filters=""),
-        row(symbol="CONF", n_filters=0, filters="", risk_pct=9.0),
-        row(symbol="CONF", setup="db_bull_flag", n_filters=0, filters="", risk_pct=9.0),
-        row(symbol="F3_RISKY", n_filters=3, filters="F1 F2 F3", risk_pct=5.0),
-        row(symbol="F3_SAFE", n_filters=3, filters="F1 F2 F3", risk_pct=1.0),
-        row(symbol="F1", n_filters=1, filters="F1", risk_pct=0.5),
+        row(symbol="BEST_EDGE", stock_avg_r=0.90, total=5),
+        row(symbol="CONF", total=12, risk_pct=9.0),
+        row(symbol="CONF", setup="db_bull_flag", total=12, risk_pct=9.0),
+        row(symbol="T12_RISKY", total=12, risk_pct=5.0),
+        row(symbol="T12_SAFE", total=12, risk_pct=1.0),
+        row(symbol="TOP", total=20, risk_pct=8.0),
     ])
     lines = table_rows(render(df, "x", color=False), "BULLISH")
-    assert [l.split()[1] for l in lines] == ["CONF", "F3_SAFE", "F3_RISKY", "F1", "BEST_EDGE"]
+    assert [l.split()[1] for l in lines] == ["TOP", "CONF", "T12_SAFE", "T12_RISKY", "BEST_EDGE"]
+
+
+def test_min_total_and_tag_lines():
+    df = frame([row(symbol="HIGH", total=18, pa=6, smc=6, ob=6, tags="swing BOS up | discount | room to T2"),
+                row(symbol="LOW", total=4, tags="premium")])
+    text = render(df, "x", color=False, min_total=10, details=True)
+    lines = text.splitlines()
+    at = next(i for i, l in enumerate(lines) if l.lstrip().startswith("1 ") and "HIGH" in l)
+    assert lines[at + 1].strip() == "swing BOS up | discount | room to T2"
+    assert "LOW" not in text.split("BEARISH")[0].split("Shown")[1].split("Hidden")[0]
+    assert "Hidden: 1 rows with TOTAL below the --min-total" in text
+    header = next(l for l in lines if "STOCK" in l)
+    assert header.split()[-6:-2] == ["PA", "SMC", "OB", "TOTAL"] or "TOTAL" in header
 
 
 # ---- filters -------------------------------------------------------------------------
@@ -138,9 +152,9 @@ def test_min_edge_off_by_default_disabled_hidden_unless_all():
 def test_select_rows_counts_setup_rows():
     rows = with_history(pd.DataFrame([row(stock_avg_r=0.0), row(setup="db_bull_flag", stock_avg_r=0.0)]))
     shown, hidden = select_rows(rows)
-    assert len(shown) == 1 and hidden == {"weak": 0, "disabled": 0}
+    assert len(shown) == 1 and hidden == {"weak": 0, "disabled": 0, "low_total": 0}
     shown, hidden = select_rows(rows, min_edge=0.05)
-    assert shown.empty and hidden == {"weak": 2, "disabled": 0}
+    assert shown.empty and hidden == {"weak": 2, "disabled": 0, "low_total": 0}
 
 
 # ---- header, details, qty, colours ---------------------------------------------------

@@ -23,7 +23,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from pa_scanner import research
+from pa_scanner import ratings, research
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
@@ -44,7 +44,7 @@ SHRINK_TRADES = 10            # w = n / (n + 10)
 CANDIDATE_COLUMNS = [
     "symbol", "setup", "side", "signal_date", "close", "entry_stop", "stop_loss", "target",
     "t1", "t2", "t3", "t3_basis", "risk_pct", "trend", "always_in", "orders_left", "expiry",
-    "filters", "n_filters",
+    "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "ob_stop",
     "stock_trades", "stock_win_rate", "stock_avg_r",
     "universe_trades", "universe_win_rate", "universe_avg_r", "score", "bse_rows", "disabled",
 ]
@@ -178,13 +178,17 @@ def tick_away(price: float, direction: int, tick: float = 0.05) -> float:
 
 def _candidate_rows(
     symbol: str, prepared: pd.DataFrame, live: pd.DataFrame, target_r: float, tick: float = 0.05,
-    ctx: pd.DataFrame | None = None,
+    ctx: pd.DataFrame | None = None, features: tuple[dict, dict] | None = None,
 ) -> list[dict]:
     """One row per live signal. Entry and stop are moved onto the tick grid, away from the
     signal bar (long entry up, long stop down; shorts mirror), so the order prices are valid.
-    With ``ctx`` (index_context) each row lists the context filters it passes."""
+    With ``ctx`` (index_context) each row lists the context filters it passes; with
+    ``features`` (ratings.stock_features) it also gets PA / SMC / OB / TOTAL, the tag list
+    and the E4 OB stop (Brooks setups whose signal bar sits in an order block)."""
     rows = []
-    flags = research.compute_filters(prepared, ctx) if ctx is not None and len(live) else None
+    F, flags = features if features is not None else (None, None)
+    if flags is None and ctx is not None and len(live):
+        flags = research.compute_filters(prepared, ctx)
     for sig in live.itertuples(index=False):
         b = int(sig.bar)
         entry = tick_away(sig.entry, sig.direction, tick)
@@ -203,8 +207,20 @@ def _candidate_rows(
             "trend": "bull" if bull else "bear" if bear else "range",
             "always_in": int(prepared["always_in"].iat[b]),
             "orders_left": int(sig.orders_left), "expiry": int(sig.expiry),
-            "filters": " ".join(passed), "n_filters": len(passed),
+            "filters": " ".join(passed), "n_filters": len(passed), "_bar": b, "_direction": int(sig.direction),
         })
+        if sig.setup in ratings.SMC_OB.values():                 # T3 from the SMC levels
+            rows[-1].update(t3=float(sig.t3), t3_basis=sig.t3_basis)
+    brooks = [r for r in rows if r["setup"] not in ratings.SMC_OB.values()]
+    for row in rows:
+        b, d = row.pop("_bar"), row.pop("_direction")
+        if F is None:
+            continue
+        fires = row["setup"] not in ratings.SMC_OB.values()
+        confluence = sum(r["side"] == row["side"] and r["signal_date"] == row["signal_date"] for r in brooks)
+        row.update(ratings.rate(F, b, d, row["entry_stop"], row["stop_loss"], fires=fires,
+                                confluence=confluence if fires else 0, n_filters=row["n_filters"]))
+        row["ob_stop"] = ratings.ob_stop(F, b, d, tick) if fires else float("nan")
     return rows
 
 
@@ -324,10 +340,18 @@ def scan(
                 else:
                     eligible.append(symbol)
                     prepared = prepare(history_df)
-                    signals = find_signals(prepared, tick=settings.tick, prepared=True, disabled=disabled)
+                    features = ratings.stock_features(prepared, ctx)
+                    signals = find_signals(prepared, tick=settings.tick, prepared=True,
+                                           disabled=[x for x in disabled if x in SETUPS])
+                    smc = ratings.smc_ob_signals(features[0], prepared.index, settings.tick)
+                    smc = smc[~smc["setup"].isin(set(disabled))]
+                    if len(smc):
+                        signals = pd.concat([signals, smc], ignore_index=True).sort_values(
+                            ["bar", "setup"], kind="stable").reset_index(drop=True)
                     found[symbol] = signals[signals["bar"] < len(prepared) - 1]
                     live = open_candidates(prepared, signals, lookback)
-                    rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, ctx)
+                    rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, ctx,
+                                           features=features)
                     for row in rows:
                         row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
                     candidate_rows += rows
@@ -471,4 +495,4 @@ def _rank(rows: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
         blend_score(n, s, u) for n, s, u in zip(out["stock_trades"], out["stock_avg_r"], out["universe_avg_r"])
     ]
     out = out.sort_values("score", ascending=False, na_position="last", kind="stable")
-    return out[[c for c in CANDIDATE_COLUMNS if c != "disabled"]].reset_index(drop=True)
+    return out.reindex(columns=[c for c in CANDIDATE_COLUMNS if c != "disabled"]).reset_index(drop=True)

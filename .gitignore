@@ -8,4 +8,5 @@ output/*
 .env
 !output/validation.json
 !output/edge_research.md
+!output/rating_research.md
 config.toml

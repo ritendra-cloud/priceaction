@@ -42,7 +42,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from pa_scanner import research
 from pa_scanner.engine.bars import prepare
 from pa_scanner.engine.setups import SETUP_NAMES
 from pa_scanner.engine.targets import compute_targets
@@ -59,8 +58,9 @@ MIN_DAYS = 90             # ... over at least this many calendar days
 ENTRY_COLUMNS = [
     "added_on", "kind", "symbol", "setup", "signal_date", "side", "setups", "confluence",
     "close", "entry", "stop", "t1", "t2", "t3", "t3_basis", "expiry", "qty", "risk_pct",
-    "filters", "n_filters", "provider", "data_date",
+    "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "provider", "data_date",
 ]
+RATING_COLUMNS = ["pa", "smc", "ob", "total", "tags"]      # added later: older rows keep blanks
 DECISION_COLUMNS = ["my_take", "my_note"]
 OUTCOME_COLUMNS = [
     "status", "fill_date", "fill", "exit_date", "r_t1", "r_t2", "r_t3", "r_scaled", "updated_at",
@@ -89,8 +89,17 @@ def _rewrite(rows: list[dict], path: Path) -> None:
     os.replace(tmp, path)
 
 
+def _header(path: Path) -> list[str]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        return next(csv.reader(handle), [])
+
+
 def _append(rows: list[dict], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and _header(path) != COLUMNS:
+        # columns were added since the file was started: rewrite it once with the new
+        # header (every existing cell kept as written, new columns blank), then append
+        _rewrite(read(path), path)
     new = not path.exists()
     with path.open("a", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS)
@@ -106,6 +115,10 @@ def key(row: dict) -> tuple[str, str, str]:
 def bare(symbol: str) -> str:
     symbol = str(symbol).upper()
     return symbol[:-3] if symbol.endswith(".NS") else symbol
+
+
+def _int(x) -> str:
+    return "" if x is None or pd.isna(x) else str(int(x))
 
 
 def _price(x) -> str:
@@ -135,7 +148,9 @@ def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[d
             "t1": _price(c.t1), "t2": _price(c.t2), "t3": _price(c.t3), "t3_basis": c.t3_basis,
             "expiry": str(int(c.expiry)), "qty": "" if qty is None or pd.isna(qty) else str(int(qty)),
             "risk_pct": f"{float(c.risk_pct):.2f}", "filters": c.get("filters", "") or "",
-            "n_filters": str(int(c.get("n_filters", 0) or 0)), "provider": provider,
+            "n_filters": str(int(c.get("n_filters", 0) or 0)),
+            **{k: _int(c.get(k)) for k in ("pa", "smc", "ob", "total")},
+            "tags": "" if pd.isna(c.get("tags", "")) else str(c.get("tags", "")), "provider": provider,
             "data_date": session, "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
@@ -144,6 +159,7 @@ def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[d
 def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd.DataFrame,
                 n: int = RANDOM_PER_DAY, tick: float = 0.05) -> list[dict]:
     """``n`` random stocks from ``eligible`` (seeded by the session date) with a long random signal."""
+    from pa_scanner import ratings
     from pa_scanner.scanner import passed_filters, tick_away
     pool = sorted(set(eligible))
     if not pool:
@@ -159,7 +175,9 @@ def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd
         stop = tick_away(float(p["low"].iat[b]) - tick, -1, tick)
         sig = pd.Series({"bar": b, "direction": 1, "entry": entry, "stop": stop, "setup": RANDOM})
         targets = compute_targets(p, sig, tick)
-        passed = passed_filters(research.compute_filters(p, ctx), b, 1, RANDOM)
+        F, flags = ratings.stock_features(p, ctx)
+        passed = passed_filters(flags, b, 1, RANDOM)
+        score = ratings.rate(F, b, 1, entry, stop, fires=False, confluence=0, n_filters=len(passed))
         rows.append({
             "added_on": session, "kind": RANDOM, "symbol": bare(symbol), "setup": RANDOM,
             "signal_date": session, "side": "BUY", "setups": "Random entry", "confluence": "1",
@@ -167,7 +185,8 @@ def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd
             "t1": _price(targets["t1"]), "t2": _price(targets["t2"]), "t3": _price(targets["t3"]),
             "t3_basis": targets["t3_basis"], "expiry": "1", "qty": "",
             "risk_pct": f"{(entry - stop) / entry * 100:.2f}", "filters": " ".join(passed),
-            "n_filters": str(len(passed)), "provider": provider, "data_date": session,
+            "n_filters": str(len(passed)), **{k: str(score[k]) for k in ("pa", "smc", "ob", "total")},
+            "tags": score["tags"], "provider": provider, "data_date": session,
             "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
@@ -360,7 +379,7 @@ def mark(symbol: str, take: str, note: str = "", day: str | None = None,
 def frame(path: str | Path = JOURNAL_FILE) -> pd.DataFrame:
     rows = read(path)
     df = pd.DataFrame(rows, columns=COLUMNS)
-    for col in ("r_t1", "r_t2", "r_t3", "r_scaled"):
+    for col in ("r_t1", "r_t2", "r_t3", "r_scaled", "pa", "smc", "ob", "total"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["n_filters"] = pd.to_numeric(df["n_filters"], errors="coerce").fillna(0).astype(int)
     return df
@@ -430,6 +449,16 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
     groups += [(f"setup: {SETUP_NAMES.get(s, s)}", g) for s, g in sig.groupby("setup")]
     groups.append(("", None))
     groups += [(f"filters passed: {k}", g) for k, g in sig.groupby("n_filters")]
+    groups.append(("", None))
+    from pa_scanner.ratings import BUCKETS
+    for label, frame_ in (("TOTAL", sig), ("random, TOTAL", rnd)):
+        groups += [(f"{label} {name}", frame_[frame_.total.between(lo, hi)]) for lo, hi, name in BUCKETS]
+    if sig.total.isna().any():
+        groups.append(("not rated (older rows)", sig[sig.total.isna()]))
+    groups.append(("", None))
+    for score in ("pa", "smc", "ob"):
+        groups += [(f"{score.upper()} {lo}-{hi}", sig[sig[score].between(lo, hi)])
+                   for lo, hi in ((0, 3), (4, 6), (7, 10))]
     table = [["GROUP", "TRADES", "WIN% T1", "WIN% T2", "AVG R T2", "AVG R SCALED", "T (DAILY)"]]
     for name, g in groups:
         if g is None:

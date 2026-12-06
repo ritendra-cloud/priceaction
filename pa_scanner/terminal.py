@@ -2,8 +2,9 @@
 
 A WATCHLIST, not a ranking: validation found no proven edge (output/
 edge_research.md), so every setup is shown and the reader judges. Per side a
-table sorted by confluence, then context filters passed, then lower RISK%;
-HIST R / HIST WIN% (the backtest record) are shown greyed as context only.
+table sorted by the TOTAL rating (PA + SMC + OB, pa_scanner/ratings.py), then
+confluence, then lower RISK%; HIST R / HIST WIN% (the backtest record) are
+shown greyed as context only. --details prints each row's rating tags under it.
 Numbers use the Indian format (1,23,456.78).
 """
 
@@ -23,6 +24,8 @@ GREEN, RED, YELLOW, BOLD, DIM, RESET = (
     "\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[2m", "\033[0m")
 STALE_WARN_SHARE = 0.05        # warn when more than 5% of stored symbols are behind
 WATCHLIST = "WATCHLIST: setups are not proven to have an edge. Use your own judgment."
+RATINGS = "Ratings: PA + SMC + OB, 0-30. Not proven to predict returns."
+SCORE_COLUMNS = ("pa", "smc", "ob", "total")
 FILTER_LEGEND = ("FILTERS = Brooks context passed at the signal bar (context, not a score): F1 market always-in, "
                  "F2 strong trend, F3 not barbwire, F4 good signal bar, F5 at the EMA (pullbacks only), "
                  "F6 relative strength vs Nifty.")
@@ -86,6 +89,9 @@ def with_history(candidates: pd.DataFrame) -> pd.DataFrame:
     out["filters"] = out["filters"].fillna("").astype(str)
     out["n_filters"] = (out["n_filters"] if "n_filters" in out else pd.Series(0, index=out.index)
                         ).fillna(0).astype(int)
+    for col in SCORE_COLUMNS:
+        out[col] = (out[col] if col in out else pd.Series(0, index=out.index)).fillna(0).astype(int)
+    out["tags"] = (out["tags"] if "tags" in out else pd.Series("", index=out.index)).fillna("").astype(str)
     stats = [history(r) for _, r in out.iterrows()]
     out["n"] = [s[0] for s in stats]
     out["win"] = pd.Series([s[1] for s in stats], index=out.index, dtype=float)
@@ -96,13 +102,13 @@ def with_history(candidates: pd.DataFrame) -> pd.DataFrame:
 
 def merge_setups(rows: pd.DataFrame) -> pd.DataFrame:
     """One row per stock and side. SETUP joins the setup names with " + "; entry, stop,
-    targets, FILTERS, N, HIST WIN% and HIST R come from the setup that passes the most
-    context filters (ties: lower risk), listed first; ``confluence`` counts the setups.
-    ``rows`` needs with_history."""
+    targets, FILTERS, ratings, N, HIST WIN% and HIST R come from the setup with the highest
+    TOTAL (ties: more filters, then lower risk), listed first; ``confluence`` counts the
+    setups. ``rows`` needs with_history."""
     if rows.empty:
         return rows.assign(setup_names=pd.Series(dtype=str), confluence=pd.Series(dtype=int))
     ordered = rows.sort_values(
-        ["n_filters", "risk_pct"], ascending=[False, True], kind="stable")
+        ["total", "n_filters", "risk_pct"], ascending=[False, False, True], kind="stable")
     merged = []
     for _, group in ordered.groupby(["symbol", "side"], sort=False):
         best = group.iloc[0].copy()
@@ -114,27 +120,29 @@ def merge_setups(rows: pd.DataFrame) -> pd.DataFrame:
 
 
 def sort_rows(rows: pd.DataFrame) -> pd.DataFrame:
-    """More confluence first, then more context filters passed, then lower RISK%."""
+    """Highest TOTAL first, then more confluence, then lower RISK%."""
     if rows.empty:
         return rows
-    return rows.sort_values(["confluence", "n_filters", "risk_pct"], ascending=[False, False, True],
+    return rows.sort_values(["total", "confluence", "risk_pct"], ascending=[False, False, True],
                             kind="stable").reset_index(drop=True)
 
 
-def select_rows(rows: pd.DataFrame, min_edge: float | None = MIN_EDGE, show_all: bool = False
-                ) -> tuple[pd.DataFrame, dict[str, int]]:
+def select_rows(rows: pd.DataFrame, min_edge: float | None = MIN_EDGE, show_all: bool = False,
+                min_total: int = 0) -> tuple[pd.DataFrame, dict[str, int]]:
     """Filter one side's rows (with_history applied), merge and sort them.
 
     Unless ``show_all``, a setup row is shown only if its setup is enabled and,
-    when ``min_edge`` is given, HIST R >= min_edge. Returns (rows to show,
-    hidden counts {"weak": n, "disabled": n}).
+    when ``min_edge`` is given, HIST R >= min_edge, and TOTAL >= ``min_total``.
+    Returns (rows to show, hidden counts {"weak": n, "disabled": n, "low_total": n}).
     """
     if show_all or rows.empty:
-        return sort_rows(merge_setups(rows)), {"weak": 0, "disabled": 0}
+        return sort_rows(merge_setups(rows)), {"weak": 0, "disabled": 0, "low_total": 0}
     off = rows["disabled"].astype(bool)
     weak = ~off & ~(rows["edge"] >= min_edge) if min_edge is not None else pd.Series(False, index=rows.index)
-    keep = rows[~off & ~weak]
-    return sort_rows(merge_setups(keep)), {"weak": int(weak.sum()), "disabled": int(off.sum())}
+    low = ~off & ~weak & (rows["total"] < min_total)
+    keep = rows[~off & ~weak & ~low]
+    return sort_rows(merge_setups(keep)), {"weak": int(weak.sum()), "disabled": int(off.sum()),
+                                           "low_total": int(low.sum())}
 
 
 def _valid_for(orders_left: int) -> str:
@@ -152,9 +160,10 @@ def _stat(text: str, universe: bool) -> str:
 HIST_COLUMNS = {"N", "HIST WIN%", "HIST R"}         # greyed: history, not a forecast
 
 
-def _table(rows: pd.DataFrame, with_qty: bool, color: bool = False) -> list[str]:
+def _table(rows: pd.DataFrame, with_qty: bool, color: bool = False, details: bool = False) -> list[str]:
     columns = ["#", "STOCK", "SETUP", "CONFLUENCE", "FILTERS", "CLOSE", "ENTRY", "STOP LOSS", "T1", "T2",
-               "T3 (basis)", "RISK%", "N", "HIST WIN%", "HIST R"] + (["QTY"] if with_qty else [])
+               "T3 (basis)", "RISK%", "PA", "SMC", "OB", "TOTAL", "N", "HIST WIN%", "HIST R"] \
+        + (["QTY"] if with_qty else [])
     left = {"STOCK", "SETUP", "FILTERS", "T3 (basis)", "QTY"}
     body = []
     for n, (_, row) in enumerate(rows.iterrows(), 1):
@@ -163,7 +172,8 @@ def _table(rows: pd.DataFrame, with_qty: bool, color: bool = False) -> list[str]
             str(n), stock(row["symbol"]) + ("+" if row.get("bse_rows", 0) else ""), row["setup_names"], str(int(row["confluence"])),
             row["filters"] or "-", fmt_inr(row["close"]), fmt_inr(row["entry_stop"]), fmt_inr(row["stop_loss"]),
             fmt_inr(row["t1"]), fmt_inr(row["t2"]), f"{fmt_inr(row['t3'])} ({row['t3_basis']})",
-            f"{row['risk_pct']:.1f}", _stat(fmt_inr(row["n"], 0), u),
+            f"{row['risk_pct']:.1f}", str(int(row["pa"])), str(int(row["smc"])), str(int(row["ob"])),
+            str(int(row["total"])), _stat(fmt_inr(row["n"], 0), u),
             "-" if pd.isna(row["win"]) else _stat(f"{row['win']:.0%}", u),
             "-" if pd.isna(row["edge"]) else _stat(f"{row['edge']:+.2f}", u),
         ]
@@ -178,7 +188,14 @@ def _table(rows: pd.DataFrame, with_qty: bool, color: bool = False) -> list[str]
             padded = [_paint(p, DIM, color) if col in HIST_COLUMNS else p for p, col in zip(padded, columns)]
         return "  ".join(padded).rstrip()
 
-    return [line(columns, grey=False), "  ".join("-" * w for w in widths), *(line(r) for r in body)]
+    out = [line(columns, grey=False), "  ".join("-" * w for w in widths)]
+    for cells, (_, row) in zip(body, rows.iterrows()):
+        out.append(line(cells))
+        if details:
+            tags = row["tags"] + (f" | OB stop {fmt_inr(row['ob_stop'])} (E4)"
+                                  if not pd.isna(row.get("ob_stop", np.nan)) else "")
+            out.append(_paint(f"{' ' * (widths[0] + 2)}{tags or 'no tags'}", DIM, color))
+    return out
 
 
 def _sentence(row, bullish: bool, with_qty: bool) -> str:
@@ -198,6 +215,8 @@ def _hidden_line(hidden: dict[str, int], min_edge: float | None) -> str | None:
         parts.append(f"{hidden['weak']} rows with HIST R below {min_edge:.2f}")
     if hidden["disabled"]:
         parts.append(f"{hidden['disabled']} rows from disabled setups")
+    if hidden.get("low_total"):
+        parts.append(f"{hidden['low_total']} rows with TOTAL below the --min-total")
     return f"Hidden: {', '.join(parts)} (use --all to show)" if parts else None
 
 
@@ -300,6 +319,7 @@ def render(
     min_edge: float | None = MIN_EDGE,
     show_all: bool = False,
     details: bool = False,
+    min_total: int = 0,
 ) -> str:
     """The full terminal report for a scan result (see scanner.scan)."""
     attrs = candidates.attrs
@@ -314,10 +334,12 @@ def render(
     skip_text = ", ".join(f"{fmt_inr(n, 0)} {SKIP_LABELS.get(k, k)}" for k, n in skipped.items())
     disabled = attrs.get("disabled", [])
     shown_text = ("everything (--all)" if show_all else
-                  "all enabled setups" + (f" with HIST R >= {min_edge:.2f}" if min_edge is not None else ""))
+                  "all enabled setups" + (f" with HIST R >= {min_edge:.2f}" if min_edge is not None else "")
+                  + (f", TOTAL >= {min_total}" if min_total else ""))
     out = [
         _paint("PRICE ACTION SCANNER  (NSE daily bars, Al Brooks setups)", BOLD, color),
         _paint(WATCHLIST, BOLD + YELLOW, color),
+        RATINGS,
         f"Data as of    : {session:%a} {session.day} {session:%b %Y} (last completed session)",
         *_data_lines(attrs, session, color),
         *_filter_line(attrs),
@@ -326,7 +348,7 @@ def render(
         f"Setups found  : {len(rows)} ({len(sides['BUY'])} bullish, {len(sides['SELL'])} bearish)"
         f" on {stocks} stock/side rows",
         *([f"Disabled      : {_disabled_text(disabled, attrs.get('disabled_source'))}"] if disabled else []),
-        f"Shown         : {shown_text}; sorted by confluence, then filters passed, then lower RISK%",
+        f"Shown         : {shown_text}; sorted by TOTAL, then confluence, then lower RISK%",
         *([attrs["journal"]] if attrs.get("journal") else []),
     ]
     bse = attrs.get("bse_backfill")
@@ -341,14 +363,14 @@ def render(
     any_universe = any_bse = False
     for title, side, code, bullish in (("BULLISH (buy stop)", "BUY", GREEN, True),
                                        ("BEARISH (sell stop)", "SELL", RED, False)):
-        shown_rows, hidden = select_rows(sides[side], min_edge, show_all)
+        shown_rows, hidden = select_rows(sides[side], min_edge, show_all, min_total)
         count = f"{len(shown_rows)}" + (f", top {top} shown" if len(shown_rows) > top else "")
         out += ["", _paint(f"{title}: {count}", BOLD + code, color)]
         shown = shown_rows.head(top)
         if shown.empty:
             out.append("  none")
         else:
-            table = _table(shown, with_qty, color)
+            table = _table(shown, with_qty, color, details)
             out += [_paint(table[0], code, color), table[1], *table[2:]]
             any_universe |= bool(shown["universe"].any())
             any_bse |= bool((shown.get("bse_rows", pd.Series(0, index=shown.index)) > 0).any())
@@ -364,7 +386,10 @@ def render(
         "history, not a forecast (no setup passed validation)."
         + (" * = whole universe (the stock has fewer than 10 trades of that setup)." if any_universe else ""),
         "CONFLUENCE = setups firing on the same stock and side; ENTRY and STOP LOSS come from the one "
-        "passing the most filters.",
+        "with the highest TOTAL.",
+        "PA = Brooks setup 4, confluence 2, filters 1 each (max 4). SMC = trend 3, discount/premium half 3 (+1 band), "
+        "liquidity sweep 2, room to the swing extreme 2. OB = near an unmitigated OB 4, fresh 2, made by a break 2, "
+        "room to T2 2 (-3 if an opposing OB sits before T1). SMC OB buy/sell = the new smc_ob entry.",
         FILTER_LEGEND,
         *(["STOCK+ = history includes BSE bars from before the NSE listing (--bse-backfill)."]
           if any_bse else []),

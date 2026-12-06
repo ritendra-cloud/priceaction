@@ -16,6 +16,26 @@ setup under the header "WATCHLIST: setups are not proven to have an edge. Use
 your own judgment." A `disabled_setups` list you write in `config.toml` still
 hides those setups.
 
+## Ratings (PA + SMC + OB, 0-30)
+
+Every row gets three fixed scores, each 0-10 (rules in `pa_scanner/ratings.py`):
+PA (Brooks setup, confluence, context filters), SMC (LuxAlgo swing trend or a
+recent internal CHoCH, discount/premium half, liquidity sweep, room to the
+swing extreme) and OB (near a fresh unmitigated order block made by a break,
+room to T2). The scan sorts by TOTAL and prints the tags under each row with
+`--details`; `--min-total N` hides low ratings. A new entry type, "SMC OB
+buy/sell" (`smc_ob_long` / `smc_ob_short`), adds stocks tapping an order block
+in the right half of the range with an up (down) close, even without a Brooks
+setup. The SMC and order-block features are ports of LuxAlgo "Smart Money
+Concepts" (CC BY-NC-SA 4.0, non-commercial) and wugamlo "Order Block Finder"
+(MPL 2.0): `pa_scanner/engine/smc.py`, `pa_scanner/engine/order_blocks.py`.
+
+**The ratings are not proven to predict returns.** On 2022-2024 a higher
+TOTAL did NOT go with better results; see `output/rating_research.md`
+(`python -m pa_scanner.rating_research`). They are context for your judgment,
+and the paper journal records them on every row so the forward results can
+answer the question.
+
 ## Paper journal
 
 Every scan first resolves open journal rows from the updated bars, then
@@ -103,7 +123,8 @@ Options shared by all commands:
 `--capital`, `--risk-pct` (default 1) and `--max-position-pct` (default 20):
 QTY = min(capital × risk% / risk per share, capital × max-position% / entry),
 shown as "(capped)" when the second is smaller. `--min-edge` (hide rows
-with HIST R below it; default off), `--all` (also disabled setups),
+with HIST R below it; default off), `--min-total` (hide rows with a TOTAL
+rating below it; default 0), `--all` (also disabled setups),
 `--no-journal`, `--min-price` (default 50),
 `--min-turnover-cr` (default 5; 20-day average close × volume),
 `--min-bars` (default 250, at least 60: new listings then use universe

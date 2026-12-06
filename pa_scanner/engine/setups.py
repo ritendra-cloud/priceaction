@@ -234,6 +234,7 @@ SETUP_NAMES: dict[str, str] = {
     "db_bull_flag": "Double bottom flag", "dt_bear_flag": "Double top flag",
     "failed_bo_long": "Failed breakdown buy", "failed_bo_short": "Failed breakout sell",
     "ma_gap_bull": "MA gap buy", "ma_gap_bear": "MA gap sell",
+    "smc_ob_long": "SMC OB buy", "smc_ob_short": "SMC OB sell",     # pa_scanner/ratings.py
 }
 
 SIGNAL_COLUMNS = ["bar", "date", "setup", "direction", "entry", "stop", "expiry"]
