@@ -13,3 +13,7 @@ config.toml
 
 # macOS Finder metadata
 .DS_Store
+
+# pip install -e .
+*.egg-info/
+build/

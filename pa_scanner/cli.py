@@ -1,6 +1,13 @@
-"""Command line: ``python -m pa_scanner [scan|backtest|chart] ...``.
+"""Command line: ``pa`` (or ``python -m pa_scanner``) [daily|take|skip|stock|journal|help|scan|zones|...].
 
-    python -m pa_scanner                          # = scan, prints everything to the terminal
+    pa                                            # the daily run (pa_scanner/daily.py), settings in config.toml
+    pa take RELIANCE "clean H2"   /   pa skip RELIANCE
+    pa stock RELIANCE                             # one stock: setups, zone, order blocks, structure
+    pa journal                                    # the journal report
+    pa help                                       # cheat sheet
+
+Power use (every default comes from config.toml [daily]; a flag overrides it):
+    python -m pa_scanner --universe nifty500      # flags without a command = scan
     python -m pa_scanner scan --universe nifty50 --capital 1000000 --csv --html --open
     python -m pa_scanner zones --universe nifty500    # stocks in the LuxAlgo discount zone
     python -m pa_scanner backtest --universe nifty500
@@ -30,8 +37,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, journal, zones
-from pa_scanner.config import Settings, load_settings
+from pa_scanner import cards, daily, journal, zones
+from pa_scanner.config import DAILY_DEFAULTS, Settings, ensure_config, load_daily, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import DailyStore
 from pa_scanner.data.universe import UNIVERSES, load_universe
@@ -43,15 +50,47 @@ from pa_scanner.scanner import scan
 from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
-COMMANDS = ("scan", "zones", "backtest", "chart", "journal")
+COMMANDS = ("daily", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
 pd.set_option("display.max_columns", 40)
 
 
+def _daily(args) -> dict | None:
+    """config.toml [daily] (None without that section: the built-in defaults apply)."""
+    if not hasattr(args, "_daily"):
+        args._daily = load_daily(getattr(args, "config", None))
+    return args._daily
+
+
+OLD_DEFAULTS = {"capital": None, "risk_pct": 1.0, "max_position_pct": 20.0}
+
+
+def apply_defaults(args) -> None:
+    """Fill every flag left out from config.toml [daily] (flags win)."""
+    d = _daily(args)
+    for name, old in OLD_DEFAULTS.items():
+        if hasattr(args, name) and getattr(args, name) is None:
+            setattr(args, name, d[name] if d else old)
+    if hasattr(args, "top") and args.top is None:
+        if args.command == "zones":
+            args.top = d["top_zones"] if d else 25
+        else:
+            args.top = d["top_buys"] if d else 10
+    if hasattr(args, "shorts"):
+        args.shorts = bool(args.shorts or (d and d["show_shorts"]))
+    if hasattr(args, "falling"):
+        args.falling = bool(args.falling or (d and d["show_falling"]))
+
+
 def _settings(args) -> Settings:
-    settings = load_settings(args.config) if args.config else load_settings()
+    settings = load_settings(getattr(args, "config", None))
+    d = _daily(args)
+    if d:
+        settings.universe = d["universe"]
+        settings.min_price, settings.min_avg_turnover_cr, settings.min_bars = (
+            d["min_price"], d["min_turnover_cr"], d["min_bars"])
     if getattr(args, "universe", None):
         settings.universe = args.universe
     if getattr(args, "target_r", None) is not None:
@@ -169,6 +208,78 @@ def cmd_scan(args) -> str:
         if args.open:
             _open(report)
     return text
+
+
+# ---- daily run and short commands -------------------------------------------------------------
+
+def cmd_daily(args) -> str:
+    """The whole routine (pa_scanner/daily.py): one progress line, the text to stdout and
+    to output/daily_<date>.txt."""
+    settings = _watchlist(_settings(args))
+    d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
+    d.update(top_buys=args.top, show_shorts=args.shorts, risk_pct=args.risk_pct,
+             max_position_pct=args.max_position_pct, capital=args.capital or d["capital"])
+    store = _store(settings)
+    reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
+    args.reporter = reporter
+    out = Path(args.out)
+    result = daily.run(settings, d, store, reporter, out, update=args.provider != "offline",
+                       patch_nse=args.provider == "nse", refresh=args.refresh)
+    c = result.candidates
+    session = dt.date.fromisoformat(c.attrs["session"])
+    buys = len(cards.side_rows(c, "BUY"))
+    reporter.finish(f"Scanned {c.attrs.get('scanned', 0):,} NSE stocks, data as of {cards.long_day(session)}, "
+                    f"{buys} buy setup{'s' if buys != 1 else ''}"
+                    + (" (reused today's results)" if result.reused else ""))
+    fo = cards.load_fo_symbols() if d["show_shorts"] else None
+    text = daily.render(result, d, settings.universe, color=use_color(args), fo=fo)
+    print(text, flush=True)
+    path = out / f"daily_{session.isoformat()}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(daily.render(result, d, settings.universe, color=False, fo=fo) + "\n", encoding="utf-8")
+    print(f"Saved: {path}", file=sys.stderr)
+    return text
+
+
+def cmd_mark(args) -> str:
+    """pa take / pa skip SYMBOL [note] = journal mark."""
+    path = Path(args.out) / journal.JOURNAL_FILE.name
+    n = journal.mark(args.symbol, args.command, args.note or "", day=args.date, path=path)
+    text = f"Marked {n} row{'s' if n != 1 else ''} of {journal.bare(args.symbol)}: {args.command}"
+    print(text)
+    return text
+
+
+def cmd_stock(args) -> str:
+    """Everything about one stock today, even if nothing fires."""
+    import dataclasses
+    from pa_scanner.scanner import skip_check
+    settings = _watchlist(_settings(args))
+    relaxed = dataclasses.replace(settings, min_price=0.0, min_avg_turnover_cr=0.0,
+                                  min_bars=min(settings.min_bars, MIN_BARS_FLOOR),
+                                  disabled_source=settings.disabled_source)
+    store = _store(settings)
+    symbol = args.symbol.upper()
+    rows, candidates = zones.collect(
+        relaxed, symbols=[symbol], backtest=True, update=args.provider != "offline", store=store,
+        capital=args.capital, risk_per_trade_pct=args.risk_pct, max_position_pct=args.max_position_pct,
+        patch_nse=args.provider == "nse", include_disabled=False)
+    note = None
+    try:
+        check = skip_check(store.load(symbol), settings,
+                           dt.date.fromisoformat(candidates.attrs["session"]))
+        note = check[2] if check else None
+    except FileNotFoundError:
+        pass
+    text = daily.stock_report(symbol, rows, candidates, color=use_color(args),
+                              max_position_pct=args.max_position_pct, skip_note=note)
+    print(text, flush=True)
+    return text
+
+
+def cmd_help(args) -> str:
+    print(daily.HELP)
+    return daily.HELP
 
 
 # ---- zones -------------------------------------------------------------------------------------
@@ -291,7 +402,7 @@ def cmd_journal(args) -> str:
     elif args.action == "mark":
         n = journal.mark(args.symbol, args.decision, args.note or "", day=args.date, path=path)
         text = f"Marked {n} row{'s' if n != 1 else ''} of {journal.bare(args.symbol)}: {args.decision}"
-    else:
+    else:                                   # report (also `pa journal` with no action)
         text = journal.report(path)
     print(text)
     return text
@@ -314,11 +425,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("scan", parents=[common], help="today's setups in the terminal (default)")
     p.add_argument("--universe", choices=UNIVERSES)
     p.add_argument("--lookback", type=int, default=1, help="signals from the last N bars (default 1)")
-    p.add_argument("--capital", type=float, help="adds a qty column")
-    p.add_argument("--risk-pct", type=float, default=1.0, help="risk per trade, %% of capital")
-    p.add_argument("--max-position-pct", type=float, default=20.0,
-                   help="cap one position at this %% of capital (default 20)")
-    p.add_argument("--top", type=int, default=10, help="cards (or table rows) per side (default 10)")
+    p.add_argument("--capital", type=float, help="adds a qty column (default: config.toml [daily] capital)")
+    p.add_argument("--risk-pct", type=float, help="risk per trade, %% of capital (default: config, 1)")
+    p.add_argument("--max-position-pct", type=float,
+                   help="cap one position at this %% of capital (default: config, 20)")
+    p.add_argument("--top", type=int, help="cards (or table rows) per side (default: config top_buys, 10)")
     p.add_argument("--table", action="store_true", help="the full wide table instead of cards")
     p.add_argument("--shorts", action="store_true",
                    help="add SELL setups (F&O stocks only, universe/fo_symbols.csv)")
@@ -358,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="discount (default: Discount + Lower half), discount-band (pos <= 5%%), "
                         "premium, premium-band")
     p.add_argument("--swing-size", type=int, default=50, help="LuxAlgo swing length (default 50)")
-    p.add_argument("--top", type=int, default=25, help="rows per section (default 25)")
+    p.add_argument("--top", type=int, help="rows per section (default: config top_zones)")
     p.add_argument("--falling", action="store_true",
                    help="also list group B (in the zone, structure still against the turn)")
     p.add_argument("--details", action="store_true", help="a plain-English line under each row")
@@ -372,6 +483,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh", action="store_true", help="download symbols again even if already up to date")
     p.set_defaults(func=cmd_zones)
 
+    money = argparse.ArgumentParser(add_help=False)
+    money.add_argument("--capital", type=float, help="rupees (default: config.toml [daily])")
+    money.add_argument("--risk-pct", type=float, help="risk per trade, %% of capital (default: config)")
+    money.add_argument("--max-position-pct", type=float, help="one position at most this %% (default: config)")
+
+    p = sub.add_parser("daily", parents=[common, money],
+                       help="the whole daily routine (also: no arguments at all)")
+    p.add_argument("--universe", choices=UNIVERSES)
+    p.add_argument("--top", type=int, help="buy cards (default: config top_buys)")
+    p.add_argument("--shorts", action="store_true", help="also sell setups (default: config show_shorts)")
+    p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
+    p.add_argument("-q", "--quiet", action="store_true", help="no live progress line, just the summary")
+    p.add_argument("--refresh", action="store_true", help="download and rescan even if today is already done")
+    p.set_defaults(func=cmd_daily)
+
+    for decision in ("take", "skip"):
+        p = sub.add_parser(decision, parents=[common], help=f"journal: you {'took' if decision == 'take' else 'passed on'}"
+                                                            " today's trade in SYMBOL")
+        p.add_argument("symbol")
+        p.add_argument("note", nargs="?", default="")
+        p.add_argument("--date", help="the scan date of the rows (default: latest completed session)")
+        p.set_defaults(func=cmd_mark)
+
+    p = sub.add_parser("stock", parents=[common, money], help="one stock: setups, zone, order blocks, structure")
+    p.add_argument("symbol")
+    p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
+    p.set_defaults(func=cmd_stock)
+
+    p = sub.add_parser("help", help="a short cheat sheet")
+    p.set_defaults(func=cmd_help)
+
     p = sub.add_parser("backtest", parents=[common], help="all-history backtest per setup")
     p.add_argument("--universe", choices=UNIVERSES)
     p.add_argument("--max-hold", type=int)
@@ -382,8 +524,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--open", action="store_true")
     p.set_defaults(func=cmd_chart)
 
-    p = sub.add_parser("journal", help="paper journal: update, mark, report")
-    actions = p.add_subparsers(dest="action", required=True)
+    p = sub.add_parser("journal", help="paper journal: report (default), update, mark")
+    p.set_defaults(out=str(OUTPUT_ROOT), config=None, provider="yahoo", verbose=False)
+    actions = p.add_subparsers(dest="action")
     actions.add_parser("update", parents=[common], help="resolve open journal rows from the stored bars")
     m = actions.add_parser("mark", parents=[common], help="record your decision on today's signal(s) of a stock")
     m.add_argument("symbol")
@@ -396,18 +539,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None):
+    from_shell = argv is None          # `pa` / python -m: return nothing (sys.exit would print it)
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")):
+    if not argv:
+        argv = ["daily"]
+    elif argv[0] not in COMMANDS and argv[0] not in ("-h", "--help"):
         argv.insert(0, "scan")
     args = build_parser().parse_args(argv)
+    if getattr(args, "config", None) is None:
+        ensure_config()                 # config.toml with the [daily] defaults, if missing
+    apply_defaults(args)
     # scan keeps the terminal clean (warnings only); backtest/chart show progress
-    quiet = args.command in ("scan", "zones") and not args.verbose
+    quiet = args.command in ("daily", "stock", "scan", "zones", "help", "take", "skip") and not getattr(args, "verbose", False)
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:
-        return args.func(args)
+        result = args.func(args)
+        return None if from_shell else result
     except ValueError as exc:
-        if args.command != "journal":
+        if args.command not in ("journal", "take", "skip"):
             raise
         sys.stderr.write(f"{exc}\n")
         raise SystemExit(1) from None

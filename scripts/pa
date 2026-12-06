@@ -1,0 +1,6 @@
+#!/bin/bash
+# Run the scanner without activating the venv: scripts/pa [command] [flags]
+# (no arguments = the daily run). Works from any folder.
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$DIR" || exit 1
+exec "$DIR/.venv/bin/python" -m pa_scanner "$@"

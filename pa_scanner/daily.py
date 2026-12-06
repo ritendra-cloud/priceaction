@@ -1,0 +1,301 @@
+"""`pa`: the whole daily routine in one command, settings from config.toml [daily].
+
+    a) data update        (the scan's own update: pa_scanner.scanner.scan)
+    b) journal update     (outcomes of earlier signals; today's signals recorded)
+    c) buy setups         (the scan's cards, pa_scanner/cards.py)
+    d) discount zone list (section A of pa_scanner/zones.py)
+    e) journal summary
+
+One scan does a), c) and d) together. Its results are cached per session in
+output/daily_cache_<date>.pkl: a second run on the same data reuses them (no
+download, no rescan) unless the settings changed or the data was incomplete.
+The whole text also goes to output/daily_<date>.txt.
+
+Also here: ``stock_report`` (`pa stock SYMBOL`) and ``HELP`` (`pa help`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import pickle
+import textwrap
+from pathlib import Path
+
+import pandas as pd
+
+from pa_scanner import cards, journal, zones
+from pa_scanner.data.calendar import latest_completed_session, next_nse_session
+from pa_scanner.terminal import BOLD, GREEN, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, stock
+
+WIDTH = 78
+HELP = """\
+pa                      the daily run: new data, buy setups, discount stocks, your journal
+pa take SYMBOL [note]   record that you took today's trade in SYMBOL
+pa skip SYMBOL [note]   record that you passed on it
+pa stock SYMBOL         everything about one stock today: setups, zone, order blocks, structure
+pa journal              how the paper trades have done so far
+pa zones                the full discount list (pa zones --zone premium for the other end)
+pa scan                 all setups as cards (--table for the wide table, --details for more)
+pa help                 this sheet
+Settings live in config.toml in the project folder; a flag overrides them for one run,
+e.g. pa scan --universe nifty500. Every command lists its flags with -h (pa scan -h)."""
+
+
+@dataclasses.dataclass
+class DailyResult:
+    candidates: pd.DataFrame
+    zone_rows: pd.DataFrame
+    journal: dict
+    reused: bool = False
+
+
+# ---- run --------------------------------------------------------------------------------
+
+def _cache_key(settings, daily: dict) -> dict:
+    return {"universe": settings.universe, "min_price": settings.min_price,
+            "min_turnover_cr": settings.min_avg_turnover_cr, "min_bars": settings.min_bars,
+            "disabled": sorted(settings.disabled_setups), "capital": daily["capital"],
+            "risk_pct": daily["risk_pct"], "max_position_pct": daily["max_position_pct"]}
+
+
+def cache_path(out_dir: Path, session: dt.date) -> Path:
+    return Path(out_dir) / f"daily_cache_{session.isoformat()}.pkl"
+
+
+def load_cache(path: Path, key: dict):
+    """(candidates, zone rows) if ``path`` was written with ``key`` from complete data, else None."""
+    if not path.exists():
+        return None
+    try:
+        with path.open("rb") as handle:
+            saved = pickle.load(handle)
+    except Exception:
+        return None
+    if saved.get("key") != key:
+        return None
+    candidates, rows = saved["candidates"], saved["zone_rows"]
+    candidates.attrs = saved["attrs"]
+    a = candidates.attrs
+    late = (a.get("stale") or 0) > STALE_WARN_SHARE * (a.get("with_data") or 0)   # a few suspended stocks are fine
+    if a.get("data_as_of") != a.get("session") or late:
+        return None                       # the data was late: try the update again
+    return candidates, rows
+
+
+def save_cache(path: Path, key: dict, candidates: pd.DataFrame, rows: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as handle:
+        pickle.dump({"key": key, "candidates": candidates, "attrs": dict(candidates.attrs),
+                     "zone_rows": rows}, handle)
+    tmp.replace(path)
+
+
+def journal_changes(before: list[dict], after: list[dict]) -> dict:
+    """Signal rows only: open / waiting now, and what changed between the two reads
+    (filled, T1 hit, T2 hit, stopped = the T1 run closed at a loss)."""
+    old = {journal.key(r): r for r in before}
+    out = dict(open=0, waiting=0, filled=0, t1=0, t2=0, stopped=0, closed=0)
+    for r in after:
+        if r["kind"] != "signal":
+            continue
+        out["open"] += r["status"] == "open"
+        out["waiting"] += r["status"] in ("", "pending")
+        out["closed"] += r["status"] == "closed"
+        prev = old.get(journal.key(r), {})
+        if r["fill_date"] and not prev.get("fill_date"):
+            out["filled"] += 1
+        if r["r_t1"] and not prev.get("r_t1"):
+            if float(r["r_t1"]) > 0:
+                out["t1"] += 1
+            else:
+                out["stopped"] += 1
+        if r["r_t2"] and not prev.get("r_t2") and float(r["r_t2"]) > 0:
+            out["t2"] += 1
+    return out
+
+
+def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = True, patch_nse: bool = False,
+        refresh: bool = False, journal_path: Path | None = None, record: bool = True) -> DailyResult:
+    """a) + c) + d) in one scan (or the cache), then b) the journal."""
+    out_dir = Path(out_dir)
+    session = latest_completed_session(store.clock())
+    key = _cache_key(settings, daily)
+    path = cache_path(out_dir, session)
+    cached = None if refresh else load_cache(path, key)
+    if cached is not None:
+        candidates, rows = cached
+    else:
+        rows, candidates = zones.collect(
+            settings, backtest=True, update=update, store=store, capital=daily["capital"],
+            risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
+            patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh)
+        save_cache(path, key, candidates, rows)
+    journal_path = Path(journal_path or out_dir / journal.JOURNAL_FILE.name)
+    before = journal.read(journal_path)
+    with reporter.bar(1, "Journal") as bar:
+        journal.update(store, journal_path)
+        if record:
+            journal.record(candidates, store, journal_path)
+        bar.advance(1)
+    after = journal.read(journal_path)
+    info = journal_changes(before, after)
+    signals = [r for r in after if r["kind"] == "signal"]
+    closed = [float(r["r_scaled"]) for r in signals if r["status"] == "closed" and r["r_scaled"]]
+    days = len({r["added_on"] for r in signals})
+    info["summary"] = (f"So far: {len(signals):,} signals over {days} scan day{'s' if days != 1 else ''}, "
+                       f"{len(closed):,} closed" + (f", avg R {sum(closed) / len(closed):+.2f} per trade"
+                                                    if closed else "")) if signals else None
+    return DailyResult(candidates, rows, info, reused=cached is not None)
+
+
+# ---- text -------------------------------------------------------------------------------
+
+def _paint(text: str, code: str, color: bool) -> str:
+    return f"{code}{text}{RESET}" if color else text
+
+
+def rule(title: str, char: str = "-") -> str:
+    """'---- title -----...' padded to WIDTH."""
+    head = f"{char * 4}  {title}  " if char == "=" else f"{char * 4} {title} "
+    return head + char * max(4, WIDTH - len(head))
+
+
+def journal_lines(info: dict) -> list[str]:
+    """At most 3 lines."""
+    since = (f"since the last run {info['filled']} filled, {info['t1']} hit T1, {info['t2']} hit T2, "
+             f"{info['stopped']} stopped")
+    out = [f"Open paper trades: {info['open']} ({info['waiting']} waiting for entry); {since}."]
+    if info.get("summary"):
+        out.append(info["summary"] + ".")
+    if info["closed"] < journal.MIN_CLOSED:
+        out.append(f"Too early to judge ({info['closed']} closed of ~{journal.MIN_CLOSED} needed).")
+    else:
+        out.append("Enough closed trades to start judging: run `pa journal` for the full report.")
+    return out
+
+
+def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
+           fo: set[str] | None = None) -> str:
+    c, rows = result.candidates, result.zone_rows
+    attrs = c.attrs
+    session = dt.date.fromisoformat(attrs["session"])
+    scanned = attrs.get("scanned", 0)
+    out = [_paint(rule(f"NSE DAILY  |  {cards.long_day(session)}  |  orders for "
+                       f"{cards.short_day(next_nse_session(session))}", "="), BOLD, color),
+           f"{universe}: {fmt_inr(scanned, 0)} stocks scanned  |  capital {fmt_inr(daily['capital'], 0)}, risk "
+           f"{daily['risk_pct']:g}% ({fmt_inr(daily['capital'] * daily['risk_pct'] / 100, 0)}) per trade",
+           "Setups and zones are not proven to make money: use your judgment."]
+    with_data, stale = attrs.get("with_data") or 0, attrs.get("stale") or 0
+    if with_data and stale / with_data > STALE_WARN_SHARE:
+        out.append(_paint(f"Warning: {fmt_inr(stale, 0)} of {fmt_inr(with_data, 0)} stocks have no bar for "
+                          f"{cards.short_day(session)} (not updated or suspended).", YELLOW, color))
+
+    # 1. buy setups
+    buys = cards.side_rows(c, "BUY")
+    shown = buys.head(daily["top_buys"])
+    out += ["", _paint(rule(f"1. BUY SETUPS ({len(buys)})"), BOLD, color)]
+    out += cards.side_lines(buys, session, "BUY", daily["top_buys"], color, daily["max_position_pct"],
+                            more="pa scan --top {n}")
+    if daily["show_shorts"]:
+        sells = cards.side_rows(c, "SELL", fo=fo)
+        out += ["", _paint(rule(f"1b. SELL SETUPS, F&O STOCKS ONLY ({len(sells)})"), BOLD, color)]
+        if fo is None:
+            out.append(_paint(cards.FO_HELP.format(path=cards.FO_FILE), YELLOW, color))
+        out += cards.side_lines(sells, session, "SELL", daily["top_buys"], color, daily["max_position_pct"],
+                                fo_warning=fo is None, more="pa scan --shorts --top {n}")
+
+    # 2. discount, turning up
+    a, b = zones.select(rows, "discount")
+    top = daily["top_zones"]
+    marks = {stock(s): "(also a buy setup above)" for s in shown["symbol"]} if not shown.empty else {}
+    out += ["", _paint(rule(f"2. STOCKS IN DISCOUNT, TURNING UP ({min(top, len(a))} of {len(a)})"), BOLD, color)]
+    if a.empty:
+        out.append("None today.")
+    else:
+        out += zones.table(a.head(top), True, color=color, marks=marks)
+        if len(a) > top:
+            out.append(f"   {len(a) - top} more: pa zones --top {len(a)}")
+    if daily["show_falling"]:
+        out += ["", _paint(rule(f"2b. IN DISCOUNT, STILL FALLING ({min(top, len(b))} of {len(b)})"), BOLD, color)]
+        out += zones.table(b.head(top), True, color=color, marks=marks) if not b.empty else ["None today."]
+    else:
+        out.append(f"Also {len(b)} in discount still falling (show_falling = true in config.toml lists them).")
+    out.append("Discount = cheap within the recent swing range, not a buy signal.")
+
+    # 3. journal
+    out += ["", _paint(rule("3. YOUR PAPER JOURNAL"), BOLD, color)] + journal_lines(result.journal)
+
+    # what next
+    example = stock(shown["symbol"].iloc[0]) if not shown.empty else "SYMBOL"
+    out += ["", _paint(rule("WHAT TO DO NEXT"), BOLD, color),
+            f"pa take {example}".ljust(24) + "record that you took a trade",
+            f"pa skip {example}".ljust(24) + "record that you passed",
+            "pa help".ljust(24) + "all commands"]
+    return "\n".join(out)
+
+
+# ---- pa stock ------------------------------------------------------------------------------
+
+def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, color: bool = False,
+                 max_position_pct: float | None = 20, skip_note: str | None = None) -> str:
+    """One stock: zone, structure, order blocks, liquidity, and a card per setup today."""
+    name = stock(symbol.upper())
+    session = dt.date.fromisoformat(candidates.attrs["session"])
+    match = rows[rows["symbol"] == name] if not rows.empty else rows
+    out = []
+    if match.empty:
+        reason = next((r["detail"] for r in candidates.attrs.get("skipped_rows", [])
+                       if stock(r["symbol"]) == name), None)
+        out.append(f"{name}: no zone data" + (f" ({reason})." if reason else " (no LuxAlgo swing range yet)."))
+    else:
+        r = match.iloc[0]
+        out.append(_paint(f"{name}  |  {cards.long_day(session)}  |  close {fmt_inr(r['close'])}", BOLD, color))
+        if skip_note:
+            out.append(_paint(f"Note: {skip_note}; the daily run skips this stock.", YELLOW, color))
+
+        def ob(side: str) -> str:
+            if not r[f"{side}_ob_source"]:
+                return "none unmitigated"
+            where = "inside" if r[f"{side}_ob_inside"] else \
+                f"{r[f'{side}_ob_distance_atr']:.1f} ATR {'below' if side == 'bull' else 'above'}"
+            fresh = ", fresh" if r[f"{side}_ob_fresh"] else ""
+            return (f"{where} ({r[f'{side}_ob_source']} {fmt_inr(r[f'{side}_ob_bottom'])} - "
+                    f"{fmt_inr(r[f'{side}_ob_top'])}{fresh})")
+
+        bias = {1: "up", -1: "down", 0: "none yet"}
+        liquidity = []
+        for level, swept, label in ((r["eql"], r["sweep_low"], "equal lows"), (r["eqh"], r["sweep_high"], "equal highs")):
+            if not pd.isna(level):
+                liquidity.append(f"{label} at {fmt_inr(level)}" + (" (swept and reclaimed)" if swept else ""))
+            elif swept:
+                liquidity.append(f"swing {'low' if label == 'equal lows' else 'high'} swept and reclaimed")
+        lines = [
+            ("Zone", f"{r['zone']}: {r['pos']:.0f}% of the swing range {fmt_inr(r['bottom'])} - {fmt_inr(r['top'])} "
+                     f"(to bottom {r['to_bottom']:+.1f}%, to equilibrium {r['to_eq']:+.1f}%, to top {r['to_top']:+.1f}%)"),
+            ("Structure", f"swing {bias.get(int(r['swing_bias']), '?')} (last {zones._ago(r['swing_event']) or '-'}), "
+                          f"internal {bias.get(int(r['internal_bias']), '?')} (last {zones._ago(r['internal_event']) or '-'}); "
+                          f"low {r['bottom_strength'] or '-'}, high {r['top_strength'] or '-'}"),
+            ("Bullish OB", ob("bull")),
+            ("Bearish OB", ob("bear")),
+            ("Liquidity", "; ".join(liquidity) or "no equal highs/lows near, no sweep"),
+            ("In short", zones.explain(r, long=r["pos"] <= 50)),
+        ]
+        for label, text in lines:
+            body = textwrap.wrap(text, cards.TEXT_WIDTH - 14) if label == "In short" else [text]
+            out.append(f"  {label.ljust(12)}{body[0]}")
+            out += [" " * 14 + x for x in body[1:]]
+    out.append("")
+    setups = []
+    for side in ("BUY", "SELL"):
+        found = cards.side_rows(candidates, side)
+        found = found[found["symbol"].map(stock) == name] if not found.empty else found
+        setups += [row for _, row in found.iterrows()]
+    if not setups:
+        out.append("No setup fires today.")
+    for n, row in enumerate(setups, 1):
+        out += cards.card(n, row, session, color, max_position_pct) + [""]
+    if out[-1] == "":
+        out.pop()
+    return "\n".join(out)

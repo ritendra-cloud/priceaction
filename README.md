@@ -16,6 +16,26 @@ setup under the header "WATCHLIST: setups are not proven to have an edge. Use
 your own judgment." A `disabled_setups` list you write in `config.toml` still
 hides those setups.
 
+## Daily use: one command
+
+    scripts/pa            # or double-click daily.command in Finder, or `pa` inside the venv
+
+runs the whole routine with one progress line: data update, journal update,
+buy setup cards, stocks in discount that are turning up, a 3-line journal
+summary and what to do next. The text is also saved to `output/daily_<date>.txt`.
+A second run on the same data reuses the results (about 10 seconds).
+
+    pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
+    pa stock JKCEMENT                   # one stock: setups, zone, order blocks, structure
+    pa journal                          # the journal report
+    pa help                             # cheat sheet
+
+Settings are in `config.toml` `[daily]`, created with comments on first run and
+never overwritten: universe, capital, risk_pct, max_position_pct, top_buys,
+top_zones, show_shorts, show_falling, min_price, min_turnover_cr, min_bars.
+Every command reads its defaults from there; a flag still overrides them
+(`pa scan --universe nifty500`). `pip install -e .` puts `pa` in the venv.
+
 ## Ratings (PA + SMC + OB, 0-30)
 
 Every row gets three fixed scores, each 0-10 (rules in `pa_scanner/ratings.py`):

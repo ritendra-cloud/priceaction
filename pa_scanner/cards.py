@@ -310,21 +310,29 @@ def render_cards(
             out.append(_paint("SELL (short) setups, F&O stocks only", BOLD + RED, color))
             if fo_set is None:
                 out.append(_paint(FO_HELP.format(path=fo_path), YELLOW, color))
-        if rows.empty:
-            out.append(f"No {side.lower()} setups today.")
-            continue
-        shown = rows.head(top)
-        width = max(len(stock(s)) for s in shown["symbol"])
-        for n, (_, row) in enumerate(shown.iterrows(), 1):
-            out += card(n, row, session, color, max_position_pct, details, width,
-                        fo_warning=side == "SELL" and fo_set is None)
-            out.append("")
-        if len(rows) > top:
-            out.append(f"{len(rows) - top} more {side.lower()} setups: --top {len(rows)}")
-        elif out[-1] == "":
-            out.pop()
+        out += side_lines(rows, session, side, top, color, max_position_pct, details,
+                          fo_warning=side == "SELL" and fo_set is None)
     out += ["", FOOTER]
     return "\n".join(out)
+
+
+def side_lines(rows: pd.DataFrame, session: dt.date, side: str = "BUY", top: int = 10, color: bool = True,
+               max_position_pct: float | None = 20, details: bool = False, fo_warning: bool = False,
+               more: str = "--top {n}") -> list[str]:
+    """The cards of one side (rows from side_rows), at most ``top``, and a 'N more' line."""
+    if rows.empty:
+        return [f"No {side.lower()} setups today."]
+    out: list[str] = []
+    shown = rows.head(top)
+    width = max(len(stock(s)) for s in shown["symbol"])
+    for n, (_, row) in enumerate(shown.iterrows(), 1):
+        out += card(n, row, session, color, max_position_pct, details, width, fo_warning=fo_warning)
+        out.append("")
+    if len(rows) > top:
+        out.append(f"{len(rows) - top} more {side.lower()} setups: {more.format(n=len(rows))}")
+    elif out and out[-1] == "":
+        out.pop()
+    return out
 
 
 def counts(candidates: pd.DataFrame, shorts: bool = False, min_total: int = 0, min_edge=None,

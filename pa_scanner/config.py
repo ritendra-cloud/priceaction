@@ -1,6 +1,10 @@
 """Scanner settings, optionally loaded from config.toml in the project root.
 
-Example config.toml (every key is optional; missing keys keep the default):
+The [daily] section (created with DAILY_TEMPLATE by ``ensure_config`` when the
+file or the section is missing; existing text is never changed) holds the
+defaults of every command: a flag on the command line still wins.
+
+Other keys, all optional (missing keys keep the default):
 
     universe = "nifty500"
     history_start = "2017-01-01"
@@ -34,6 +38,74 @@ VALIDATION_DISABLED = [
     "h2_bull", "l2_bear", "h1_strong", "l1_strong", "wedge_bottom", "wedge_top",
     "db_bull_flag", "dt_bear_flag", "failed_bo_long", "failed_bo_short", "ma_gap_bull", "ma_gap_bear",
 ]
+
+
+DAILY_DEFAULTS: dict = {
+    "universe": "all_nse", "capital": 1000000.0, "risk_pct": 1.0, "max_position_pct": 20.0,
+    "top_buys": 10, "top_zones": 15, "show_shorts": False, "show_falling": False,
+    "min_price": 50.0, "min_turnover_cr": 5.0, "min_bars": 250,
+}
+DAILY_TEMPLATE = """\
+# Settings for `pa` (the daily run) and the default of every command.
+# A flag on the command line still overrides these. Edit freely: this file is
+# never overwritten.
+[daily]
+universe = "all_nse"        # nifty50, nifty500, top1000, all_nse, curated, ...
+capital = 1000000           # rupees, for the quantity on each card
+risk_pct = 1.0              # risk per trade, % of capital
+max_position_pct = 20       # one position at most this % of capital
+top_buys = 10               # buy cards shown
+top_zones = 15              # discount rows shown
+show_shorts = false         # also sell setups (F&O stocks only)
+show_falling = false        # also list discount stocks that are still falling
+min_price = 50              # skip stocks below this price, rupees
+min_turnover_cr = 5         # skip stocks below this average daily turnover, crore
+min_bars = 250              # skip stocks with less history, trading days
+"""
+
+
+def _config_path(path: str | Path | None) -> Path:
+    return Path(path) if path is not None else CONFIG_FILE
+
+
+def ensure_config(path: str | Path | None = None) -> str:
+    """Create config.toml with the [daily] defaults if it is missing ("created"), add the
+    [daily] section at the end if the file has none ("added"), else leave it ("ok")."""
+    path = _config_path(path)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DAILY_TEMPLATE, encoding="utf-8")
+        return "created"
+    text = path.read_text(encoding="utf-8")
+    if "daily" in tomllib.loads(text):
+        return "ok"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(("\n" if text and not text.endswith("\n") else "") + ("\n" if text.strip() else "")
+                     + DAILY_TEMPLATE)
+    return "added"
+
+
+def load_daily(path: str | Path | None = None) -> dict | None:
+    """The [daily] section over DAILY_DEFAULTS, or None if the file or section is missing."""
+    path = _config_path(path)
+    if not path.exists():
+        return None
+    with path.open("rb") as handle:
+        section = tomllib.load(handle).get("daily")
+    if section is None:
+        return None
+    unknown = sorted(set(section) - set(DAILY_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown settings in [daily] of {path}: {unknown}")
+    out = dict(DAILY_DEFAULTS)
+    for name, value in section.items():
+        default = DAILY_DEFAULTS[name]
+        if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool):
+            value = float(value)
+        if type(value) is not type(default):
+            raise ValueError(f"[daily] {name} must be {type(default).__name__}, got {value!r} in {path}")
+        out[name] = value
+    return out
 
 
 def save_validation(disabled: list[str], path: str | Path = VALIDATION_FILE, **extra) -> Path:
@@ -92,13 +164,15 @@ class Settings:
             self.disabled_source = "config"
 
     @classmethod
-    def from_toml(cls, path: str | Path = CONFIG_FILE) -> "Settings":
-        """Defaults overridden by ``path`` if it exists. Unknown keys are an error."""
-        path = Path(path)
+    def from_toml(cls, path: str | Path | None = None) -> "Settings":
+        """Defaults overridden by ``path`` if it exists. Unknown keys are an error.
+        The [daily] section is read by load_daily, not here."""
+        path = _config_path(path)
         if not path.exists():
             return cls()
         with path.open("rb") as handle:
             data = tomllib.load(handle)
+        data.pop("daily", None)
         known = {f.name: f for f in fields(cls) if f.name != "disabled_source"}
         unknown = sorted(set(data) - set(known))
         if unknown:
@@ -118,5 +192,5 @@ class Settings:
         return cls(**values)
 
 
-def load_settings(path: str | Path = CONFIG_FILE) -> Settings:
+def load_settings(path: str | Path | None = None) -> Settings:
     return Settings.from_toml(path)

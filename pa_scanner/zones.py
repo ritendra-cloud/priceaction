@@ -247,7 +247,9 @@ def _paint(text: str, code: str, color: bool) -> str:
     return f"{code}{text}{RESET}" if color else text
 
 
-def table(rows: pd.DataFrame, long: bool = True, details: bool = False, color: bool = False) -> list[str]:
+def table(rows: pd.DataFrame, long: bool = True, details: bool = False, color: bool = False,
+          marks: dict[str, str] | None = None) -> list[str]:
+    """``marks``: stock -> text added at the end of its line."""
     header = list(COLUMNS)
     if not long:
         header[6], header[9], header[10] = "TO TOP", "BEAR OB", "SETUP TODAY"
@@ -260,7 +262,8 @@ def table(rows: pd.DataFrame, long: bool = True, details: bool = False, color: b
 
     out = [_paint(line(header), BOLD, color)]
     for cs, (_, row) in zip(body, rows.iterrows()):
-        out.append(line(cs))
+        mark = (marks or {}).get(row["symbol"])
+        out.append(line(cs) + (f"  {mark}" if mark else ""))
         if details:
             out.append(_paint("    " + explain(row, long), DIM, color))
     return out
@@ -316,7 +319,8 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, **scan_kwargs) -> tu
             last.update(smc.iloc[-1].to_dict())
         lasts[symbol] = last
 
-    candidates, _ = scan(settings, on_stock=on_stock, backtest=False, **scan_kwargs)
+    scan_kwargs.setdefault("backtest", False)
+    candidates, _ = scan(settings, on_stock=on_stock, **scan_kwargs)
     setups = today_setups(candidates)
     rows = [zone_row(s, last, setups.get(stock(s))) for s, last in lasts.items()]
     out = pd.DataFrame([r for r in rows if r is not None])
