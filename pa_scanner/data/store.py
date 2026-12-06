@@ -11,7 +11,16 @@ Files (Yahoo column names, split/dividend adjusted, auto_adjust=True):
                                   entry predate it and count as "legacy".
 
 ``load`` returns the OHLC contract from ohlc.py (lower-case float columns,
-"date" index, completed sessions only).
+"date" index, completed sessions only), starting at the latest PRICE BREAK.
+
+Price break: a close-to-open gap of -35% or worse, or +50% or more. Yahoo's
+split and bonus adjustments are already applied to the stored bars, so a gap
+this size that is still there was not adjusted: a demerger (VEDL 30 Apr 2026,
+-62.6%), an unadjusted bonus, or a real crash. The bars before it belong to a
+different price series, so every engine sees only the bars from the latest
+break on (``load(full=True)`` gives all of them). Breaks are recorded per
+ticker in data_store_meta.json ("price_breaks": date, gap %, volume) on every
+save and by ``python -m pa_scanner.data.store --price-breaks``.
 
 Command line:
     python -m pa_scanner.data.store --universe nifty500 [--patch-nse]
@@ -49,6 +58,44 @@ PATCH_FILE = "nse_eod_patches.json"
 META_FILE = "data_store_meta.json"
 LISTING_GRACE_SESSIONS = 5  # a file may start up to 5 sessions after the listing date
 LEGACY = "legacy"
+BREAK_DOWN = -0.35          # close-to-open gap at or below this ...
+BREAK_UP = 0.50             # ... or at or above this = a price break
+
+
+def price_breaks(frame: pd.DataFrame) -> list[dict]:
+    """Every price break in ``frame`` (Yahoo or lower-case columns), oldest first:
+    {"date", "gap_pct" (open vs the previous close), "volume", "volume_x" (vs the
+    20-bar average before it)}."""
+    cols = {c.lower(): c for c in frame.columns}
+    if len(frame) < 2 or "open" not in cols or "close" not in cols:
+        return []
+    o, c = frame[cols["open"]].astype(float), frame[cols["close"]].astype(float)
+    gap = o / c.shift() - 1
+    hits = gap[(gap <= BREAK_DOWN) | (gap >= BREAK_UP)]
+    vol = frame[cols["volume"]].astype(float) if "volume" in cols else None
+    avg = vol.shift().rolling(20, min_periods=5).mean() if vol is not None else None
+    out = []
+    for day, g in hits.items():
+        v = float(vol.loc[day]) if vol is not None else float("nan")
+        a = float(avg.loc[day]) if avg is not None else float("nan")
+        out.append({"date": day.date().isoformat(), "gap_pct": round(float(g) * 100, 1),
+                    "volume": None if pd.isna(v) else int(v),
+                    "volume_x": None if pd.isna(a) or a <= 0 or pd.isna(v) else round(v / a, 1)})
+    return out
+
+
+def after_break(frame: pd.DataFrame) -> pd.DataFrame:
+    """The bars from the latest price break on (all bars without one). The cut frame carries
+    attrs price_break (date), price_break_gap (%) and bars_before_break."""
+    breaks = price_breaks(frame)
+    if not breaks:
+        return frame
+    last = breaks[-1]
+    cut = frame.loc[pd.Timestamp(last["date"]):].copy()
+    cut.attrs.update(frame.attrs)
+    cut.attrs.update(price_break=last["date"], price_break_gap=last["gap_pct"],
+                     bars_before_break=len(frame) - len(cut))
+    return cut
 
 
 @dataclass
@@ -191,15 +238,42 @@ class DailyStore:
             self._valid = None                      # the session master changed
         return frame
 
-    def load(self, symbol: str) -> pd.DataFrame:
-        """Stored history of ``symbol`` in the OHLC contract, cleaned (see clean_bars)."""
+    def load(self, symbol: str, full: bool = False) -> pd.DataFrame:
+        """Stored history of ``symbol`` in the OHLC contract, cleaned (see clean_bars), from
+        the latest price break on (``full=True``: every stored bar)."""
         path = self.path(symbol)
         if not path.exists():
             raise FileNotFoundError(f"No stored history for {symbol} at {path}")
         raw, _status = validate(pd.read_parquet(path))
         if raw is None:
             raise ValueError(f"No valid rows stored for {symbol} at {path}")
-        return normalize_ohlc(self.clean(symbol, raw), now=self.clock())
+        frame = normalize_ohlc(self.clean(symbol, raw), now=self.clock())
+        return frame if full or self.ticker(symbol).startswith("^") else after_break(frame)
+
+    def price_break_report(self, symbols: Iterable[str]) -> list[dict]:
+        """Check every stored file of ``symbols`` for price breaks, record them in the meta
+        (adds or clears "price_breaks"), and return one row per stock with a break."""
+        meta = self.load_meta()
+        rows = []
+        for symbol in symbols:
+            ticker = self.ticker(symbol)
+            if ticker.startswith("^") or not self.path(symbol).exists():
+                continue
+            try:
+                frame = self.load(symbol, full=True)
+            except Exception:
+                continue
+            breaks = price_breaks(frame)
+            entry = meta.setdefault(ticker, {})
+            if breaks:
+                entry["price_breaks"] = breaks
+                last = breaks[-1]
+                rows.append({"symbol": ticker, **last, "breaks": len(breaks),
+                             "bars_after": len(frame.loc[pd.Timestamp(last["date"]):])})
+            else:
+                entry.pop("price_breaks", None)
+        self._save_meta(meta)
+        return sorted(rows, key=lambda r: r["date"], reverse=True)
 
     def symbols(self) -> list[str]:
         """Tickers that have a stored file."""
@@ -241,6 +315,10 @@ class DailyStore:
             meta[ticker]["full_history_from"] = str(full_from or previous)
         if clean and any(clean.values()):
             meta[ticker]["clean"] = clean
+        if not ticker.startswith("^"):
+            breaks = price_breaks(frame)
+            if breaks:
+                meta[ticker]["price_breaks"] = breaks
 
     def sources(self, symbols: Iterable[str]) -> dict[str, int]:
         """Stored files by source of their last save: {"yahoo": n, "nse_eod": n, "legacy": n}."""
@@ -562,6 +640,20 @@ class DailyStore:
         return dict(result)
 
 
+def price_break_text(rows: list[dict], universe: str, limit: int = 30) -> str:
+    out = [f"{len(rows)} stocks in {universe} have a price break (gap <= {BREAK_DOWN:.0%} or >= +{BREAK_UP:.0%}, "
+           "open vs previous close); engines use only the bars from the latest one on.",
+           f"{'STOCK':<14}{'DATE':<12}{'GAP':>8}{'VOLUME':>14}{'VOL x20D':>10}{'BARS AFTER':>12}"]
+    for r in rows[:limit]:
+        vx = "-" if r["volume_x"] is None else f"{r['volume_x']:.1f}x"
+        vol = "-" if r["volume"] is None else f"{r['volume']:,}"
+        out.append(f"{r['symbol'].removesuffix('.NS'):<14}{r['date']:<12}{r['gap_pct']:>+7.1f}%{vol:>14}{vx:>10}"
+                   f"{r['bars_after']:>12,}" + (f"   ({r['breaks']} breaks)" if r["breaks"] > 1 else ""))
+    if len(rows) > limit:
+        out.append(f"... {len(rows) - limit} more (all in data_store_meta.json, key price_breaks)")
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> None:
     from pa_scanner.data.universe import load_universe
 
@@ -569,6 +661,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--universe", default="nifty500")
     parser.add_argument("--benchmark", default="^NSEI")
     parser.add_argument("--patch-nse", action="store_true", help="fill the latest session from the NSE bhavcopy")
+    parser.add_argument("--price-breaks", action="store_true",
+                        help="list stocks with a price break (demerger etc.) and record them in the meta")
     parser.add_argument("--clean", action="store_true",
                         help="back up the store, then rewrite every file through the cleaning rule")
     args = parser.parse_args(argv)
@@ -576,6 +670,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.clean:
         report = DailyStore().clean_all()
         print(json.dumps({k: v for k, v in report.items() if k != "per_ticker"}, indent=2))
+        return
+    if args.price_breaks:
+        print(price_break_text(DailyStore().price_break_report(load_universe(args.universe)), args.universe))
         return
     symbols = [args.benchmark, *load_universe(args.universe)]
     store = DailyStore()

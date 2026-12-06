@@ -7,8 +7,14 @@
     e) journal summary
 
 One scan does a), c) and d) together. Its results are cached per session in
-output/daily_cache_<date>.pkl: a second run on the same data reuses them (no
-download, no rescan) unless the settings changed or the data was incomplete.
+output/daily_cache_<date>.pkl and reused (no download, no rescan) only when
+ALL of these match (``cache_key``): the session, every effective scan setting
+(config.toml + flags, after defaults: Settings fields, capital, risk, position
+cap), the universe's symbol list (hash) and the code (hash of pa_scanner/*.py).
+Display settings (top_buys, top_zones, show_shorts, show_falling) are not part
+of it: changing them re-renders the saved results. Incomplete data (more than
+5% of stocks without the session's bar) is never reused. `pa --fresh` forces
+a rescan; `pa daily --refresh` also downloads again.
 The whole text also goes to output/daily_<date>.txt.
 
 Also here: ``stock_report`` (`pa stock SYMBOL`) and ``HELP`` (`pa help`).
@@ -18,13 +24,16 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
+import json
 import pickle
 import textwrap
 from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, journal, zones
+from pa_scanner import PROJECT_ROOT, cards, journal, zones
+from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session, next_nse_session
 from pa_scanner.terminal import BOLD, GREEN, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, stock
 
@@ -48,15 +57,35 @@ class DailyResult:
     zone_rows: pd.DataFrame
     journal: dict
     reused: bool = False
+    saved_at: str | None = None
 
 
 # ---- run --------------------------------------------------------------------------------
 
-def _cache_key(settings, daily: dict) -> dict:
-    return {"universe": settings.universe, "min_price": settings.min_price,
-            "min_turnover_cr": settings.min_avg_turnover_cr, "min_bars": settings.min_bars,
-            "disabled": sorted(settings.disabled_setups), "capital": daily["capital"],
-            "risk_pct": daily["risk_pct"], "max_position_pct": daily["max_position_pct"]}
+COMPUTE_KEYS = ("capital", "risk_pct", "max_position_pct")     # [daily] values that change the results
+
+
+def code_version() -> str:
+    """Hash of every pa_scanner source file: any code change means a rescan."""
+    digest = hashlib.sha256()
+    for path in sorted((PROJECT_ROOT / "pa_scanner").rglob("*.py")):
+        digest.update(str(path.relative_to(PROJECT_ROOT)).encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def universe_hash(name: str) -> str:
+    return hashlib.sha256("\n".join(load_universe(name)).encode()).hexdigest()[:16]
+
+
+def cache_key(settings, daily: dict, session: dt.date) -> dict:
+    fields = {k: v for k, v in dataclasses.asdict(settings).items() if k != "disabled_source"}
+    fields["disabled_setups"] = sorted(fields["disabled_setups"] or [])
+    return json.loads(json.dumps({
+        "session": session.isoformat(), "settings": fields,
+        "daily": {k: daily[k] for k in COMPUTE_KEYS},
+        "universe": universe_hash(settings.universe), "code": code_version(),
+    }, default=str))
 
 
 def cache_path(out_dir: Path, session: dt.date) -> Path:
@@ -64,7 +93,8 @@ def cache_path(out_dir: Path, session: dt.date) -> Path:
 
 
 def load_cache(path: Path, key: dict):
-    """(candidates, zone rows) if ``path`` was written with ``key`` from complete data, else None."""
+    """(candidates, zone rows, saved at) if ``path`` was written with ``key`` from complete data,
+    else None."""
     if not path.exists():
         return None
     try:
@@ -80,7 +110,7 @@ def load_cache(path: Path, key: dict):
     late = (a.get("stale") or 0) > STALE_WARN_SHARE * (a.get("with_data") or 0)   # a few suspended stocks are fine
     if a.get("data_as_of") != a.get("session") or late:
         return None                       # the data was late: try the update again
-    return candidates, rows
+    return candidates, rows, saved.get("saved_at")
 
 
 def save_cache(path: Path, key: dict, candidates: pd.DataFrame, rows: pd.DataFrame) -> None:
@@ -88,7 +118,7 @@ def save_cache(path: Path, key: dict, candidates: pd.DataFrame, rows: pd.DataFra
     tmp = path.with_suffix(".tmp")
     with tmp.open("wb") as handle:
         pickle.dump({"key": key, "candidates": candidates, "attrs": dict(candidates.attrs),
-                     "zone_rows": rows}, handle)
+                     "zone_rows": rows, "saved_at": dt.datetime.now().strftime("%H:%M")}, handle)
     tmp.replace(path)
 
 
@@ -117,15 +147,18 @@ def journal_changes(before: list[dict], after: list[dict]) -> dict:
 
 
 def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = True, patch_nse: bool = False,
-        refresh: bool = False, journal_path: Path | None = None, record: bool = True) -> DailyResult:
-    """a) + c) + d) in one scan (or the cache), then b) the journal."""
+        refresh: bool = False, journal_path: Path | None = None, record: bool = True,
+        fresh: bool = False) -> DailyResult:
+    """a) + c) + d) in one scan (or the cache), then b) the journal. ``fresh``: ignore the
+    cache; ``refresh``: also download every symbol again."""
     out_dir = Path(out_dir)
     session = latest_completed_session(store.clock())
-    key = _cache_key(settings, daily)
+    key = cache_key(settings, daily, session)
     path = cache_path(out_dir, session)
-    cached = None if refresh else load_cache(path, key)
+    cached = None if (refresh or fresh) else load_cache(path, key)
+    saved_at = None
     if cached is not None:
-        candidates, rows = cached
+        candidates, rows, saved_at = cached
     else:
         rows, candidates = zones.collect(
             settings, backtest=True, update=update, store=store, capital=daily["capital"],
@@ -147,7 +180,7 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     info["summary"] = (f"So far: {len(signals):,} signals over {days} scan day{'s' if days != 1 else ''}, "
                        f"{len(closed):,} closed" + (f", avg R {sum(closed) / len(closed):+.2f} per trade"
                                                     if closed else "")) if signals else None
-    return DailyResult(candidates, rows, info, reused=cached is not None)
+    return DailyResult(candidates, rows, info, reused=cached is not None, saved_at=saved_at)
 
 
 # ---- text -------------------------------------------------------------------------------
@@ -248,7 +281,10 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
     if match.empty:
         reason = next((r["detail"] for r in candidates.attrs.get("skipped_rows", [])
                        if stock(r["symbol"]) == name), None)
-        out.append(f"{name}: no zone data" + (f" ({reason})." if reason else " (no LuxAlgo swing range yet)."))
+        if skip_note:
+            out.append(f"{name}: {skip_note}; the daily run skips this stock.")
+        out.append(f"{name}: no zone data" + (f" ({reason})." if reason else
+                                               " (no confirmed LuxAlgo swing range in the bars available)."))
     else:
         r = match.iloc[0]
         out.append(_paint(f"{name}  |  {cards.long_day(session)}  |  close {fmt_inr(r['close'])}", BOLD, color))

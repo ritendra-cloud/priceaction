@@ -15,9 +15,11 @@ the paper journal.
             | Equilibrium 47.5..52.5 | Upper half 52.5 < pos < 95 | Premium pos >= 95
 
 Split (discount side; premium is the mirror):
-    A "turning up"   swing or internal bias bullish, or a CHoCH up (swing or
-                     internal) in the last 10 bars
-    B "still falling" everything else
+    A "turning up"    the LATEST internal structure event is bullish (CHoCH up or
+                      BOS up) and at most 20 sessions old (pa_scanner.ratings.turning)
+    B "still falling" everything else (an old bullish swing bias is not enough)
+STRUCTURE shows the latest internal event and, when it points the other way,
+the swing bias: "int CHoCH up 4d | swing down".
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from pa_scanner.terminal import BOLD, DIM, GREEN, RED, RESET, fmt_inr, stock
 
 ZONES = ("Discount", "Lower half", "Equilibrium", "Upper half", "Premium")
 CHOICES = ("discount", "discount-band", "premium", "premium-band")
-TURN_BARS = 10                       # "a CHoCH in the last 10 days" (= ratings.CHOCH_RECENT)
+TURN_BARS = ratings.TURN_BARS        # "turning": latest internal event, at most 20 sessions old
 SOURCES = (("LuxAlgo swing", "swing_{side}_ob_"), ("LuxAlgo internal", "internal_{side}_ob_"),
            ("wugamlo", "w_{side}_ob_"))
 COLUMNS = ["#", "STOCK", "CLOSE", "POS%", "ZONE", "RANGE (bottom - top)", "TO BOTTOM", "TO EQ",
@@ -109,14 +111,20 @@ def zone_row(symbol: str, last: dict, setup: dict | None = None) -> dict | None:
     sw_event = _event(last.get("last_swing_event"), last.get("bars_since_swing_event"))
     in_event = _event(last.get("last_internal_event"), last.get("bars_since_internal_event"))
     sw_bars, in_bars = last.get("bars_since_swing_event"), last.get("bars_since_internal_event")
-    use_internal = in_event and (not sw_event or (not _nan(in_bars) and in_bars < sw_bars))
-    structure = f"int {in_event}" if use_internal else sw_event
+    in_dir = ratings.event_direction(last.get("last_internal_event"))
+    if in_event:
+        structure = f"int {in_event}"
+        if swing and swing != in_dir:
+            structure += f" | swing {'up' if swing == 1 else 'down'}"
+    else:
+        structure = f"swing {sw_event}" if sw_event else ""
     row = dict(symbol=stock(symbol), close=float(close), pos=pos, zone=zone_label(pos),
                bottom=float(bottom), top=float(top), equilibrium=eq,
                to_bottom=(bottom - close) / close * 100, to_top=(top - close) / close * 100,
                to_eq=(eq - close) / close * 100,
                swing_bias=swing, internal_bias=internal,
                swing_event=sw_event, internal_event=in_event, structure=structure,
+               internal_dir=in_dir, internal_bars=float("nan") if _nan(in_bars) else float(in_bars),
                choch_up_bars=_turned(last, True), choch_down_bars=_turned(last, False),
                bottom_strength=last.get("bottom_strength") or "", top_strength=last.get("top_strength") or "")
     for side in ("bull", "bear"):
@@ -138,11 +146,11 @@ def zone_row(symbol: str, last: dict, setup: dict | None = None) -> dict | None:
     return row
 
 
-def turning(row: dict, long: bool = True) -> bool:
-    """Group A: bias with the turn (swing or internal), or a CHoCH that way in the last 10 bars."""
+def turning(row, long: bool = True) -> bool:
+    """Group A: the latest internal structure event is up (down for premium) and at most
+    TURN_BARS sessions old: the same rule as pa_scanner.ratings.turning."""
     want = 1 if long else -1
-    bars = row["choch_up_bars" if long else "choch_down_bars"]
-    return row["swing_bias"] == want or row["internal_bias"] == want or (bars is not None and bars <= TURN_BARS)
+    return row["internal_dir"] == want and not _nan(row["internal_bars"]) and row["internal_bars"] <= TURN_BARS
 
 
 def select(rows: pd.DataFrame, zone: str = "discount") -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -202,18 +210,20 @@ def explain(row, long: bool = True) -> str:
     pos = row["pos"]
     parts = [f"Price is in the bottom {max(pos, 0):.0f}% of its range" if long
              else f"Price is in the top {max(100 - pos, 0):.0f}% of its range"]
-    bars = row["choch_up_bars" if long else "choch_down_bars"]
     want, word = (1, "up") if long else (-1, "down")
-    if bars is not None and bars <= TURN_BARS:
-        parts.append(f"structure turned {word} {bars} day{'s' if bars != 1 else ''} ago")
-    elif row["swing_bias"] == want:
-        parts.append(f"swing structure is {word} (last: {_ago(row['swing_event']) or 'no break yet'})")
-    elif row["internal_bias"] == want:
-        parts.append(f"short-term structure is {word} (internal {_ago(row['internal_event'])}), "
-                     f"swing structure is not")
+    swing = {1: "up", -1: "down"}.get(row["swing_bias"], "not set yet")
+    event = _ago(row["internal_event"]) or "none yet"
+    if turning(row, long):
+        choch = row["internal_event"].startswith("CHoCH")
+        n = int(row["internal_bars"])
+        when = "today" if n == 0 else f"{n} day{'s' if n != 1 else ''} ago"
+        parts.append(f"structure {'turned' if choch else 'broke'} {word} {when} "
+                     f"(internal {'CHoCH' if choch else 'BOS'}); swing structure is {swing}")
+    elif row["internal_dir"] == want:
+        parts.append(f"the last internal break was {word} but old (internal {event}); swing structure is {swing}")
     else:
-        parts.append(f"structure is still {'down' if long else 'up'} "
-                     f"(last: {_ago(row['structure'].replace('int ', 'internal ')) or 'no break yet'})")
+        parts.append(f"structure is still {'down' if long else 'up'} (latest internal {event}); "
+                     f"swing structure is {swing}")
     strength = row["bottom_strength" if long else "top_strength"]
     if strength:
         parts.append(f"the range {'low' if long else 'high'} is {strength}")

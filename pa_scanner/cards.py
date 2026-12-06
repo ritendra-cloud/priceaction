@@ -120,9 +120,11 @@ def _phrase(tag: str, long: bool) -> tuple[int, str] | None:
         if kind == "CHoCH":
             return 3, f"trend just turned {up} (CHoCH)"
         return 3, f"structure is in an {up}trend" if long else "structure is in a downtrend"
-    m = re.match(r"internal CHoCH (?:up|down) (\d+) bars ago", tag)
+    m = re.match(r"internal (CHoCH|BOS) (?:up|down) (\d+) bars ago", tag)
     if m:
-        return 3, f"short-term trend turned {up} {m.group(1)} days ago (CHoCH)"
+        if m.group(1) == "CHoCH":
+            return 3, f"short-term trend turned {up} {m.group(2)} days ago (CHoCH)"
+        return 3, f"short-term structure broke {up}ward {m.group(2)} days ago"
     good_half = "discount" if long else "premium"
     if tag == good_half:
         return 3, f"price is in the {'lower' if long else 'upper'} half of its range"
@@ -166,6 +168,9 @@ def watch_out(row, long: bool, fo_warning: bool = False) -> list[str]:
     out = []
     if fo_warning:
         out.append("F&O only: an overnight short needs futures or options")
+    if f"swing {'up' if long else 'down'} but internal {'down' if long else 'up'}" in tags:
+        out.append(f"the short-term structure broke {'down' if long else 'up'} against the "
+                   f"{'up' if long else 'down'}trend")
     bad_half = "premium" if long else "discount"
     if bad_half in tags:
         out.append("price is in the upper half of its range, buying high" if long

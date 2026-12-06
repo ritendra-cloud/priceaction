@@ -122,6 +122,10 @@ def skip_check(df: pd.DataFrame, settings: Settings, session,
     """
     bars = len(df) if bars is None else bars
     if bars < settings.min_bars:
+        if df.attrs.get("price_break"):
+            return ("corporate_action", float(bars),
+                    f"corporate action on {df.attrs['price_break']} ({df.attrs.get('price_break_gap', 0):+.0f}% gap), "
+                    f"history too short: {bars:,} bars since")
         return "too_few_bars", float(bars), f"history {bars:,} bars"
     if df.index[-1].date() < session:
         return "stale", float((session - df.index[-1].date()).days), f"last bar {df.index[-1].date()}"
@@ -455,6 +459,10 @@ def _bse_backfill(store: DailyStore, symbols: list[str], settings: Settings, rep
     for symbol in short:
         try:
             nse = store.load(symbol)
+            if nse.attrs.get("price_break"):        # BSE bars from before a break are another series
+                notes[symbol] = f"not spliced: price break on {nse.attrs['price_break']}"
+                counts["nothing_earlier"] += 1
+                continue
             bse = store.load(bse_ticker(symbol)) if store.path(bse_ticker(symbol)).exists() else None
         except Exception as exc:
             notes[symbol] = f"not spliced: {exc}"

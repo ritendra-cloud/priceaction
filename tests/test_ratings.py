@@ -33,6 +33,7 @@ def features(n=1, **values):
 
 def test_scores_on_a_hand_made_long():
     F = features(swing_bias=1, last_swing_event="BOS_UP", zone="discount", zone_half="discount",
+                 last_internal_event="BOS_UP", bars_since_internal_event=30.0,   # agrees, but old
                  liquidity_sweep_low=True, trailing_top=130.0,
                  internal_bull_ob_top=101.5, internal_bull_ob_bottom=98.0, internal_bull_ob_distance_atr=0.0,
                  internal_bull_ob_touches=1, internal_bull_ob_age=4,
@@ -47,7 +48,8 @@ def test_scores_on_a_hand_made_long():
 
 
 def test_ob_minus_three_before_t1_and_short_mirror():
-    F = features(swing_bias=-1, zone_half="discount", swing_bull_ob_top=97.5, swing_bull_ob_bottom=96.0)
+    F = features(swing_bias=-1, last_internal_event="BOS_DN", bars_since_internal_event=30.0,
+                 zone_half="discount", swing_bull_ob_top=97.5, swing_bull_ob_bottom=96.0)
     r = ratings.rate(F, 0, -1, entry=99.0, stop=101.0)    # short: T1 97, bull OB 96-97.5 reaches past T1
     assert r["pa"] == 0 and r["smc"] == 3 and r["ob"] == 0  # 0 - 3, floored
     assert "bull OB before T1" in r["tags"] and "discount" in r["tags"]
@@ -74,7 +76,8 @@ def test_smc_ob_long_signal_on_hand_made_bars():
     dates = pd.bdate_range("2026-01-01", periods=3, name="date")
     F = features(n=3, open=[100.0, 101.0, 100.5], high=[101.0, 102.0, 101.0], low=[99.0, 99.6, 99.2],
                  close=[99.5, 101.8, 99.4],                 # bar 1 closes up, bar 2 closes down
-                 swing_bias=1, zone_half="discount", trailing_top=130.0,
+                 swing_bias=1, last_internal_event="BOS_UP", bars_since_internal_event=30.0,
+                 zone_half="discount", trailing_top=130.0,
                  internal_bull_ob_top=100.0, internal_bull_ob_bottom=95.0, internal_bull_ob_distance_atr=0.0)
     sig = ratings.smc_ob_signals(F, dates)
     long = sig[sig.setup == "smc_ob_long"]
@@ -88,7 +91,14 @@ def test_smc_ob_long_signal_on_hand_made_bars():
     assert control[control.setup == "smc_ob_long"].bar.tolist() == [0, 1, 2]
     # premium half or no trend: nothing
     assert ratings.smc_ob_signals({**F, "zone_half": np.array(["premium"] * 3, dtype=object)}, dates).empty
-    assert ratings.smc_ob_signals({**F, "swing_bias": np.zeros(3)}, dates).empty
+    assert ratings.smc_ob_signals({**F, "swing_bias": np.zeros(3)}, dates).empty      # old internal BOS alone
+    # swing up but the latest internal event is down: no entry
+    down = {**F, "last_internal_event": np.array(["BOS_DN"] * 3, dtype=object),
+            "bars_since_internal_event": np.full(3, 2.0)}
+    assert ratings.smc_ob_signals(down, dates).empty
+    # a recent internal BOS up counts even with the swing bias down
+    recent = {**F, "swing_bias": np.full(3, -1), "bars_since_internal_event": np.full(3, 5.0)}
+    assert ratings.smc_ob_signals(recent, dates)["setup"].tolist() == ["smc_ob_long"]
     # T3 falls back to 3R when the nearest level is not beyond T2
     near = ratings.smc_ob_signals({**F, "trailing_top": np.full(3, 110.0)}, dates).iloc[0]
     assert near.t3_basis == "3R" and near.t3 == pytest.approx(near.entry + 3 * (near.entry - near.stop), abs=0.051)
@@ -128,3 +138,19 @@ def test_journal_rows_carry_ratings_and_old_files_get_the_new_columns(tmp_path):
     assert rows["NEW"]["tags"] == "swing BOS up | discount" and rows["NEW"]["setups"] == "SMC OB buy"
     text = journal.report(path)
     assert "TOTAL 16-20" in text and "not rated (older rows)" in text and "SMC 7-10" in text
+
+
+def test_structure_uses_the_latest_internal_event():
+    assert ratings.turning("BOS_UP", 20, 1) and ratings.turning("CHOCH_UP", 0, 1)
+    assert not ratings.turning("BOS_UP", 21, 1) and not ratings.turning("BOS_DN", 3, 1)
+    assert ratings.structure_ok(1, "BOS_UP", 80, 1)          # swing up, internal up (old): intact
+    assert not ratings.structure_ok(1, "BOS_DN", 4, 1)       # swing up, internal broke down: no
+    assert ratings.structure_ok(-1, "CHOCH_UP", 4, 1)        # turning up against the swing
+    assert not ratings.structure_ok(-1, "CHOCH_UP", 25, 1)   # ... but only while recent
+    up_down = features(swing_bias=1, last_swing_event="BOS_UP", last_internal_event="BOS_DN",
+                       bars_since_internal_event=11.0)
+    r = ratings.rate(up_down, 0, 1, entry=102.0, stop=98.0)
+    assert r["smc"] == 0 and "swing up but internal down" in r["tags"]
+    turned = features(swing_bias=-1, last_internal_event="CHOCH_UP", bars_since_internal_event=4.0)
+    r = ratings.rate(turned, 0, 1, entry=102.0, stop=98.0)
+    assert r["smc"] == 3 and "internal CHoCH up 4 bars ago" in r["tags"]

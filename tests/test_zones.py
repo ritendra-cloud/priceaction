@@ -16,6 +16,8 @@ SESSION = dt.date(2026, 12, 4)
 
 def last(close=105.0, bottom=100.0, top=200.0, swing=-1, internal=-1, sw_event="BOS_DN", sw_bars=30,
          in_event="BOS_DN", in_bars=20, **kw):
+    if internal == 1 and in_event == "BOS_DN":          # an internal up bias comes from an up event
+        in_event, in_bars = "BOS_UP", 5
     base = {
         "close": close, "trailing_bottom": bottom, "trailing_top": top,
         "swing_bias": swing, "internal_bias": internal,
@@ -62,24 +64,27 @@ def test_pos_and_distances():
 
 def test_split_a_b():
     falling = zones.zone_row("FALL", last(close=102.0))
-    swing_up = zones.zone_row("SWING", last(close=103.0, swing=1))
-    internal_up = zones.zone_row("INT", last(close=104.0, internal=1))
-    recent_choch = zones.zone_row("CHOCH", last(close=110.0, in_event="CHOCH_UP", in_bars=10))
-    old_choch = zones.zone_row("OLD", last(close=111.0, in_event="CHOCH_UP", in_bars=11))
-    a, b = zones.select(frame(falling, swing_up, internal_up, recent_choch, old_choch), "discount")
-    assert list(a["symbol"]) == ["SWING", "INT", "CHOCH"]
-    assert list(b["symbol"]) == ["FALL", "OLD"]
+    swing_up_internal_down = zones.zone_row("SWINGUP", last(close=103.0, swing=1, in_event="BOS_DN", in_bars=11))
+    internal_up = zones.zone_row("INT", last(close=104.0, in_event="BOS_UP", in_bars=3))
+    recent_choch = zones.zone_row("CHOCH", last(close=110.0, in_event="CHOCH_UP", in_bars=20))
+    old_choch = zones.zone_row("OLD", last(close=111.0, swing=1, in_event="CHOCH_UP", in_bars=21))
+    a, b = zones.select(frame(falling, swing_up_internal_down, internal_up, recent_choch, old_choch), "discount")
+    assert list(a["symbol"]) == ["INT", "CHOCH"]
+    assert list(b["symbol"]) == ["FALL", "SWINGUP", "OLD"]       # an old bullish swing bias is not enough
+    assert swing_up_internal_down["structure"] == "int BOS down 11d | swing up"
+    assert internal_up["structure"] == "int BOS up 3d | swing down"
+    assert zones.zone_row("X", last(swing=1, in_event="BOS_UP", in_bars=3))["structure"] == "int BOS up 3d"
 
 
 def test_sort_and_zone_choice():
-    rows = frame(*(zones.zone_row(s, last(close=c, swing=1, internal=1)) for s, c in
+    rows = frame(*(zones.zone_row(s, last(close=c, swing=1, in_event="BOS_UP", in_bars=2)) for s, c in
                    [("MID", 140.0), ("DEEP", 101.0), ("BAND", 104.0), ("EQ", 150.0),
                     ("HIGH", 199.0), ("UPPER", 180.0), ("TOP", 196.0)]))
     a, _ = zones.select(rows, "discount")
     assert list(a["symbol"]) == ["DEEP", "BAND", "MID"]                # deepest first, no Equilibrium
     a, _ = zones.select(rows, "discount-band")
     assert list(a["symbol"]) == ["DEEP", "BAND"]
-    bearish = frame(*(zones.zone_row(s, last(close=c, swing=-1)) for s, c in
+    bearish = frame(*(zones.zone_row(s, last(close=c, swing=-1, in_bars=5)) for s, c in
                       [("UPPER", 180.0), ("HIGH", 199.0), ("TOP", 196.0)]))
     a, b = zones.select(bearish, "premium")
     assert list(a["symbol"]) == ["HIGH", "TOP", "UPPER"]               # highest first

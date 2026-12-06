@@ -32,6 +32,7 @@ FILTER_LEGEND = ("FILTERS = Brooks context passed at the signal bar (context, no
 FOOTER = "Entries are stop orders for the next session. If not triggered, the setup is cancelled. Not investment advice."
 SKIP_LABELS = {
     "low_price": "low price", "low_turnover": "low turnover", "too_few_bars": "short history",
+    "corporate_action": "corporate action",
     "stale": "no recent data", "no_data": "no data", "error": "errors",
 }
 
@@ -251,9 +252,10 @@ def _filter_line(attrs: dict) -> list[str]:
             f"history >= {f['min_bars']:,} bars"]
 
 
-SKIP_ORDER = ("too_few_bars", "low_turnover", "low_price", "stale", "no_data", "error")
+SKIP_ORDER = ("too_few_bars", "corporate_action", "low_turnover", "low_price", "stale", "no_data", "error")
 SKIP_TITLES = {
-    "too_few_bars": "Short history", "low_turnover": "Low turnover", "low_price": "Low price",
+    "too_few_bars": "Short history", "corporate_action": "Corporate action (price break), history too short",
+    "low_turnover": "Low turnover", "low_price": "Low price",
     "stale": "No recent data", "no_data": "No data", "error": "Errors",
 }
 

@@ -224,13 +224,15 @@ def cmd_daily(args) -> str:
     args.reporter = reporter
     out = Path(args.out)
     result = daily.run(settings, d, store, reporter, out, update=args.provider != "offline",
-                       patch_nse=args.provider == "nse", refresh=args.refresh)
+                       patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh)
     c = result.candidates
     session = dt.date.fromisoformat(c.attrs["session"])
     buys = len(cards.side_rows(c, "BUY"))
-    reporter.finish(f"Scanned {c.attrs.get('scanned', 0):,} NSE stocks, data as of {cards.long_day(session)}, "
+    reporter.finish((f"Reusing results from {result.saved_at or 'earlier'} (same data and settings): "
+                     if result.reused else "Scanned ")
+                    + f"{c.attrs.get('scanned', 0):,} NSE stocks, data as of {cards.long_day(session)}, "
                     f"{buys} buy setup{'s' if buys != 1 else ''}"
-                    + (" (reused today's results)" if result.reused else ""))
+                    + (". pa --fresh to rescan" if result.reused else ""))
     fo = cards.load_fo_symbols() if d["show_shorts"] else None
     text = daily.render(result, d, settings.universe, color=use_color(args), fo=fo)
     print(text, flush=True)
@@ -495,7 +497,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shorts", action="store_true", help="also sell setups (default: config show_shorts)")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.add_argument("-q", "--quiet", action="store_true", help="no live progress line, just the summary")
-    p.add_argument("--refresh", action="store_true", help="download and rescan even if today is already done")
+    p.add_argument("--fresh", action="store_true", help="rescan even if today's results could be reused")
+    p.add_argument("--refresh", action="store_true", help="download every symbol again, then rescan")
     p.set_defaults(func=cmd_daily)
 
     for decision in ("take", "skip"):
@@ -541,8 +544,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None):
     from_shell = argv is None          # `pa` / python -m: return nothing (sys.exit would print it)
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv:
-        argv = ["daily"]
+    if not argv or argv[0] == "--fresh":            # pa --fresh [daily flags]
+        argv = ["daily", *argv]
     elif argv[0] not in COMMANDS and argv[0] not in ("-h", "--help"):
         argv.insert(0, "scan")
     args = build_parser().parse_args(argv)

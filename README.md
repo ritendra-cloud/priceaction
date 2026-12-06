@@ -23,7 +23,10 @@ hides those setups.
 runs the whole routine with one progress line: data update, journal update,
 buy setup cards, stocks in discount that are turning up, a 3-line journal
 summary and what to do next. The text is also saved to `output/daily_<date>.txt`.
-A second run on the same data reuses the results (about 10 seconds).
+A second run reuses the results (about 10 seconds) only when the data date,
+every scan setting (config.toml + flags), the universe list and the code are
+all unchanged; display settings like top_buys just re-render. `pa --fresh`
+forces a rescan.
 
     pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
     pa stock JKCEMENT                   # one stock: setups, zone, order blocks, structure
@@ -89,12 +92,25 @@ daily averages. It says "Too early" until there are ~100 closed trades over
 Lists stocks by where the last close sits in the LuxAlgo swing range (trailing
 bottom to top, swing size 50, `--swing-size` to change): pos% <= 5 Discount,
 < 47.5 Lower half, 47.5-52.5 Equilibrium, < 95 Upper half, >= 95 Premium.
-Group A "turning up" = swing or internal bias bullish, or a CHoCH up in the last
-10 bars; group B "still falling" is only counted unless `--falling`. Each row
+Group A "turning up" = the LATEST internal structure event is bullish (CHoCH or
+BOS up) and at most 20 sessions old; everything else is group B "still
+falling", only counted unless `--falling`. STRUCTURE shows that event and, when
+it disagrees, the swing bias ("int CHoCH up 4d | swing down"). Each row
 shows distance to the range bottom and to equilibrium, the last structure event,
 the nearest unmitigated bullish OB (LuxAlgo or wugamlo) and any buy setup `scan`
 finds today with its rating. Same data update and filters as `scan`; writes
 nothing to the paper journal. Discount is not a buy signal.
+
+## Corporate actions (price breaks)
+
+Yahoo back-adjusts splits and bonuses but not demergers (VEDL 30 Apr 2026:
+-62.6% overnight). A close-to-open gap of -35% or worse, or +50% or more, still
+in the stored bars is a "price break": every engine uses only the bars from the
+latest break on, and a stock left with fewer than min_bars is skipped as
+"corporate action on <date>, history too short". Breaks are recorded in
+data_store_meta.json; list them with
+
+    .venv/bin/python -m pa_scanner.data.store --price-breaks --universe all_nse
 
 ## Install
 

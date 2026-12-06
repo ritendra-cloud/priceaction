@@ -15,7 +15,12 @@ PA (Brooks), cap 10
   +4 a Brooks setup fires; +2 if 2 or more Brooks setups fire on the same stock
   and side; +1 per context filter passed (at most 4).
 SMC, cap 10
-  +3 swing bias bullish, or an internal CHoCH up in the last 10 bars;
+  +3 structure up (``structure_ok``): the LATEST internal structure event is
+     bullish (CHoCH up or BOS up) and either happened in the last 20 bars
+     (``turning``: "turning up") or the swing bias is bullish too. A bullish
+     swing bias whose latest internal event is BOS/CHoCH down scores 0.
+     (Until 2026-12-06: swing bias bullish, or an internal CHoCH up in the
+     last 10 bars, whatever the latest internal event was.)
   +3 close in the discount half (zone_pos <= 0.5), +1 more inside the narrow
      discount band; 0 in the premium half;
   +2 bullish liquidity sweep (EQL or swing low swept and reclaimed, last 5 bars);
@@ -32,8 +37,7 @@ OB, 0..10
   -3 instead if one overlaps entry..T1. Only the nearest block of each source
      is checked.
 
-smc_ob_long (``smc_ob_signals``): swing bias bullish or internal CHoCH up in the
-last 10 bars, close in the discount half, the bar's low taps one of the nearest
+smc_ob_long (``smc_ob_signals``): structure up (``structure_ok``, as above), close in the discount half, the bar's low taps one of the nearest
 unmitigated bullish OBs (low <= its top), and the bar closes up (close > open).
 Entry: buy stop one tick above the high; stop: one tick below the OB bottom;
 T1 / T2 = 1R / 2R; T3 = the nearest of the trailing swing high and the nearest
@@ -57,7 +61,8 @@ from pa_scanner.engine.smc import smc_features
 SWING_SIZE = 50
 INTERNAL_SIZE = 5
 WUGAMLO_PERIODS = 5
-CHOCH_RECENT = 10
+CHOCH_RECENT = 10                # kept for older code paths; the rules use TURN_BARS
+TURN_BARS = 20                   # "turning up": latest internal event up, at most 20 bars ago
 NEAR_OB_ATR = 0.5
 SMC_OB = {1: "smc_ob_long", -1: "smc_ob_short"}
 SOURCES = (("LuxAlgo swing", "swing_{side}_ob_"), ("LuxAlgo internal", "internal_{side}_ob_"),
@@ -101,6 +106,33 @@ def _nan(x) -> bool:
     return x is None or (isinstance(x, float) and math.isnan(x)) or pd.isna(x)
 
 
+def event_direction(event) -> int:
+    """'CHOCH_UP' / 'BOS_UP' -> 1, '..._DN' -> -1, else 0."""
+    event = str(event or "")
+    return 1 if event.endswith("_UP") else -1 if event.endswith("_DN") else 0
+
+
+def turning(last_internal_event, bars_since, direction: int) -> bool:
+    """The latest internal structure event is in ``direction`` and at most TURN_BARS old."""
+    return (event_direction(last_internal_event) == direction and not _nan(bars_since)
+            and bars_since <= TURN_BARS)
+
+
+def structure_ok(swing_bias, last_internal_event, bars_since, direction: int) -> bool:
+    """Structure with ``direction``: turning that way, or the swing bias agrees and the latest
+    internal event is not against it (it is the same way, however old)."""
+    if event_direction(last_internal_event) != direction:
+        return False
+    return turning(last_internal_event, bars_since, direction) or swing_bias == direction
+
+
+def structure_mask(F: dict, direction: int) -> np.ndarray:
+    """structure_ok on every bar."""
+    ev = np.array([event_direction(e) for e in F["last_internal_event"]])
+    since = np.nan_to_num(np.asarray(F["bars_since_internal_event"], dtype=float), nan=1e9)
+    return (ev == direction) & ((since <= TURN_BARS) | (np.asarray(F["swing_bias"]) == direction))
+
+
 def _blocks(F: dict, i: int, side: str):
     """The nearest block of each source on ``side`` ('bull' / 'bear') at bar i."""
     for order, (name, pattern) in enumerate(SOURCES):
@@ -138,14 +170,17 @@ def rate(F: dict, i: int, direction: int, entry: float, stop: float, fires: bool
     smc = 0
     up_down = "up" if long else "down"
     since = F["bars_since_internal_event"][i]
-    if F["swing_bias"][i] == direction:
+    internal = F["last_internal_event"][i]
+    if structure_ok(F["swing_bias"][i], internal, since, direction):
         smc += 3
-        event = str(F["last_swing_event"][i]).replace("CHOCH", "CHoCH").replace("_UP", " up").replace("_DN", " down")
-        tags.append(f"swing {event}" if event else f"swing trend {up_down}")
-    elif F["last_internal_event"][i] == ("CHOCH_UP" if long else "CHOCH_DN") and not _nan(since) \
-            and since <= CHOCH_RECENT:
-        smc += 3
-        tags.append(f"internal CHoCH {up_down} {int(since)} bars ago")
+        if turning(internal, since, direction):
+            kind = "CHoCH" if str(internal).startswith("CHOCH") else "BOS"
+            tags.append(f"internal {kind} {up_down} {int(since)} bars ago")
+        else:
+            event = str(F["last_swing_event"][i]).replace("CHOCH", "CHoCH").replace("_UP", " up").replace("_DN", " down")
+            tags.append(f"swing {event}" if event else f"swing trend {up_down}")
+    elif F["swing_bias"][i] == direction:
+        tags.append(f"swing {up_down} but internal {'down' if long else 'up'}")
     want = "discount" if long else "premium"
     if F["zone_half"][i] == want:
         smc += 3
@@ -212,15 +247,12 @@ def smc_ob_signals(F: dict, dates: pd.Index, tick: float = 0.05, require_trigger
     """smc_ob_long / smc_ob_short signals on every bar (rules: module docstring).
     ``require_trigger=False`` drops the bull/bear close (the same-condition control)."""
     o, h, l, c = F["open"], F["high"], F["low"], F["close"]
-    bias, half = F["swing_bias"], F["zone_half"]
-    ev, since = F["last_internal_event"], F["bars_since_internal_event"]
+    half = F["zone_half"]
     rows = []
     for direction in (1, -1):
         long = direction > 0
         side = "bull" if long else "bear"
-        choch = "CHOCH_UP" if long else "CHOCH_DN"
-        with np.errstate(invalid="ignore"):
-            trend = (bias == direction) | ((ev == choch) & (np.nan_to_num(since.astype(float), nan=99) <= CHOCH_RECENT))
+        trend = structure_mask(F, direction)
         zone = half == ("discount" if long else "premium")
         bar_ok = (c > o) if long else (c < o)
         cand = np.flatnonzero(trend & zone & (bar_ok if require_trigger else True))

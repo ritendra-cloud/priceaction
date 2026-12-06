@@ -96,7 +96,7 @@ def test_pa_take_and_skip_write_to_the_journal(tmp_path):
 
 def zone_rows():
     return pd.DataFrame([
-        zones.zone_row("JKCEMENT", last(close=104.0, swing=1)),
+        zones.zone_row("JKCEMENT", last(close=104.0, swing=1, in_event="BOS_UP", in_bars=3)),
         zones.zone_row("TORNTPOWER", last(close=102.0, internal=1)),
         zones.zone_row("FALLING", last(close=101.0)),
     ])
@@ -156,11 +156,60 @@ def test_daily_run_reuses_todays_results(tmp_path, monkeypatch):
 
     monkeypatch.setattr(daily.zones, "collect", collect)
     monkeypatch.setattr(daily.journal, "record", lambda *a, **k: {})
+    monkeypatch.setattr(daily, "load_universe", lambda name: ["JKCEMENT", "ABB"])
     from pa_scanner.progress import Reporter
     settings = config.Settings(disabled_setups=[])
     first = daily.run(settings, DAILY, FakeStore(), Reporter.silent(), tmp_path)
     second = daily.run(settings, DAILY, FakeStore(), Reporter.silent(), tmp_path)
-    assert len(calls) == 1 and not first.reused and second.reused
+    assert len(calls) == 1 and not first.reused and second.reused and second.saved_at
     assert list(second.candidates["symbol"]) == ["JKCEMENT"] and second.candidates.attrs["session"] == "2026-12-04"
+    # display-only settings: reused, rendered with the new value
+    shown = daily.run(settings, dict(DAILY, top_buys=1, top_zones=1), FakeStore(), Reporter.silent(), tmp_path)
+    assert len(calls) == 1 and shown.reused
+    assert "TURNING UP (1 of 2)" in daily.render(shown, dict(DAILY, top_buys=1, top_zones=1), "all_nse")
+    # anything that changes the results: rescan
     daily.run(settings, dict(DAILY, capital=5.0), FakeStore(), Reporter.silent(), tmp_path)
-    assert len(calls) == 2                                              # other settings: scan again
+    assert len(calls) == 2
+    daily.run(config.Settings(disabled_setups=[], min_price=20.0), dict(DAILY, capital=5.0), FakeStore(),
+              Reporter.silent(), tmp_path)
+    assert len(calls) == 3
+    monkeypatch.setattr(daily, "load_universe", lambda name: ["JKCEMENT", "ABB", "NEW"])
+    daily.run(config.Settings(disabled_setups=[], min_price=20.0), dict(DAILY, capital=5.0), FakeStore(),
+              Reporter.silent(), tmp_path)
+    assert len(calls) == 4                                              # universe file changed
+    monkeypatch.setattr(daily, "code_version", lambda: "other")
+    daily.run(config.Settings(disabled_setups=[], min_price=20.0), dict(DAILY, capital=5.0), FakeStore(),
+              Reporter.silent(), tmp_path)
+    assert len(calls) == 5                                              # code changed
+    daily.run(config.Settings(disabled_setups=[], min_price=20.0), dict(DAILY, capital=5.0), FakeStore(),
+              Reporter.silent(), tmp_path, fresh=True)
+    assert len(calls) == 6                                              # --fresh
+
+
+def test_min_price_in_config_invalidates_the_cache(tmp_path, monkeypatch):
+    """Through the command line: config.toml edits reach the cache key, top_buys does not."""
+    calls = []
+    session = latest_completed_session()
+
+    def collect(settings, **kw):
+        calls.append(settings.min_price)
+        c = frame([candidate(signal_date=session.isoformat())])
+        c.attrs.update(session=session.isoformat(), data_as_of=session.isoformat())
+        return zone_rows(), c
+
+    monkeypatch.setattr(daily.zones, "collect", collect)
+    monkeypatch.setattr(daily.journal, "record", lambda *a, **k: {})
+    monkeypatch.setattr(daily, "load_universe", lambda name: ["JKCEMENT"])
+    cfg = tmp_path / "config.toml"
+    config.ensure_config(cfg)
+    args = ["daily", "--config", str(cfg), "--out", str(tmp_path), "--provider", "offline", "--no-color"]
+    cli.main(args)
+    cli.main(args)
+    assert calls == [50.0]
+    cfg.write_text(cfg.read_text().replace("top_buys = 10", "top_buys = 1"))
+    assert "1 more buy setups" not in cli.main(args) and calls == [50.0]          # re-rendered only
+    cfg.write_text(cfg.read_text().replace("min_price = 50", "min_price = 20"))
+    cli.main(args)
+    assert calls == [50.0, 20.0]
+    cli.main(["--fresh", "--config", str(cfg), "--out", str(tmp_path), "--provider", "offline"])
+    assert calls == [50.0, 20.0, 20.0]
