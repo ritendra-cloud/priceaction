@@ -15,6 +15,11 @@ which prints one summary line. Ctrl+C inside the block prints
 
 Reporter groups the numbered phases of a scan ("[2/4] Downloading ...") and
 the failed-symbol report. Reporter.silent() prints nothing (library use, tests).
+Reporter(compact=True), the scan default, shows ONE line redrawn in place
+("Updating data 500/505 ...", "Scanning 478/504 ...", "Rating 478/478 ...")
+and nothing else; finish() replaces it with a summary line. Phase lines, notes
+and the failed-symbol listing appear only in the full (verbose) mode; the
+failed_<date>.txt file is written either way.
 """
 
 from __future__ import annotations
@@ -150,17 +155,53 @@ class Progress:
         return False
 
 
+COMPACT_LABELS = {"Downloading": "Updating data", "Scanning": "Scanning", "Backtest": "Rating",
+                  "BSE .BO": "BSE data"}
+
+
+class CompactProgress(Progress):
+    """One shared status line: 'Scanning 478/504 ...'. Leaves the line open at the end
+    (the next phase or Reporter.finish overwrites it)."""
+
+    def __init__(self, total, label, stream, live, state: dict, clock=time.monotonic):
+        super().__init__(total, COMPACT_LABELS.get(label, label), stream=stream, live=live, clock=clock)
+        self.state = state
+
+    def line(self, final: bool = False) -> str:
+        return f"{self.label} {self.done:,}/{max(self.total, 0):,} ..."
+
+    def _draw(self, force: bool = False) -> None:
+        now = self.clock()
+        if not force and now - self._last_draw < REDRAW_SECONDS:
+            return
+        self._last_draw = now
+        text = self.line()
+        self._write("\r" + text.ljust(self.state.get("width", 0)))
+        self.state["width"] = len(text)
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self.live:
+            self._draw(force=True)
+        if exc_type is KeyboardInterrupt:
+            self.interrupted = True
+            self._write(("\n" if self.live else "") + f"Stopped by user after {self.done:,}/{self.total:,}\n")
+            self.state["width"] = 0
+        return False
+
+
 class Reporter:
     """Numbered phase lines, progress bars and the failed-symbol report, on stderr."""
 
     def __init__(self, phases: int = 4, stream: TextIO | None = None, quiet: bool = False,
-                 out_dir: str | Path | None = None) -> None:
+                 out_dir: str | Path | None = None, compact: bool = False) -> None:
         self.phases = phases
         self.stream = stream if stream is not None else sys.stderr
         self.quiet = quiet
+        self.compact = compact
         self.out_dir = Path(out_dir) if out_dir is not None else None
         self.bars: list[Progress] = []
         self._open_phase = False
+        self._state: dict = {"width": 0}
 
     @classmethod
     def silent(cls) -> "Reporter":
@@ -180,27 +221,47 @@ class Reporter:
 
     def start(self, number: int, text: str) -> None:
         """'[n/N] text ...' left open for end() to finish on the same line."""
+        if self.compact:
+            return
         self._write(f"[{number}/{self.phases}] {text} ...")
         self._open_phase = True
 
     def end(self, result: str) -> None:
+        if self.compact:
+            return
         self._write(f" {result}\n")
         self._open_phase = False
 
     def phase(self, number: int, text: str) -> None:
         """A phase line on its own (a progress bar follows)."""
+        if self.compact:
+            return
         self._write(f"[{number}/{self.phases}] {text}\n")
 
     def note(self, text: str) -> None:
+        if self.compact:
+            return
         if self._open_phase:            # never write into an unfinished phase line
             self._write("\n")
             self._open_phase = False
         self._write(text + "\n")
 
     def bar(self, total: int, label: str) -> Progress:
+        if self.compact:
+            live = not self.quiet and _isatty(self.stream)
+            bar = CompactProgress(total, label, self.stream, live, self._state)
+            self.bars.append(bar)
+            return bar
         bar = Progress(total, label, stream=self.stream, quiet=self.quiet)
         self.bars.append(bar)
         return bar
+
+    def finish(self, summary: str) -> None:
+        """Replace the compact status line with ``summary`` (full mode: just print it)."""
+        width = self._state.get("width", 0)
+        prefix = "\r" if self.compact and width else ""
+        self._write(prefix + summary.ljust(width) + "\n")
+        self._state["width"] = 0
 
     def failures(self, failed: dict[str, str], skipped: dict[str, str], session: str,
                  limit: int = SHOW_FAILED) -> Path | None:

@@ -112,6 +112,22 @@ def previous_nse_session(value: dt.date) -> dt.date:
     return candidate
 
 
+def next_nse_session(value: dt.date) -> dt.date:
+    """The first NSE session after ``value`` (skips weekends and NSE holidays)."""
+    day = value + dt.timedelta(days=1)
+    while not is_nse_session(day):
+        day += dt.timedelta(days=1)
+    return day
+
+
+def nse_sessions_ahead(value: dt.date, count: int) -> dt.date:
+    """The ``count``-th NSE session after ``value`` (count >= 1)."""
+    day = value
+    for _ in range(max(count, 1)):
+        day = next_nse_session(day)
+    return day
+
+
 def nse_session_distance(start: dt.date, end: dt.date) -> int:
     """Count completed NSE sessions after ``start`` through ``end``."""
     if end <= start:

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import pa_scanner.cards as cards
 import pa_scanner.cli as cli
 import pa_scanner.scanner as scanner_mod
 from pa_scanner.data.calendar import latest_completed_session, previous_nse_session
@@ -60,7 +61,7 @@ def test_scan_prints_and_writes_only_the_journal_by_default(project, capsys):
     tmp, config = project
     out = tmp / "out"
     text = cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(out),
-                     "--lookback", "5", "--capital", "1000000", "--all"])
+                     "--lookback", "5", "--capital", "1000000", "--all", "--table", "--shorts"])
     printed = capsys.readouterr().out
     assert text in printed and "\033[" not in printed            # not a TTY -> no colours
     assert "BULLISH (buy stop)" in printed and "BEARISH (sell stop)" in printed
@@ -137,9 +138,23 @@ def test_backtest_tests_disabled_setups_too(project, tmp_path):
     assert stats.loc["h2_bull", "status"] == "enabled"
 
 
+def test_default_output_is_cards_and_one_summary_line(project, capfd):
+    tmp, config = project
+    cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out"),
+              "--lookback", "5", "--capital", "1000000"])
+    out, err = capfd.readouterr()
+    assert out.startswith("NSE PRICE ACTION WATCHLIST  |  ") and "Capital 10,00,000  |  risk 1% (10,000) per trade" in out
+    assert " BUY " in out and "Buy above" in out and "SELL" not in out and "Sell below" not in out
+    assert "BULLISH (buy stop)" not in out and "F1" not in out
+    assert out.rstrip().endswith(cards.FOOTER)
+    assert err.count("\n") == 1 and err.startswith("Scanned 30 NSE stocks, data as of ")   # not a TTY
+    assert "[1/4]" not in err
+
+
 def test_scan_results_on_stdout_progress_on_stderr(project, capfd):
     tmp, config = project
-    cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out"), "--all"])
+    cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out"), "--all",
+              "--table", "--verbose"])
     out, err = capfd.readouterr()
     assert "BULLISH (buy stop)" in out and "[1/4]" not in out and "Scanning" not in out
     for phase in ("[1/4] Checking data store", "[2/4] Downloading", "[3/4] Scanning setups", "[4/4] Backtest stats"):
@@ -171,7 +186,7 @@ def test_scan_twice_adds_no_journal_duplicates(project, capsys):
     rows = pd.read_csv(path, dtype=str, keep_default_na=False)
     assert len(rows) > 0 and (rows.kind == "random").sum() == 5
     assert not rows.duplicated(["symbol", "setup", "signal_date"]).any()
-    cli.main(args)
+    cli.main(args + ["--verbose"])
     assert path.read_text().count("\n") == first.count("\n")          # nothing appended
     err = capsys.readouterr().err
     assert "Journal: 0 new signals, 0 random baseline" in err

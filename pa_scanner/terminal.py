@@ -145,10 +145,6 @@ def select_rows(rows: pd.DataFrame, min_edge: float | None = MIN_EDGE, show_all:
                                            "low_total": int(low.sum())}
 
 
-def _valid_for(orders_left: int) -> str:
-    return "Valid for the next session only." if orders_left <= 1 else f"Valid for the next {orders_left} sessions."
-
-
 def _qty(row) -> str:
     return fmt_inr(row["qty"], 0) + (" (capped)" if row.get("qty_capped", False) else "")
 
@@ -196,17 +192,6 @@ def _table(rows: pd.DataFrame, with_qty: bool, color: bool = False, details: boo
                                   if not pd.isna(row.get("ob_stop", np.nan)) else "")
             out.append(_paint(f"{' ' * (widths[0] + 2)}{tags or 'no tags'}", DIM, color))
     return out
-
-
-def _sentence(row, bullish: bool, with_qty: bool) -> str:
-    verb = "buy above" if bullish else "sell below"
-    qty = f" Qty {_qty(row)}." if with_qty else ""
-    return (
-        f"{stock(row['symbol'])}{'+' if row.get('bse_rows', 0) else ''}  {'BULLISH' if bullish else 'BEARISH'}  {row['setup_names']}: "
-        f"{verb} {fmt_inr(row['entry_stop'])}, stop loss {fmt_inr(row['stop_loss'])}, "
-        f"T1 {fmt_inr(row['t1'])}, T2 {fmt_inr(row['t2'])}, T3 {fmt_inr(row['t3'])} ({row['t3_basis']}). "
-        f"{_valid_for(int(row['orders_left']))}{qty}"
-    )
 
 
 def _hidden_line(hidden: dict[str, int], min_edge: float | None) -> str | None:
@@ -297,6 +282,11 @@ def render_skipped(rows: list[dict], limit: int = 30, csv_path=None) -> str:
 
 
 def _disabled_text(disabled: list[str], source: str | None) -> str:
+    default_off = [s for s in disabled if s == "smc_ob_short"]
+    if default_off:
+        rest = [s for s in disabled if s not in default_off]
+        text = "SMC OB sell (off by default; --shorts --all-setups shows it)"
+        return (_disabled_text(rest, source) + ", " + text) if rest else text
     if source == "config":
         if not disabled:
             return "none (validation overridden in config.toml)"
@@ -320,6 +310,8 @@ def render(
     show_all: bool = False,
     details: bool = False,
     min_total: int = 0,
+    sides: tuple[str, ...] = ("BUY", "SELL"),
+    fo: set[str] | None = None,
 ) -> str:
     """The full terminal report for a scan result (see scanner.scan)."""
     attrs = candidates.attrs
@@ -327,6 +319,7 @@ def render(
     with_qty = "qty" in candidates.columns
     skipped = attrs.get("skipped", {})
     target_r = attrs.get("target_r", 2.0)
+    sides_shown = sides
     rows = with_history(candidates)
     sides = {side: rows[rows["side"] == side] if not rows.empty else rows for side in ("BUY", "SELL")}
     stocks = rows.groupby(["symbol", "side"]).ngroups if not rows.empty else 0
@@ -363,7 +356,13 @@ def render(
     any_universe = any_bse = False
     for title, side, code, bullish in (("BULLISH (buy stop)", "BUY", GREEN, True),
                                        ("BEARISH (sell stop)", "SELL", RED, False)):
-        shown_rows, hidden = select_rows(sides[side], min_edge, show_all, min_total)
+        if side not in sides_shown:
+            continue
+        side_rows_ = sides[side]
+        if side == "SELL" and fo is not None and not side_rows_.empty:
+            side_rows_ = side_rows_[side_rows_["symbol"].map(stock).isin(fo)]
+            title = "BEARISH (sell stop, F&O stocks)"
+        shown_rows, hidden = select_rows(side_rows_, min_edge, show_all, min_total)
         count = f"{len(shown_rows)}" + (f", top {top} shown" if len(shown_rows) > top else "")
         out += ["", _paint(f"{title}: {count}", BOLD + code, color)]
         shown = shown_rows.head(top)
@@ -377,8 +376,6 @@ def render(
         note = _hidden_line(hidden, min_edge)
         if note:
             out.append(_paint(note, DIM, color))
-        if details and not shown.empty:
-            out += [""] + [_sentence(row, bullish, with_qty) for _, row in shown.iterrows()]
 
     out += [
         "",

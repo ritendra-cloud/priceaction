@@ -19,6 +19,7 @@ output/paper_journal.csv and tracked forward (see pa_scanner/journal.py).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import logging
 import os
 import sys
@@ -28,7 +29,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import journal
+from pa_scanner import cards, journal
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import DailyStore
@@ -97,14 +98,20 @@ def use_color(args) -> bool:
 
 def cmd_scan(args) -> str:
     """Results to stdout, progress to stderr (so ``scan > today.txt`` keeps only the
-    results); CSVs / HTML only when asked. Returns the results text."""
+    results); CSVs / HTML only when asked. Returns the results text.
+
+    Default: one progress line, then short cards (pa_scanner/cards.py), BUY side only.
+    --verbose shows the four phases and failure lists; --table the wide table."""
     settings = _settings(args)
     if settings.disabled_source == "validation":
         # Watchlist: validation disables every setup, but the scan shows them all for the
         # reader to judge. A disabled_setups list written in config.toml still applies.
         settings.disabled_setups, settings.disabled_source = [], "watchlist"
+    if not (args.shorts and args.all_setups) and "smc_ob_short" not in settings.disabled_setups:
+        # lost 0.24R per trade on TEST, like random shorts (output/rating_research.md)
+        settings.disabled_setups = [*settings.disabled_setups, "smc_ob_short"]
     store = _store(settings)
-    reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out)
+    reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
     args.reporter = reporter                    # main() asks it whether Ctrl+C was reported
     candidates, trades = scan(
         settings, lookback=args.lookback, update=args.provider != "offline",
@@ -120,13 +127,28 @@ def cmd_scan(args) -> str:
         reporter.note(f"Journal: {added['signals']:,} new signals, {added['random']:,} random baseline, "
                       f"{added['duplicates']:,} already recorded ({path})")
         candidates.attrs["journal"] = journal.summary_line(path)
-    sys.stderr.write("\n")
-    text = render(candidates, settings.universe, top=args.top, color=use_color(args),
-                  risk_pct=args.risk_pct if args.capital else None,
-                  max_position_pct=args.max_position_pct, min_edge=args.min_edge,
-                  show_all=args.all, details=args.details, min_total=args.min_total)
-    print(text, flush=True)
+    fo = cards.load_fo_symbols() if args.shorts else None
+    found = cards.counts(candidates, args.shorts, args.min_total, args.min_edge, args.all, fo)
     session = candidates.attrs["session"]
+    day = cards.long_day(dt.date.fromisoformat(session))
+    summary = (f"Scanned {candidates.attrs.get('scanned', 0):,} NSE stocks, data as of {day}, "
+               f"{found['BUY']} buy setup{'s' if found['BUY'] != 1 else ''}"
+               + (f", {found['SELL']} sell setup{'s' if found['SELL'] != 1 else ''}" if "SELL" in found else ""))
+    reporter.finish(summary)
+    color = use_color(args)
+    sides = ("BUY", "SELL") if args.shorts else ("BUY",)
+    if args.table:
+        text = render(candidates, settings.universe, top=args.top, color=color,
+                      risk_pct=args.risk_pct if args.capital else None,
+                      max_position_pct=args.max_position_pct, min_edge=args.min_edge,
+                      show_all=args.all, details=args.details, min_total=args.min_total, sides=sides, fo=fo)
+        text += "\n" + cards.FOOTER
+    else:
+        text = cards.render_cards(candidates, top=args.top, color=color, capital=args.capital,
+                                  risk_pct=args.risk_pct, max_position_pct=args.max_position_pct,
+                                  shorts=args.shorts, details=args.details, min_total=args.min_total,
+                                  min_edge=args.min_edge, show_all=args.all, fo=fo)
+    print(text, flush=True)
     if args.show_skipped:
         rows = candidates.attrs.get("skipped_rows", [])
         path = Path(args.out) / f"skipped_{session}.csv"
@@ -249,7 +271,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--provider", choices=PROVIDERS, default="yahoo", help="data refresh (default yahoo)")
     common.add_argument("--target-r", type=float, help="profit target in R (default from settings)")
     common.add_argument("--out", default=str(OUTPUT_ROOT), help="output folder")
-    common.add_argument("-v", "--verbose", action="store_true", help="show progress logging")
+    common.add_argument("-v", "--verbose", action="store_true",
+                        help="scan: the four phases, failed/skipped symbols and progress logging")
     sub = parser.add_subparsers(dest="command")
 
     p = sub.add_parser("scan", parents=[common], help="today's setups in the terminal (default)")
@@ -259,7 +282,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--risk-pct", type=float, default=1.0, help="risk per trade, %% of capital")
     p.add_argument("--max-position-pct", type=float, default=20.0,
                    help="cap one position at this %% of capital (default 20)")
-    p.add_argument("--top", type=int, default=20, help="rows per side (default 20)")
+    p.add_argument("--top", type=int, default=10, help="cards (or table rows) per side (default 10)")
+    p.add_argument("--table", action="store_true", help="the full wide table instead of cards")
+    p.add_argument("--shorts", action="store_true",
+                   help="add SELL setups (F&O stocks only, universe/fo_symbols.csv)")
+    p.add_argument("--all-setups", action="store_true",
+                   help="with --shorts: also the SMC OB sell entry (off by default)")
     p.add_argument("--min-edge", type=float, default=None,
                    help="hide rows with HIST R below this, in R (default: off)")
     p.add_argument("--all", action="store_true", help="show weak and disabled setups too")
@@ -276,13 +304,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "before the NSE listing (signals and stats only)")
     p.add_argument("--show-skipped", action="store_true",
                    help="list skipped stocks by reason; full list in output/skipped_<date>.csv")
-    p.add_argument("--details", action="store_true", help="one sentence per stock under each table")
+    p.add_argument("--details", action="store_true",
+                   help="all rating tags and stats (FILTERS, N, HIST WIN%%, HIST R, PA/SMC/OB) per card or row")
     p.add_argument("--csv", action="store_true", help="also write candidates/trades/setup_stats CSVs")
     p.add_argument("--html", action="store_true", help="also write the HTML report with charts")
     p.add_argument("--open", action="store_true", help="write the HTML report and open it")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.add_argument("-q", "--quiet", action="store_true",
-                   help="no live progress bars, one summary line per phase")
+                   help="no live progress line, just the summary")
     p.add_argument("--refresh", action="store_true",
                    help="download symbols again even if already up to date")
     p.set_defaults(func=cmd_scan)

@@ -166,7 +166,27 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
   before that record existed count as legacy) and a yellow warning when more
   than 5% of the stored symbols end before the latest session.
 
-### What `scan` prints
+### Default output: cards
+
+`scan` prints a 3-line header (data date, the session the orders are for,
+capital and risk per trade) and one card per stock for the top 10 BUY setups
+by TOTAL rating (`--top N`): entry, stop, targets with % from the entry,
+quantity with cost and loss at the stop, "Why" (the setup and the strongest
+rating reasons in plain English) and "Watch out" (up to two negatives).
+Progress is one line updated in place, replaced by a summary line; the four
+phases and failed-symbol lists appear with `--verbose`.
+
+- `--table`: the full wide table described below instead of cards.
+- `--details`: all rating tags and stats (FILTERS, N, HIST WIN%, HIST R,
+  PA/SMC/OB) under each card or row.
+- `--shorts`: adds SELL setups, F&O stocks only (`universe/fo_symbols.csv`,
+  one `Symbol` column; NSE's list is
+  https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv). Overnight
+  shorts in the cash market are not possible, and short setups lost like
+  random entries in the research. The SMC OB sell entry stays off unless
+  `--shorts --all-setups`.
+
+### The wide table (`--table`)
 
 A header (data date, universe, stocks scanned, setups found, disabled
 setups, filter), then a green **BULLISH (buy stop)** and a red **BEARISH

@@ -166,17 +166,13 @@ def test_disabled_header():
     assert text.count("  none") == 2
 
 
-def test_details_sentences_only_on_request():
-    df = frame([row(), row(symbol="TCS", setup="l2_bear", side="SELL", entry_stop=3989.95, stop_loss=4050.05,
-                           t1=3929.85, t2=3869.75, t3=3700.0, t3_basis="3R", orders_left=3)])
-    plain = render(df, "nifty500", color=False)
-    assert "buy above" not in plain
+def test_no_one_liner_block_in_the_table():
+    df = frame([row(tags="swing BOS up | discount")])
     text = render(df, "nifty500", color=False, details=True)
-    assert ("RELIANCE  BULLISH  High 2 buy: buy above 2,915.05, stop loss 2,860.95, T1 2,969.15, "
-            "T2 3,023.25, T3 3,120.00 (MM leg). Valid for the next session only.") in text
-    assert "TCS  BEARISH  Low 2 sell: sell below 3,989.95" in text and "next 3 sessions" in text
+    assert "buy above" not in text and "Valid for the next" not in text
+    assert "swing BOS up | discount" in text                          # tags under the row
     assert text.rstrip().endswith(FOOTER) and "\033[" not in text
-
+    assert "BEARISH" not in render(df, "x", color=False, sides=("BUY",))
 
 def test_qty_capped_colours_and_top():
     rows = [row(symbol=f"S{i}", qty=68, qty_capped=i == 0) for i in range(5)]
