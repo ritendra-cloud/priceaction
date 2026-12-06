@@ -2,6 +2,7 @@
 
     python -m pa_scanner                          # = scan, prints everything to the terminal
     python -m pa_scanner scan --universe nifty50 --capital 1000000 --csv --html --open
+    python -m pa_scanner zones --universe nifty500    # stocks in the LuxAlgo discount zone
     python -m pa_scanner backtest --universe nifty500
     python -m pa_scanner chart RELIANCE --open
     python -m pa_scanner journal report           # paper journal: update | mark SYMBOL take|skip ["note"] | report
@@ -29,7 +30,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, journal
+from pa_scanner import cards, journal, zones
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import DailyStore
@@ -42,7 +43,7 @@ from pa_scanner.scanner import scan
 from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
-COMMANDS = ("scan", "backtest", "chart", "journal")
+COMMANDS = ("scan", "zones", "backtest", "chart", "journal")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
@@ -96,20 +97,24 @@ def use_color(args) -> bool:
     return not args.no_color and "NO_COLOR" not in os.environ and sys.stdout.isatty()
 
 
+def _watchlist(settings: Settings, smc_ob_short: bool = False) -> Settings:
+    if settings.disabled_source == "validation":
+        # Watchlist: validation disables every setup, but the scan shows them all for the
+        # reader to judge. A disabled_setups list written in config.toml still applies.
+        settings.disabled_setups, settings.disabled_source = [], "watchlist"
+    if not smc_ob_short and "smc_ob_short" not in settings.disabled_setups:
+        # lost 0.24R per trade on TEST, like random shorts (output/rating_research.md)
+        settings.disabled_setups = [*settings.disabled_setups, "smc_ob_short"]
+    return settings
+
+
 def cmd_scan(args) -> str:
     """Results to stdout, progress to stderr (so ``scan > today.txt`` keeps only the
     results); CSVs / HTML only when asked. Returns the results text.
 
     Default: one progress line, then short cards (pa_scanner/cards.py), BUY side only.
     --verbose shows the four phases and failure lists; --table the wide table."""
-    settings = _settings(args)
-    if settings.disabled_source == "validation":
-        # Watchlist: validation disables every setup, but the scan shows them all for the
-        # reader to judge. A disabled_setups list written in config.toml still applies.
-        settings.disabled_setups, settings.disabled_source = [], "watchlist"
-    if not (args.shorts and args.all_setups) and "smc_ob_short" not in settings.disabled_setups:
-        # lost 0.24R per trade on TEST, like random shorts (output/rating_research.md)
-        settings.disabled_setups = [*settings.disabled_setups, "smc_ob_short"]
+    settings = _watchlist(_settings(args), smc_ob_short=args.shorts and args.all_setups)
     store = _store(settings)
     reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
     args.reporter = reporter                    # main() asks it whether Ctrl+C was reported
@@ -163,6 +168,37 @@ def cmd_scan(args) -> str:
         print(f"HTML: {report}", file=sys.stderr)
         if args.open:
             _open(report)
+    return text
+
+
+# ---- zones -------------------------------------------------------------------------------------
+
+def cmd_zones(args) -> str:
+    """Stocks in the LuxAlgo discount / premium zone (pa_scanner/zones.py). Same data update,
+    filters and progress line as scan; nothing goes to the paper journal."""
+    settings = _watchlist(_settings(args))
+    reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
+    args.reporter = reporter
+    rows, candidates = zones.collect(
+        settings, swing_size=args.swing_size, update=args.provider != "offline", store=_store(settings),
+        patch_nse=args.provider == "nse", include_disabled=False, reporter=reporter, refresh=args.refresh)
+    session = dt.date.fromisoformat(candidates.attrs["session"])
+    scanned = candidates.attrs.get("scanned", 0)
+    a, b = zones.select(rows, args.zone)
+    reporter.finish(f"Scanned {scanned:,} NSE stocks, data as of {cards.long_day(session)}, "
+                    f"{len(a) + len(b)} in the {args.zone} zone")
+    text = zones.render(rows, session, settings.universe, scanned, zone=args.zone, top=args.top,
+                        falling=args.falling, details=args.details, color=use_color(args))
+    print(text, flush=True)
+    if args.csv:
+        path = Path(args.out) / f"zones_{session.isoformat()}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        out = rows.sort_values("pos", kind="stable") if not rows.empty else rows
+        if not out.empty:
+            out = out.assign(group=[("A" if zones.turning(r, args.zone.startswith("discount")) else "B")
+                                    for _, r in out.iterrows()])
+        out.to_csv(path, index=False, float_format="%.4f")
+        print(f"CSV : {path}", file=sys.stderr)
     return text
 
 
@@ -316,6 +352,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help="download symbols again even if already up to date")
     p.set_defaults(func=cmd_scan)
 
+    p = sub.add_parser("zones", parents=[common], help="stocks in the LuxAlgo discount / premium zone")
+    p.add_argument("--universe", choices=UNIVERSES)
+    p.add_argument("--zone", choices=zones.CHOICES, default="discount",
+                   help="discount (default: Discount + Lower half), discount-band (pos <= 5%%), "
+                        "premium, premium-band")
+    p.add_argument("--swing-size", type=int, default=50, help="LuxAlgo swing length (default 50)")
+    p.add_argument("--top", type=int, default=25, help="rows per section (default 25)")
+    p.add_argument("--falling", action="store_true",
+                   help="also list group B (in the zone, structure still against the turn)")
+    p.add_argument("--details", action="store_true", help="a plain-English line under each row")
+    p.add_argument("--csv", action="store_true", help="write output/zones_<date>.csv (all stocks, all columns)")
+    p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
+    p.add_argument("--min-price", type=float, help="skip stocks below this close, rupees (default 50)")
+    p.add_argument("--min-turnover-cr", type=float,
+                   help="skip stocks below this 20-day average close x volume, crore (default 5)")
+    p.add_argument("--min-bars", type=_min_bars, help="history needed, bars (default 250, at least 60)")
+    p.add_argument("-q", "--quiet", action="store_true", help="no live progress line, just the summary")
+    p.add_argument("--refresh", action="store_true", help="download symbols again even if already up to date")
+    p.set_defaults(func=cmd_zones)
+
     p = sub.add_parser("backtest", parents=[common], help="all-history backtest per setup")
     p.add_argument("--universe", choices=UNIVERSES)
     p.add_argument("--max-hold", type=int)
@@ -345,7 +401,7 @@ def main(argv: list[str] | None = None):
         argv.insert(0, "scan")
     args = build_parser().parse_args(argv)
     # scan keeps the terminal clean (warnings only); backtest/chart show progress
-    quiet = args.command == "scan" and not args.verbose
+    quiet = args.command in ("scan", "zones") and not args.verbose
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:

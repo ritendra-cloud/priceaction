@@ -60,6 +60,22 @@ daily averages. It says "Too early" until there are ~100 closed trades over
 ~3 months. The scan header shows one line, e.g.
 `Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)`.
 
+## Discount zones (`zones`)
+
+    python -m pa_scanner zones --universe nifty500             # Discount + Lower half, deepest first
+    python -m pa_scanner zones --zone discount-band --details  # only pos <= 5%, with a plain-English line
+    python -m pa_scanner zones --zone premium --falling --csv  # mirror; also list group B; output/zones_<date>.csv
+
+Lists stocks by where the last close sits in the LuxAlgo swing range (trailing
+bottom to top, swing size 50, `--swing-size` to change): pos% <= 5 Discount,
+< 47.5 Lower half, 47.5-52.5 Equilibrium, < 95 Upper half, >= 95 Premium.
+Group A "turning up" = swing or internal bias bullish, or a CHoCH up in the last
+10 bars; group B "still falling" is only counted unless `--falling`. Each row
+shows distance to the range bottom and to equilibrium, the last structure event,
+the nearest unmitigated bullish OB (LuxAlgo or wugamlo) and any buy setup `scan`
+finds today with its rating. Same data update and filters as `scan`; writes
+nothing to the paper journal. Discount is not a buy signal.
+
 ## Install
 
 Python 3.11 or newer.

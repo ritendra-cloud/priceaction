@@ -16,6 +16,7 @@ Command line: ``python -m pa_scanner scan`` (see pa_scanner/cli.py).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import time
@@ -238,6 +239,8 @@ def scan(
     reporter: Reporter | None = None,
     refresh: bool = False,
     bse_backfill: bool = False,
+    on_stock=None,
+    backtest: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -251,6 +254,9 @@ def scan(
     ``bse_rows``.
     ``reporter`` (pa_scanner.progress.Reporter) shows the four phases on stderr;
     the default prints nothing. ``refresh`` downloads even up-to-date symbols again.
+    ``on_stock(symbol, prepared, features)`` is called for every eligible stock
+    (features = ratings.stock_features); ``backtest=False`` skips phase 4 (no
+    HIST stats, ``trades`` comes back empty).
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -355,6 +361,8 @@ def scan(
                     for row in rows:
                         row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
                     candidate_rows += rows
+                    if on_stock is not None:
+                        on_stock(symbol, prepared, features)
             except FileNotFoundError:
                 skipped["no_data"] = skipped.get("no_data", 0) + 1
                 skipped_rows.append(dict(symbol=symbol, reason="no_data", value=None, detail="no stored file"))
@@ -369,8 +377,11 @@ def scan(
 
     # [4/4] backtest every past signal of the scanned symbols for WIN% / EDGE
     trades_list: list[pd.DataFrame] = []
-    report.phase(4, "Backtest stats")
-    with report.bar(len(found), "Backtest") as bar:
+    if not backtest:
+        found = {}
+    else:
+        report.phase(4, "Backtest stats")
+    with (report.bar(len(found), "Backtest") if backtest else contextlib.nullcontext()) as bar:
         for symbol, signals in found.items():
             status = "ok"
             try:
@@ -483,7 +494,8 @@ def _rank(rows: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
             stock_trades="size", stock_win_rate=lambda r: (r > 0).mean(), stock_avg_r="mean",
         )
     else:
-        per_stock = pd.DataFrame(columns=["stock_trades", "stock_win_rate", "stock_avg_r"])
+        per_stock = pd.DataFrame(columns=["stock_trades", "stock_win_rate", "stock_avg_r"], dtype=float,
+                                 index=pd.MultiIndex.from_arrays([[], []], names=["symbol", "setup"]))
 
     out = rows.join(per_stock, on=["symbol", "setup"])
     out["stock_trades"] = out["stock_trades"].fillna(0).astype(int)
