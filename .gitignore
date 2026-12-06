@@ -10,3 +10,6 @@ output/*
 !output/edge_research.md
 !output/rating_research.md
 config.toml
+
+# macOS Finder metadata
+.DS_Store
