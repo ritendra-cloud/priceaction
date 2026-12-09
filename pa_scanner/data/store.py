@@ -9,6 +9,18 @@ Files (Yahoo column names, split/dividend adjusted, auto_adjust=True):
                                   nse_eod), last_downloaded_at (IST),
                                   last_bar_date, rows_added. Files without an
                                   entry predate it and count as "legacy".
+                                  "redownload": the NSE previous close did not
+                                  match the stored close (corporate action): the
+                                  next update downloads the file in full.
+
+Completeness (``update``): every symbol must end with a bar for the latest
+completed session. Yahoo is asked first (end = session + 1 day: yf.download's
+end is exclusive); symbols whose download failed on a network / rate-limit
+error get a second pass one by one (waits 1, 2, 4 s, at most 3 tries); every
+symbol still without the session bar is filled from that day's NSE bhavcopy
+(one file for all stocks) when its stored file ends on the previous session
+and NSE's previous close matches the stored close within 2%. What is still
+missing after that is listed in the summary ("missing"), never dropped silently.
 
 ``load`` returns the OHLC contract from ohlc.py (lower-case float columns,
 "date" index, completed sessions only), starting at the latest PRICE BREAK.
@@ -53,6 +65,10 @@ from pa_scanner.data.yahoo import DEFAULT_START, BatchChunk, YahooDownloader
 LOGGER = logging.getLogger(__name__)
 
 REFETCH_ROWS = 5            # re-download the last 5 stored days to pick up corrections
+RETRY_WAITS = (1.0, 2.0, 4.0)   # one-by-one second pass: wait before each of at most 3 tries
+RETRY_GIVE_UP = 5           # stop that pass after this many symbols in a row failed transiently
+NSE_PREVCLOSE_TOLERANCE = 0.02  # bhavcopy PREVCLOSE vs stored close; more = corporate action
+REDOWNLOAD = "redownload"   # meta key: download this ticker in full next time
 BREAK_THRESHOLD = 0.02      # stored vs fresh close differs by >2% => new split/bonus
 PATCH_FILE = "nse_eod_patches.json"
 META_FILE = "data_store_meta.json"
@@ -101,19 +117,22 @@ def after_break(frame: pd.DataFrame) -> pd.DataFrame:
 @dataclass
 class UpdatePlan:
     """Result of DailyStore.plan: which tickers are cached, incremental, full
-    (no file) or backfill (file starts too late: re-download from history_start)."""
+    (no file), backfill (file starts too late: re-download from history_start)
+    or redownload (flagged by the NSE fill: corporate action suspected)."""
     session: dt.date
     tickers: list[str]
     cached: list[str] = field(default_factory=list)
     full: list[str] = field(default_factory=list)
     backfill: list[str] = field(default_factory=list)
+    redownload: list[str] = field(default_factory=list)
     incremental: dict[dt.date, list[str]] = field(default_factory=lambda: defaultdict(list))
     stored: dict[str, pd.DataFrame] = field(default_factory=dict)
 
     @property
     def todo(self) -> int:
         """Tickers to download."""
-        return len(self.full) + len(self.backfill) + sum(len(group) for group in self.incremental.values())
+        return (len(self.full) + len(self.backfill) + len(self.redownload)
+                + sum(len(group) for group in self.incremental.values()))
 
 
 class _NoProgress:
@@ -172,6 +191,7 @@ class DailyStore:
         self.chunk_size = chunk_size
         self._valid: tuple[frozenset, pd.Timestamp | None] | None = None
         self.clean_reports: dict[str, dict[str, int]] = {}     # last clean per ticker
+        self.nse_status: str | None = None     # one line when the NSE bhavcopy was not available
 
     # ---- paths and reading ---------------------------------------------------
 
@@ -400,6 +420,9 @@ class DailyStore:
             if not self.is_complete_start(ticker, old.index.min().date(), listing_dates.get(ticker), meta):
                 plan.backfill.append(ticker)
                 continue
+            if meta.get(ticker, {}).get(REDOWNLOAD):
+                plan.redownload.append(ticker)
+                continue
             if not refresh and old.index.max().date() >= session and ticker not in patches:
                 plan.cached.append(ticker)
                 continue
@@ -407,116 +430,243 @@ class DailyStore:
             plan.incremental[old.index[-min(REFETCH_ROWS, len(old))].date()].append(ticker)
         return plan
 
-    def _chunks(self, tickers: list[str], start) -> Iterable[BatchChunk]:
+    def _chunks(self, tickers: list[str], start, end=None) -> Iterable[BatchChunk]:
         """Downloader chunks; a downloader without iter_batches gives one chunk."""
         if hasattr(self.downloader, "iter_batches"):
-            yield from self.downloader.iter_batches(tickers, start=start, chunk_size=self.chunk_size)
+            yield from self.downloader.iter_batches(tickers, start=start, end=end, chunk_size=self.chunk_size)
             return
-        results = self.downloader.download_batch(tickers, start=start, chunk_size=self.chunk_size)
+        results = self.downloader.download_batch(tickers, start=start, end=end, chunk_size=self.chunk_size)
         yield BatchChunk(tickers=list(tickers), results=results,
                          reasons={t: "No Yahoo data" for t in tickers if t not in results})
 
+    def _merge_save(self, ticker: str, old: pd.DataFrame, fresh: pd.DataFrame,
+                    patches: dict, meta: dict) -> pd.DataFrame | None:
+        """Merge fresh Yahoo rows into the stored ones (fresh wins) and save. None, without
+        saving, if a stored close moved more than 2% (Yahoo re-adjusted: download in full).
+        NSE-patched dates are left out of that check; the ones Yahoo now covers lose their mark."""
+        patched = {pd.Timestamp(d) for d in patches.get(ticker, [])}
+        overlap = old.index.intersection(fresh.index).difference(pd.DatetimeIndex(sorted(patched)))
+        if len(overlap):
+            change = (fresh.loc[overlap, "Close"] / old.loc[overlap, "Close"] - 1).abs().max()
+            if change > BREAK_THRESHOLD:
+                LOGGER.info("%s: close moved %.1f%% on stored dates; re-downloading in full",
+                            ticker, change * 100)
+                return None
+        merged = pd.concat([old.loc[~old.index.isin(fresh.index)], fresh]).sort_index()
+        merged, _ = validate(merged)
+        merged = self._save(ticker, merged)
+        if ticker in patches:
+            covered = {d.date().isoformat() for d in fresh.index}
+            patches[ticker] = [d for d in patches[ticker] if d not in covered]
+        # rows from the bhavcopy still in the file: the source stays nse_eod
+        self._record(meta, ticker, "nse_eod" if patches.get(ticker) else "yahoo", merged, len(merged) - len(old))
+        return merged
+
+    def _save_full(self, ticker: str, fresh: pd.DataFrame, patches: dict, meta: dict) -> pd.DataFrame:
+        fresh = self._save(ticker, fresh)
+        self._record(meta, ticker, "yahoo", fresh, len(fresh), full_from=self.history_start)
+        patches.pop(ticker, None)
+        return fresh
+
     def update(self, symbols: Iterable[str], progress=None, refresh: bool = False,
                plan: "UpdatePlan | None" = None,
-               listing_dates: dict[str, dt.date] | None = None) -> dict:
+               listing_dates: dict[str, dt.date] | None = None, nse_fill: bool = True) -> dict:
         """Bring each symbol's file up to the latest completed session.
 
-        Existing files: download from the 5th-last stored date onward and
-        merge (fresh Yahoo rows win). If any overlapping close moved by more
-        than 2%, Yahoo has re-adjusted the history (split/bonus): the file is
-        replaced by a full download. Missing files: full download from
-        ``history_start``. Files already at the latest completed session are
-        "cached" and not downloaded at all (``refresh=True`` re-fetches them).
+        1. Yahoo, in chunks, asking for the session's bar explicitly
+           (end = session + 1 day). Existing files: download from the
+           5th-last stored date onward and merge (fresh Yahoo rows win; NSE
+           rows are replaced). If any overlapping close moved by more than 2%,
+           Yahoo has re-adjusted the history (split/bonus): the file is
+           replaced by a full download. Missing files: full download from
+           ``history_start``. Files already at the latest completed session
+           are "cached" and not downloaded (``refresh=True`` re-fetches them).
+        2. Symbols whose download failed on a network / rate-limit error: one
+           by one, waiting 1, 2, 4 s before each of at most 3 tries. (Symbols
+           Yahoo answered WITHOUT the session bar are not retried: it has not
+           published that bar, and asking again gives the same answer.)
+        3. ``nse_fill``: every symbol still without the session bar is filled
+           from the NSE bhavcopy where safe (see fill_from_nse_eod).
 
         ``progress.advance(n, status)`` (see pa_scanner.progress) hears about
-        every symbol once: cached, ok, skipped (fresh unavailable marker) or
-        failed. Each chunk is saved as soon as it arrives, so an interrupted
-        update keeps what it already downloaded.
+        every symbol once: cached, ok / backfilled (has the session bar from
+        Yahoo), nse (filled from the bhavcopy), missing (no session bar: Yahoo
+        has not published it), failed (download failed) or skipped (fresh
+        unavailable marker). Each chunk is saved as soon as it arrives, so an
+        interrupted update keeps what it already downloaded.
         """
         started = time.monotonic()
         plan = plan or self.plan(symbols, refresh=refresh, listing_dates=listing_dates)
         session = plan.session
+        end = session + dt.timedelta(days=1)            # yf.download's end is exclusive
         patches = self._load_patches()
         meta = self.load_meta()
         progress = progress or _NoProgress()
+        self.nse_status = None
         LOGGER.info(
             "Update to %s: %d symbols, %d already up to date, %d incremental, %d full",
             session, len(plan.tickers), len(plan.cached), plan.todo - len(plan.full), len(plan.full),
         )
         progress.advance(len(plan.cached), "cached")
 
-        updated: list[str] = []
+        updated: list[str] = []          # incremental saves (with or without the session bar)
         rebuilt: list[str] = []
         downloaded_full: list[str] = []
         backfilled: list[str] = []
-        failed: dict[str, str] = {}
+        current: list[str] = []          # have the session bar from Yahoo, downloaded this run
+        filled_nse: list[str] = []       # have it from the NSE bhavcopy
+        behind: dict[str, str] = {}      # Yahoo answered without the session bar
+        failed: dict[str, str] = {}      # no usable Yahoo rows
+        transient: dict[str, str] = {}   # failed on a network / rate-limit error: retry
         skipped: dict[str, str] = {}
+        retried = {"tried": 0, "recovered": 0, "gave_up": 0}
+        nse_result: dict[str, list[str]] = {}
+        missing: dict[str, str] = {}
+        day = session.isoformat()
+        whole_set = set(plan.full) | set(plan.backfill) | set(plan.redownload)
+        backfill = set(plan.backfill)
 
-        def fresh_rows(ticker: str, part: BatchChunk):
-            if ticker not in part.results:
-                failed[ticker] = part.reasons.get(ticker, "No Yahoo data")
+        def resolve(ticker: str, frame: pd.DataFrame, ok_status: str = "ok") -> None:
+            """Count a saved file: current (Yahoo), current from an earlier NSE patch, or behind."""
+            if frame.index.max().date() >= session:
+                if day in patches.get(ticker, []):
+                    filled_nse.append(ticker)
+                    progress.advance(1, "nse")
+                else:
+                    current.append(ticker)
+                    progress.advance(1, ok_status)
+            else:
+                behind[ticker] = f"Yahoo has no bar for {day} yet (last bar {frame.index.max().date()})"
+
+        def fresh_rows(ticker: str, frame: pd.DataFrame | None, reason: str = "No Yahoo data"):
+            if frame is None:
+                failed[ticker] = reason
                 return None
-            fresh, _ = validate(part.results[ticker])
+            fresh, _ = validate(frame)
             fresh = self._completed(fresh, session) if fresh is not None else None
             if fresh is None or fresh.empty:
                 failed[ticker] = f"no valid rows up to {session}"
+                transient.pop(ticker, None)
                 return None
+            failed.pop(ticker, None)
+            transient.pop(ticker, None)
             return fresh
 
-        def skip(part: BatchChunk) -> None:
+        def take(part: BatchChunk) -> None:
             skipped.update(part.skipped)
-            progress.advance(len(part.skipped), "skipped")
+            transient.update(part.transient)
 
         interrupted = False
         try:
             for start, group in sorted(plan.incremental.items()):
-                for part in self._chunks(group, start):
-                    skip(part)
+                for part in self._chunks(group, start, end):
+                    take(part)
                     for ticker in part.tickers:
-                        fresh = fresh_rows(ticker, part)
+                        fresh = fresh_rows(ticker, part.results.get(ticker),
+                                           part.reasons.get(ticker, "No Yahoo data"))
                         if fresh is None:
-                            progress.advance(1, "failed")
                             continue
                         old = plan.stored.pop(ticker)
-                        patched = {pd.Timestamp(d) for d in patches.get(ticker, [])}
-                        overlap = old.index.intersection(fresh.index).difference(
-                            pd.DatetimeIndex(sorted(patched)))
-                        if len(overlap):
-                            change = (fresh.loc[overlap, "Close"] / old.loc[overlap, "Close"] - 1).abs().max()
-                            if change > BREAK_THRESHOLD:
-                                LOGGER.info("%s: close moved %.1f%% on stored dates; re-downloading in full",
-                                            ticker, change * 100)
-                                rebuilt.append(ticker)          # counted when the full download ends
-                                continue
-                        merged = pd.concat([old.loc[~old.index.isin(fresh.index)], fresh]).sort_index()
-                        merged, _ = validate(merged)
-                        merged = self._save(ticker, merged)
-                        self._record(meta, ticker, "yahoo", merged, len(merged) - len(old))
-                        if ticker in patches:
-                            covered = {d.date().isoformat() for d in fresh.index}
-                            patches[ticker] = [d for d in patches[ticker] if d not in covered]
+                        merged = self._merge_save(ticker, old, fresh, patches, meta)
+                        if merged is None:
+                            rebuilt.append(ticker)          # counted when the full download ends
+                            continue
                         updated.append(ticker)
-                        progress.advance(1, "ok")
+                        resolve(ticker, merged)
 
             if rebuilt:
                 LOGGER.info("Re-downloading %d symbols after adjustment breaks", len(rebuilt))
-            whole = plan.full + plan.backfill + rebuilt
-            backfill = set(plan.backfill)
+            whole = plan.full + plan.backfill + plan.redownload + rebuilt
+            whole_set |= set(rebuilt)
             if whole:
-                for part in self._chunks(whole, self.history_start):
-                    skip(part)
+                for part in self._chunks(whole, self.history_start, end):
+                    take(part)
                     for ticker in part.tickers:
-                        fresh = fresh_rows(ticker, part)
+                        fresh = fresh_rows(ticker, part.results.get(ticker),
+                                           part.reasons.get(ticker, "No Yahoo data"))
                         if fresh is None:
-                            progress.advance(1, "failed")
                             continue
-                        fresh = self._save(ticker, fresh)
-                        self._record(meta, ticker, "yahoo", fresh, len(fresh), full_from=self.history_start)
-                        patches.pop(ticker, None)
+                        fresh = self._save_full(ticker, fresh, patches, meta)
                         downloaded_full.append(ticker)
                         if ticker in backfill:
                             backfilled.append(ticker)
-                        progress.advance(1, "backfilled" if ticker in backfill else "ok")
+                        resolve(ticker, fresh, "backfilled" if ticker in backfill else "ok")
+
+            # 2. second pass, one by one, for network / rate-limit failures
+            retry = [t for t in failed if t in transient]
+            if retry and hasattr(self.downloader, "fetch"):
+                LOGGER.info("Retrying %d symbols one by one after network / rate-limit errors", len(retry))
+                streak = 0
+                for ticker in retry:
+                    if streak >= RETRY_GIVE_UP:
+                        retried["gave_up"] += 1
+                        failed[ticker] += " (not retried: Yahoo kept failing)"
+                        continue
+                    retried["tried"] += 1
+                    old = None if ticker in whole_set else self._read_raw(ticker)
+                    start = self.history_start if old is None else old.index[-min(REFETCH_ROWS, len(old))].date()
+                    frame, reason, is_transient = None, failed[ticker], True
+                    for wait in RETRY_WAITS:
+                        time.sleep(wait)
+                        frame, reason, is_transient = self.downloader.fetch(ticker, start, end)
+                        if frame is not None or not is_transient:
+                            break
+                    if frame is None:
+                        failed[ticker] = reason
+                        if not is_transient:
+                            transient.pop(ticker, None)
+                            mark = getattr(self.downloader, "_mark_unavailable", None)
+                            if mark is not None:
+                                mark(ticker, reason)        # Yahoo answered: no data at all
+                        streak = streak + 1 if is_transient else 0
+                        continue
+                    streak = 0
+                    fresh = fresh_rows(ticker, frame)
+                    if fresh is None:
+                        continue
+                    retried["recovered"] += 1
+                    if old is None:
+                        saved = self._save_full(ticker, fresh, patches, meta)
+                        downloaded_full.append(ticker)
+                        if ticker in backfill:
+                            backfilled.append(ticker)
+                    else:
+                        saved = self._merge_save(ticker, old, fresh, patches, meta)
+                        if saved is None:                   # re-adjusted: full download next run
+                            meta.setdefault(ticker, {})[REDOWNLOAD] = {
+                                "reason": "Yahoo re-adjusted the history", "flagged_on": day}
+                            failed[ticker] = "Yahoo re-adjusted the history: full download next run"
+                            continue
+                        updated.append(ticker)
+                    resolve(ticker, saved, "backfilled" if ticker in backfill else "ok")
+
+            # 3. NSE bhavcopy for every symbol still without the session bar
+            have = set(plan.cached) | set(current) | set(filled_nse)
+            unresolved = [t for t in plan.tickers if t not in have]
+            if nse_fill and unresolved:
+                nse_result = self.fill_from_nse_eod(unresolved, session, meta, patches)
+                filled = set(nse_result.get("patched", []))
+            else:
+                filled = set()
+            why_not = {}
+            for key, text in (("prevclose_mismatch", "NSE previous close differs >2% from the stored close "
+                                                     "(corporate action?): full Yahoo download next run"),
+                              ("not_in_bhavcopy", "not in the NSE bhavcopy (suspended?)"),
+                              ("gap", "stored file ends before the previous session"),
+                              ("no_prev_close", "NSE row has no previous close to check")):
+                for ticker in nse_result.get(key, []):
+                    why_not[ticker] = text
+            for ticker in unresolved:
+                if ticker in filled:
+                    filled_nse.append(ticker)
+                    progress.advance(1, "nse")
+                    continue
+                reason = skipped.get(ticker) or failed.get(ticker) or behind.get(ticker) or "no bar"
+                if ticker in why_not:
+                    reason += f"; {why_not[ticker]}"
+                missing[ticker] = reason
+                progress.advance(1, "skipped" if ticker in skipped else "failed" if ticker in failed
+                                 else "missing")
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -533,6 +683,13 @@ class DailyStore:
                 "full_downloads": len([t for t in downloaded_full if t in plan.full]),
                 "rebuilt_after_break": rebuilt,
                 "backfilled": backfilled,
+                "redownloaded": [t for t in downloaded_full if t in set(plan.redownload)],
+                "current": sorted(current),
+                "filled_nse": sorted(filled_nse),
+                "missing": dict(sorted(missing.items())),
+                "retried": retried,
+                "nse_status": self.nse_status,
+                "nse_flagged": sorted(nse_result.get("prevclose_mismatch", [])),
                 "failed": sorted(failed),
                 "failed_reasons": dict(sorted(failed.items())),
                 "skipped": dict(sorted(skipped.items())),
@@ -540,9 +697,10 @@ class DailyStore:
                 "seconds": round(elapsed, 1),
             }
             LOGGER.info(
-                "Done in %.1fs: %d updated, %d full, %d rebuilt, %d up to date, %d failed, %d skipped",
-                elapsed, summary["updated"], summary["full_downloads"], len(rebuilt),
-                summary["up_to_date"], len(failed), len(skipped),
+                "Done in %.1fs for %s: %d updated from Yahoo, %d filled from NSE, %d still missing "
+                "(%d up to date before, %d full, %d rebuilt, %d failed, %d skipped, %d retried one by one)",
+                elapsed, session, len(current), len(filled_nse), len(missing), len(plan.cached),
+                summary["full_downloads"], len(rebuilt), len(failed), len(skipped), retried["tried"],
             )
         return summary
 
@@ -590,39 +748,81 @@ class DailyStore:
     @property
     def nse_provider(self):
         if self._nse_provider is None:
-            from pa_scanner.data.nse_eod import NSEOfficialEODProvider
-
-            self._nse_provider = NSEOfficialEODProvider()
+            self._nse_provider = self._make_nse_provider()
         return self._nse_provider
 
-    def patch_latest_from_nse_eod(self, symbols: Iterable[str]) -> dict:
-        """Append the latest completed session from the NSE bhavcopy where Yahoo lacks it.
+    @staticmethod
+    def _make_nse_provider():
+        from pa_scanner.data.nse_eod import NSEOfficialEODProvider
 
-        Only when the stored file ends exactly one session earlier (no gaps
-        are bridged). Patched dates go to nse_eod_patches.json so the next
-        ``update`` replaces them with Yahoo's adjusted rows. Indices are not
-        in the bhavcopy and are skipped.
+        return NSEOfficialEODProvider()
+
+    def fill_from_nse_eod(self, tickers: Iterable[str], session: dt.date, meta: dict,
+                          patches: dict) -> dict[str, list[str]]:
+        """Append ``session``'s row from the NSE bhavcopy to stored files that lack it.
+
+        Only when the file ends exactly one session earlier (no gaps are bridged), and
+        only when the bhavcopy's previous close (raw) matches the stored close of
+        that session (adjusted) within 2%: a larger difference means a corporate
+        action the stored history does not reflect yet, so the row is NOT added and
+        the ticker is flagged (meta "redownload") for a full Yahoo download next run.
+        Patched dates go to nse_eod_patches.json; the next Yahoo update replaces them.
+        Indices and .BO tickers are not in the bhavcopy and are skipped. ``meta`` and
+        ``patches`` are updated in place (the caller saves them). If the bhavcopy is
+        not available, ``self.nse_status`` says why in one line.
+        Returns {"patched", "already_current", "gap", "skipped", "not_in_bhavcopy",
+        "prevclose_mismatch", "no_prev_close", "bhavcopy_unavailable": [tickers]} (non-empty keys).
         """
-        session = latest_completed_session(self.clock())
         previous = previous_nse_session(session)
-        patches = self._load_patches()
-        meta = self.load_meta()
         result: dict[str, list[str]] = defaultdict(list)
-        for ticker in dict.fromkeys(self.ticker(s) for s in symbols):
-            old = self._read_raw(ticker)
-            if ticker.startswith("^") or not ticker.endswith(".NS") or old is None:
+        todo: list[tuple[str, pd.DataFrame]] = []
+        for ticker in dict.fromkeys(self.ticker(t) for t in tickers):
+            old = None if ticker.startswith("^") or not ticker.endswith(".NS") else self._read_raw(ticker)
+            if old is None:
                 result["skipped"].append(ticker)
                 continue
             last = old.index.max().date()
             if last >= session:
                 result["already_current"].append(ticker)
-                continue
-            if last != previous:
+            elif last != previous:
                 result["gap"].append(ticker)
-                continue
-            record = self.nse_provider.get(resolve_symbol_identity(ticker), session)
+            else:
+                todo.append((ticker, old))
+        if not todo:
+            return dict(result)
+        provider = self.nse_provider
+        day = f"{session:%a} {session.day} {session:%b}"
+        loader = getattr(provider, "load_session", None)
+        if loader is not None and not loader(session):
+            if getattr(provider, "not_published", False):
+                self.nse_status = (f"NSE bhavcopy for {day} is not published yet (NSE posts it in the "
+                                   f"evening): {len(todo):,} stock{'s' if len(todo) != 1 else ''} "
+                                   "not filled from it")
+            else:
+                error = " ".join(str(getattr(provider, "last_error", "")).split())[:100]
+                self.nse_status = f"NSE bhavcopy for {day} could not be downloaded ({error})"
+            LOGGER.warning(self.nse_status)
+            result["bhavcopy_unavailable"] = [t for t, _ in todo]
+            return dict(result)
+        for ticker, old in todo:
+            record = provider.get(resolve_symbol_identity(ticker), session)
             if record is None:
                 result["not_in_bhavcopy"].append(ticker)
+                continue
+            stored = float(old["Close"].iloc[-1])
+            prev = float(getattr(record, "prev_close", float("nan")))
+            if not prev > 0 or not stored > 0:
+                result["no_prev_close"].append(ticker)
+                continue
+            diff = prev / stored - 1
+            if abs(diff) > NSE_PREVCLOSE_TOLERANCE:
+                LOGGER.info("%s: NSE previous close %.2f vs stored %.2f (%+.1f%%): not patched, "
+                            "full download next run", ticker, prev, stored, diff * 100)
+                meta.setdefault(ticker, {})[REDOWNLOAD] = {
+                    "reason": f"NSE previous close {prev:g} vs stored close {stored:g} ({diff:+.1%}) "
+                              f"on {previous}: corporate action?",
+                    "flagged_on": session.isoformat()}
+                result["prevclose_mismatch"].append(ticker)
                 continue
             row = pd.DataFrame([record.as_ohlcv_row()], index=pd.DatetimeIndex([pd.Timestamp(session)]))
             merged, _ = validate(pd.concat([old, row]))
@@ -630,14 +830,24 @@ class DailyStore:
             self._record(meta, ticker, "nse_eod", merged, len(merged) - len(old))
             patches.setdefault(ticker, []).append(session.isoformat())
             result["patched"].append(ticker)
+        return dict(result)
+
+    def patch_latest_from_nse_eod(self, symbols: Iterable[str]) -> dict:
+        """fill_from_nse_eod for the latest completed session, on its own (update() already
+        does this for every symbol it could not bring up to date)."""
+        session = latest_completed_session(self.clock())
+        patches = self._load_patches()
+        meta = self.load_meta()
+        self.nse_status = None
+        result = self.fill_from_nse_eod(symbols, session, meta, patches)
         self._save_patches(patches)
-        if result.get("patched"):
+        if result.get("patched") or result.get("prevclose_mismatch"):
             self._save_meta(meta)
         LOGGER.info(
             "NSE EOD patch for %s: %s", session,
             ", ".join(f"{k} {len(v)}" for k, v in result.items()) or "nothing to do",
         )
-        return dict(result)
+        return result
 
 
 def price_break_text(rows: list[dict], universe: str, limit: int = 30) -> str:

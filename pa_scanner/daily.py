@@ -35,7 +35,9 @@ import pandas as pd
 from pa_scanner import PROJECT_ROOT, cards, journal, zones
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session, next_nse_session
-from pa_scanner.terminal import BOLD, GREEN, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, stock
+from pa_scanner.terminal import (
+    BOLD, GREEN, RESET, STALE_WARN_SHARE, YELLOW, completeness_lines, fmt_inr, stock,
+)
 
 WIDTH = 78
 HELP = """\
@@ -221,10 +223,7 @@ def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
            f"{universe}: {fmt_inr(scanned, 0)} stocks scanned  |  capital {fmt_inr(daily['capital'], 0)}, risk "
            f"{daily['risk_pct']:g}% ({fmt_inr(daily['capital'] * daily['risk_pct'] / 100, 0)}) per trade",
            "Setups and zones are not proven to make money: use your judgment."]
-    with_data, stale = attrs.get("with_data") or 0, attrs.get("stale") or 0
-    if with_data and stale / with_data > STALE_WARN_SHARE:
-        out.append(_paint(f"Warning: {fmt_inr(stale, 0)} of {fmt_inr(with_data, 0)} stocks have no bar for "
-                          f"{cards.short_day(session)} (not updated or suspended).", YELLOW, color))
+    out += completeness_lines(attrs, session, color)
 
     # 1. buy setups
     buys = cards.side_rows(c, "BUY")

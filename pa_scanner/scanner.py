@@ -3,7 +3,8 @@
 For every symbol in the universe:
 1. skip it if it has fewer than min_bars bars, a last close below min_price,
    a 20-day average turnover (close x volume) below min_avg_turnover_cr crore,
-   or no bar for the latest completed session (stale or suspended);
+   or no bar for the latest completed session (suspended, or Yahoo and the NSE
+   bhavcopy have not published it yet: listed in the header, never silently);
 2. find its signals and backtest all of them except those on the last bar;
 3. keep as candidates the signals on the last ``lookback`` bars whose entry
    stop has not triggered and has not expired.
@@ -35,7 +36,7 @@ from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.bars import prepare
 from pa_scanner.engine.setups import SETUPS, find_signals
 from pa_scanner.engine.targets import compute_targets
-from pa_scanner.progress import Reporter
+from pa_scanner.progress import DOWNLOAD_NAMES, Reporter
 
 LOGGER = logging.getLogger(__name__)
 
@@ -131,7 +132,9 @@ def skip_check(df: pd.DataFrame, settings: Settings, session,
                     f"history too short: {bars:,} bars since")
         return "too_few_bars", float(bars), f"history {bars:,} bars"
     if df.index[-1].date() < session:
-        return "stale", float((session - df.index[-1].date()).days), f"last bar {df.index[-1].date()}"
+        return ("stale", float((session - df.index[-1].date()).days),
+                f"no bar for {session:%a} {session.day} {session:%b} (suspended or not published yet), "
+                f"last bar {df.index[-1].date()}")
     if df["close"].iloc[-1] < settings.min_price:
         price = float(df["close"].iloc[-1])
         return "low_price", price, f"price {price:,.2f}"
@@ -271,7 +274,8 @@ def scan(
     With ``capital``, candidates get ``qty`` and ``qty_capped`` (see sized).
     ``include_disabled`` also scans the disabled setups, marked in the ``disabled``
     column (the terminal hides them unless asked).
-    ``patch_nse`` fills the latest session from the NSE bhavcopy where Yahoo lacks it.
+    ``patch_nse`` only labels the provider "nse": the update fills the latest session
+    from the NSE bhavcopy where Yahoo lacks it with any provider but offline.
     ``bse_backfill`` prepends BSE bars from before NSE listing for stocks with
     fewer than min_bars NSE bars (see pa_scanner.data.bse); candidates get
     ``bse_rows``.
@@ -301,6 +305,8 @@ def scan(
         listing = {}
     provider = "offline" if not update else ("nse" if patch_nse else "yahoo")
     update_counts: dict[str, int] = {}
+    nse_status: str | None = None
+    nse_flagged: list[str] = []
 
     # [1/4] + [2/4]: bring the store up to date
     if update:
@@ -312,18 +318,25 @@ def scan(
                    + (f", {len(plan.backfill):,} to backfill (history starts too late)" if plan.backfill else "")
                    + (" (--refresh: downloading again)" if refresh else ""))
         report.phase(2, f"Downloading {plan.todo:,} symbols")
-        with report.bar(len(plan.tickers), "Downloading") as bar:
+        # update() itself fills from the NSE bhavcopy what Yahoo lacks (any provider but offline)
+        with report.bar(len(plan.tickers), "Downloading", names=DOWNLOAD_NAMES) as bar:
             summary = store.update(to_update, progress=bar, plan=plan)
         update_counts = {"downloaded": summary["updated"] + summary["full_downloads"]
                          + len([t for t in summary["rebuilt_after_break"] if t not in summary["failed"]]),
                          "cached": summary["cached"], "backfilled": len(summary["backfilled"]),
                          "failed": len(summary["failed"]),
-                         "skipped": len(summary["skipped"])}
-        if patch_nse:
-            patched = store.patch_latest_from_nse_eod(symbols)
-            update_counts["nse_patched"] = len(patched.get("patched", []))
-            report.note(f"NSE bhavcopy: {update_counts['nse_patched']:,} symbols filled for {day}")
-        report.failures(summary["failed_reasons"], summary["skipped"], session.isoformat())
+                         "skipped": len(summary["skipped"]),
+                         "updated": len(summary["current"]),
+                         "nse_patched": len(summary["filled_nse"]),
+                         "missing": len(summary["missing"])}
+        nse_status, nse_flagged = summary["nse_status"], summary["nse_flagged"]
+        report.note(f"Data for {day}: updated {update_counts['updated']:,}, filled from NSE "
+                    f"{update_counts['nse_patched']:,}, still missing {update_counts['missing']:,}"
+                    + (f" ({summary['cached']:,} were already up to date)" if summary["cached"] else ""))
+        if nse_status:
+            report.note(nse_status)
+        report.failures(summary["failed_reasons"], summary["skipped"], session.isoformat(),
+                        missing=summary["missing"])
     else:
         report.start(1, "Checking data store")
         report.end("offline: using the stored history as it is")
@@ -345,6 +358,7 @@ def scan(
     skipped: dict[str, int] = {}
     last_dates: list = []                 # last stored date of every symbol with a file
     skipped_rows: list[dict] = []         # symbol, reason, value, detail (for --show-skipped)
+    no_session_bar: list[str] = []        # symbols whose stored file ends before the session
     total = len(symbols)
     report.phase(3, "Scanning setups")
     with report.bar(total, "Scanning") as bar:
@@ -354,6 +368,8 @@ def scan(
                 df = store.load(symbol)
                 if len(df):
                     last_dates.append(df.index[-1].date())
+                    if df.index[-1].date() < session:
+                        no_session_bar.append(symbol)
                 history_df = bse_frames.get(symbol, df)          # NSE, or BSE + NSE
                 check = skip_check(df, settings, session, bars=len(history_df))
                 if check:
@@ -450,6 +466,9 @@ def scan(
     candidates.attrs["sources"] = store.sources(symbols)
     candidates.attrs["with_data"] = len(last_dates)
     candidates.attrs["stale"] = sum(d < session for d in last_dates)
+    candidates.attrs["stale_symbols"] = sorted(store.ticker(s).removesuffix(".NS") for s in no_session_bar)
+    candidates.attrs["nse_status"] = nse_status
+    candidates.attrs["nse_flagged"] = [t.removesuffix(".NS") for t in nse_flagged]
     candidates.attrs["data_as_of"] = max(last_dates).isoformat() if last_dates else None
     LOGGER.info(
         "Scan for %s done in %.1fs: %d candidates from %d symbols; skipped %s",

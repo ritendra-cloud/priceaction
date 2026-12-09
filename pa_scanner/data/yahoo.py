@@ -6,13 +6,27 @@ data_fetcher.py. Changes from the original: the history window is a ``start``
 date (default 2017-01-01) instead of period="2y", and prices use
 auto_adjust=True (split- and dividend-adjusted, the same basis as
 data/research_history) so all stored history shares one adjustment basis.
+
+``end`` is EXCLUSIVE in yf.download: to get the bar of session D ask for
+end = D + 1 day. Asking with no end during market hours also returns the
+live, unfinished row of today.
+
+Unavailable markers (data/yahoo_unavailable/<ticker>.txt, skipped for 24 h)
+are written only when Yahoo ANSWERED and had no data for the ticker. A
+network error, a rate limit (YFRateLimitError, HTTP 429, "Too Many
+Requests") or a chunk that came back empty as a whole is TRANSIENT: no
+marker, and the caller may retry (BatchChunk.transient). yf.download does not
+raise for one ticker's failure inside a batch, it only logs it; _yf_errors
+collects those log lines per ticker.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import contextlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,17 +43,63 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 DEFAULT_START = "2017-01-01"
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 ADJUSTMENT_BASIS = "YAHOO_AUTO_ADJUST_TRUE"
+NO_DATA = "No Yahoo data"
+# A failure whose text matches this is a network / rate-limit problem, never "no data".
+_TRANSIENT = re.compile(
+    r"rate.?limit|too many requests|\b429\b|time[d ]?out|connection|network|curl|ssl|temporar"
+    r"|\b50[0234]\b|reset by peer|remote end closed|max retries|name resolution|unreachable",
+    re.IGNORECASE,
+)
+
+
+def is_transient(reason: str) -> bool:
+    """True if ``reason`` is a network / rate-limit failure (retry later, no marker)."""
+    return bool(_TRANSIENT.search(str(reason)))
+
+
+@contextlib.contextmanager
+def _yf_errors():
+    """Collect yfinance's per-ticker download errors as {TICKER: message}.
+
+    yf.download logs "['A.NS', 'B.NS']: YFRateLimitError(...)" on the "yfinance"
+    logger instead of raising. The logger is raised to ERROR and detached from the
+    root logger for the call, so nothing is printed.
+    """
+    logger = logging.getLogger("yfinance")
+    found: dict[str, str] = {}
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            match = re.match(r"\s*\[(.*?)\]:\s*(.*)", record.getMessage(), re.S)
+            if match:
+                for ticker in re.findall(r"'([^']+)'", match.group(1)):
+                    found[ticker.upper()] = match.group(2).strip()
+
+    handler = _Collect(level=logging.ERROR)
+    level, propagate = logger.level, logger.propagate
+    logger.addHandler(handler)
+    logger.setLevel(logging.ERROR)
+    logger.propagate = False
+    try:
+        yield found
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        logger.propagate = propagate
 
 
 @dataclass
 class BatchChunk:
     """One yf.download chunk: ``results`` for the tickers that returned data,
-    ``reasons`` for those that did not, ``skipped`` for tickers not asked for
-    because of a fresh unavailable marker (ticker -> reason)."""
+    ``reasons`` for those that did not, ``transient`` for the subset of those that
+    failed on a network / rate-limit error (no marker written, worth a retry),
+    ``skipped`` for tickers not asked for because of a fresh unavailable marker
+    (ticker -> reason)."""
     tickers: list[str]
     results: dict[str, pd.DataFrame] = field(default_factory=dict)
     reasons: dict[str, str] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
+    transient: dict[str, str] = field(default_factory=dict)
 
 
 class YahooDownloader:
@@ -68,7 +128,10 @@ class YahooDownloader:
         marker = self._unavailable_path(symbol)
         return marker.exists() and (time.time() - marker.stat().st_mtime) < self.retry_hours * 3600
 
-    def _mark_unavailable(self, symbol: str, reason: str = "No Yahoo data") -> None:
+    def _mark_unavailable(self, symbol: str, reason: str = NO_DATA) -> None:
+        """Only for "Yahoo answered and has no data"; never for a transient failure."""
+        if is_transient(reason):
+            return
         try:
             self._unavailable_path(symbol).write_text(reason[:500])
         except OSError:
@@ -134,10 +197,29 @@ class YahooDownloader:
         """
         if not self.force and self._recently_unavailable(symbol):
             return None
-        frame = None
-        last_error = "No Yahoo data"
+        cleaned, reason, transient = None, NO_DATA, False
         for attempt in range(2):
-            try:
+            cleaned, reason, transient = self.fetch(symbol, start, end)
+            if cleaned is not None:
+                return cleaned
+            if attempt == 0:
+                time.sleep(0.25)
+        if not transient:
+            self._mark_unavailable(symbol, reason)
+        return None
+
+    def fetch(
+        self,
+        symbol: str,
+        start: str | dt.date = DEFAULT_START,
+        end: str | dt.date | None = None,
+    ) -> tuple[pd.DataFrame | None, str, bool]:
+        """ONE yf.download request for one ticker: (clean frame or None, reason, transient).
+
+        Writes no unavailable marker (clears one on success): the caller decides.
+        """
+        try:
+            with _yf_errors() as errors:
                 frame = yf.download(
                     symbol,
                     start=str(start),
@@ -148,24 +230,21 @@ class YahooDownloader:
                     auto_adjust=True,
                     actions=True,
                 )
-                if frame is not None and not frame.empty:
-                    break
-            except Exception as exc:
-                last_error = str(exc)
-                LOGGER.debug("Failed to fetch yfinance data for %s (attempt %s): %s", symbol, attempt + 1, exc)
-            if attempt == 0:
-                time.sleep(0.25)
+        except Exception as exc:
+            LOGGER.debug("Failed to fetch yfinance data for %s: %s", symbol, exc)
+            return None, f"{type(exc).__name__}: {exc}", True
+        error = errors.get(symbol.upper(), "")
         if frame is None or frame.empty:
-            self._mark_unavailable(symbol, last_error)
-            return None
+            reason = error or NO_DATA
+            return None, reason, is_transient(reason)
         if isinstance(frame.columns, pd.MultiIndex):
             frame.columns = frame.columns.droplevel(1)
         cleaned, reason = self._finish(frame)
         if cleaned is None:
-            self._mark_unavailable(symbol, reason)
-            return None
+            reason = error or reason
+            return None, reason, is_transient(reason)
         self._clear_unavailable(symbol)
-        return cleaned
+        return cleaned, "", False
 
     def _finish(self, frame: pd.DataFrame) -> tuple[pd.DataFrame | None, str]:
         """Single-level Yahoo frame -> clean OHLCV with attrs, or (None, reason)."""
@@ -216,8 +295,10 @@ class YahooDownloader:
         first, in a BatchChunk with no tickers and only ``skipped``.
         Each chunk gets up to ``retries`` attempts; later attempts ask only for
         the tickers still missing and wait backoff_seconds * 2**(attempt-1).
-        Tickers still empty after the last attempt get an unavailable marker
-        and are skipped for ``retry_hours``.
+        A ticker still empty after the last attempt gets an unavailable marker
+        (skipped for ``retry_hours``) only if that attempt's failure was "no
+        data"; a transient failure (exception, rate limit, network, or the whole
+        request empty with no error for the ticker) goes to BatchChunk.transient.
         """
         wanted = list(dict.fromkeys(symbols))
         skipped = {s: self.unavailable_reason(s) for s in wanted
@@ -229,41 +310,56 @@ class YahooDownloader:
             chunk = todo[offset:offset + chunk_size]
             pending = list(chunk)
             results: dict[str, pd.DataFrame] = {}
-            reasons = {ticker: "No Yahoo data" for ticker in chunk}
+            reasons = {ticker: NO_DATA for ticker in chunk}
+            transient: set[str] = set()
             for attempt in range(retries):
                 if not pending:
                     break
                 if attempt:
                     time.sleep(backoff_seconds * 2 ** (attempt - 1))
                 try:
-                    raw = yf.download(
-                        pending,
-                        start=str(start),
-                        end=str(end) if end is not None else None,
-                        interval="1d",
-                        group_by="ticker",
-                        auto_adjust=True,
-                        actions=True,
-                        progress=False,
-                        threads=True,
-                    )
+                    with _yf_errors() as errors:
+                        raw = yf.download(
+                            pending,
+                            start=str(start),
+                            end=str(end) if end is not None else None,
+                            interval="1d",
+                            group_by="ticker",
+                            auto_adjust=True,
+                            actions=True,
+                            progress=False,
+                            threads=True,
+                        )
                 except Exception as exc:
                     LOGGER.debug("Batch download failed (attempt %s): %s", attempt + 1, exc)
                     for ticker in pending:
                         reasons[ticker] = f"{type(exc).__name__}: {exc}"
+                    transient = set(pending)
                     continue
-                for ticker, frame in self._split_batch(raw, pending).items():
-                    cleaned, reason = self._finish(frame)
-                    if cleaned is None:
-                        reasons[ticker] = reason
-                    else:
+                parts = self._split_batch(raw, pending)
+                # Nothing at all for several tickers and no error for them: the request
+                # failed as a whole (throttled), not "these symbols have no data".
+                whole_empty = len(pending) > 1 and not any(
+                    not frame.dropna(how="all").empty for frame in parts.values())
+                transient = set()
+                for ticker in pending:
+                    cleaned, reason = (self._finish(parts[ticker]) if ticker in parts
+                                       else (None, NO_DATA))
+                    if cleaned is not None:
                         results[ticker] = cleaned
                         self._clear_unavailable(ticker)
+                        continue
+                    error = errors.get(ticker.upper(), "")
+                    reasons[ticker] = error or reason
+                    if is_transient(reasons[ticker]) or (whole_empty and not error):
+                        transient.add(ticker)
                 pending = [ticker for ticker in pending if ticker not in results]
             for ticker in pending:
-                self._mark_unavailable(ticker, reasons[ticker])
+                if ticker not in transient:
+                    self._mark_unavailable(ticker, reasons[ticker])
             yield BatchChunk(tickers=chunk, results=results,
-                             reasons={t: reasons[t] for t in pending})
+                             reasons={t: reasons[t] for t in pending},
+                             transient={t: reasons[t] for t in pending if t in transient})
 
     def download_batch(
         self,

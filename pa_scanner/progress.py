@@ -2,7 +2,7 @@
 
     with Progress(2612, "Downloading") as bar:
         for ...:
-            bar.advance(status="ok")        # or "cached", "backfilled", "skipped", "failed"
+            bar.advance(status="ok")        # or "cached", "backfilled", "nse", "missing", "skipped", "failed"
 
 On a terminal one line is redrawn in place with "\\r", at most 10 times a
 second:
@@ -12,6 +12,8 @@ second:
 When stderr is not a terminal (or quiet=True) nothing is drawn until the end,
 which prints one summary line. Ctrl+C inside the block prints
 "Stopped by user after 1,240/2,612" and lets the KeyboardInterrupt through.
+``names`` relabels statuses in the line; the data update uses DOWNLOAD_NAMES:
+"updated 2,380  cached 0  filled from NSE 41  still missing 8".
 
 Reporter groups the numbered phases of a scan ("[2/4] Downloading ...") and
 the failed-symbol report. Reporter.silent() prints nothing (library use, tests).
@@ -30,7 +32,10 @@ import time
 from pathlib import Path
 from typing import Callable, TextIO
 
-STATUSES = ("ok", "cached", "backfilled", "skipped", "failed")
+STATUSES = ("ok", "cached", "backfilled", "nse", "missing", "skipped", "failed")
+# the data update: ok = has the session bar from Yahoo, nse = filled from the bhavcopy,
+# missing = Yahoo has not published the bar and NSE could not fill it
+DOWNLOAD_NAMES = {"ok": "updated", "nse": "filled from NSE", "missing": "still missing"}
 REDRAW_SECONDS = 0.1          # at most 10 redraws a second
 ETA_AFTER_SECONDS = 3.0       # "--" before this, the rate is still noise
 BAR_WIDTH = 20
@@ -64,7 +69,9 @@ class Progress:
         quiet: bool = False,
         clock: Callable[[], float] = time.monotonic,
         live: bool | None = None,
+        names: dict[str, str] | None = None,
     ) -> None:
+        self.names = names or {}
         self.total = int(total)
         self.label = label
         self.stream = stream if stream is not None else sys.stderr
@@ -113,7 +120,7 @@ class Progress:
         total = max(self.total, 0)
         share = self.done / total if total else 1.0
         filled = min(BAR_WIDTH, int(BAR_WIDTH * share))
-        counts = "  ".join(f"{name} {self.counts[name]:,}" for name in STATUSES
+        counts = "  ".join(f"{self.names.get(name, name)} {self.counts[name]:,}" for name in STATUSES
                            if name == "ok" or self.counts[name])
         timing = f"done in {fmt_duration(self.elapsed)}" if final else f"ETA {self.eta()}"
         return (f"{self.label}  [{'#' * filled}{'-' * (BAR_WIDTH - filled)}]  {self.done:,}/{total:,}  "
@@ -163,12 +170,19 @@ class CompactProgress(Progress):
     """One shared status line: 'Scanning 478/504 ...'. Leaves the line open at the end
     (the next phase or Reporter.finish overwrites it)."""
 
-    def __init__(self, total, label, stream, live, state: dict, clock=time.monotonic):
-        super().__init__(total, COMPACT_LABELS.get(label, label), stream=stream, live=live, clock=clock)
+    def __init__(self, total, label, stream, live, state: dict, clock=time.monotonic,
+                 names: dict[str, str] | None = None):
+        super().__init__(total, COMPACT_LABELS.get(label, label), stream=stream, live=live, clock=clock,
+                         names=names)
         self.state = state
 
     def line(self, final: bool = False) -> str:
-        return f"{self.label} {self.done:,}/{max(self.total, 0):,} ..."
+        text = f"{self.label} {self.done:,}/{max(self.total, 0):,} ..."
+        if self.names:              # the data update: the true counts as they come in
+            shown = [f"{self.names.get(k, k)} {self.counts[k]:,}" for k in ("ok", "nse", "missing", "failed")
+                     if k == "ok" or self.counts[k]]
+            text += " " + ", ".join(shown)
+        return text
 
     def _draw(self, force: bool = False) -> None:
         now = self.clock()
@@ -246,13 +260,13 @@ class Reporter:
             self._open_phase = False
         self._write(text + "\n")
 
-    def bar(self, total: int, label: str) -> Progress:
+    def bar(self, total: int, label: str, names: dict[str, str] | None = None) -> Progress:
         if self.compact:
             live = not self.quiet and _isatty(self.stream)
-            bar = CompactProgress(total, label, self.stream, live, self._state)
+            bar = CompactProgress(total, label, self.stream, live, self._state, names=names)
             self.bars.append(bar)
             return bar
-        bar = Progress(total, label, stream=self.stream, quiet=self.quiet)
+        bar = Progress(total, label, stream=self.stream, quiet=self.quiet, names=names)
         self.bars.append(bar)
         return bar
 
@@ -264,19 +278,23 @@ class Reporter:
         self._state["width"] = 0
 
     def failures(self, failed: dict[str, str], skipped: dict[str, str], session: str,
-                 limit: int = SHOW_FAILED) -> Path | None:
+                 limit: int = SHOW_FAILED, missing: dict[str, str] | None = None) -> Path | None:
         """List failed downloads (first ``limit``) and write all of them, plus the
-        skipped ones, to <out_dir>/failed_<session>.txt. Returns that path."""
-        if not failed and not skipped:
+        skipped ones and those still MISSING the session bar (``missing``, any
+        reason), to <out_dir>/failed_<session>.txt. Returns that path."""
+        missing = missing or {}
+        if not failed and not skipped and not missing:
             return None
         path = None
         if self.out_dir is not None:
             path = self.out_dir / f"failed_{session}.txt"
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                lines = [f"# Data update for {session}: {len(failed)} failed, {len(skipped)} skipped", ""]
+                lines = [f"# Data update for {session}: {len(failed)} failed, {len(skipped)} skipped, "
+                         f"{len(missing)} still missing the session bar", ""]
                 lines += [f"FAILED   {_bare(t):<20} {r}" for t, r in sorted(failed.items())]
                 lines += [f"SKIPPED  {_bare(t):<20} {r}" for t, r in sorted(skipped.items())]
+                lines += [f"MISSING  {_bare(t):<20} {r}" for t, r in sorted(missing.items())]
                 path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             except OSError:
                 path = None

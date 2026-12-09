@@ -3,7 +3,13 @@
 Copied from canonical_eod.py of AI Chart Scanner without the Kite/Zerodha
 provider. One report per session is downloaded, cached as parquet, and
 shared by every symbol lookup. Prices are RAW (not adjusted for corporate
-actions); callers merge a session row onto adjusted history.
+actions); callers merge a session row onto adjusted history. ``prev_close``
+(UDiFF PrvsClsgPric) is NSE's previous close, for checking that the raw row
+fits the stored (adjusted) history: DailyStore refuses the row when they
+differ by more than 2% (a corporate action).
+
+NSE posts the day's file in the evening; before that the URL answers 404
+(``not_published``).
 """
 
 from __future__ import annotations
@@ -11,6 +17,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import math
 import threading
 import zipfile
 from dataclasses import asdict, dataclass
@@ -46,6 +53,7 @@ class CanonicalOHLCVRecord:
     fetched_at: str
     validation_status: str = "VALID"
     series: str | None = None
+    prev_close: float = math.nan
 
     def as_ohlcv_row(self) -> dict[str, float]:
         return {
@@ -86,6 +94,12 @@ class NSEOfficialEODProvider:
         self._records: dict[tuple[str, str], CanonicalOHLCVRecord] = {}
         self.last_fetch_status = "NOT_ATTEMPTED"
         self.last_error = ""
+        self.last_http_status: int | None = None
+
+    @property
+    def not_published(self) -> bool:
+        """The last download got 404: NSE has not posted that day's file (yet)."""
+        return self.last_fetch_status == "FAILED" and self.last_http_status == 404
 
     def _cache_path(self, session: dt.date) -> Path:
         return self.cache_dir / f"{session.isoformat()}.parquet"
@@ -96,8 +110,9 @@ class NSEOfficialEODProvider:
                 return self._records
             path = self._cache_path(session)
             try:
-                if path.exists():
-                    records = self._records_from_normalized(pd.read_parquet(path), session)
+                cached = pd.read_parquet(path) if path.exists() else None
+                if cached is not None and "prev_close" in cached.columns:   # older caches lack it
+                    records = self._records_from_normalized(cached, session)
                     if records:
                         self._records = records
                         self._loaded_session = session
@@ -106,6 +121,7 @@ class NSEOfficialEODProvider:
                         return records
             except Exception as exc:
                 self.last_error = f"invalid session cache: {exc}"
+            self.last_http_status = None
             try:
                 response = self.http.get(
                     NSE_UDIFF_URL.format(session=session.strftime("%Y%m%d")),
@@ -116,6 +132,7 @@ class NSEOfficialEODProvider:
                     },
                     timeout=30,
                 )
+                self.last_http_status = getattr(response, "status_code", None)
                 response.raise_for_status()
                 normalized = self.parse_udiff_zip(response.content, session)
                 records = self._records_from_normalized(normalized, session)
@@ -178,6 +195,8 @@ class NSEOfficialEODProvider:
             "low": pd.to_numeric(frame["LwPric"], errors="coerce"),
             "close": pd.to_numeric(frame["ClsPric"], errors="coerce"),
             "volume": pd.to_numeric(frame["TtlTradgVol"], errors="coerce"),
+            "prev_close": (pd.to_numeric(frame["PrvsClsgPric"], errors="coerce")
+                           if "PrvsClsgPric" in frame.columns else float("nan")),
             "source": "NSE_EOD",
             "adjustment_state": "RAW",
             "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -212,6 +231,7 @@ class NSEOfficialEODProvider:
                     adjustment_state="RAW", fetched_at=str(row.get("fetched_at") or ""),
                     validation_status=str(row.get("validation_status") or "VALID"),
                     series=str(row.get("series") or "").upper(),
+                    prev_close=float(row.get("prev_close", math.nan)),
                 )
             except (KeyError, TypeError, ValueError):
                 continue

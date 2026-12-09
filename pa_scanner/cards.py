@@ -31,7 +31,8 @@ import pandas as pd
 from pa_scanner import PROJECT_ROOT
 from pa_scanner.data.calendar import next_nse_session, nse_sessions_ahead
 from pa_scanner.terminal import (
-    BOLD, GREEN, RED, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, select_rows, stock, with_history,
+    BOLD, GREEN, RED, RESET, YELLOW, completeness_lines, fmt_inr, select_rows, stock,
+    with_history,
 )
 
 FO_FILE = PROJECT_ROOT / "universe" / "fo_symbols.csv"
@@ -351,10 +352,7 @@ def render_cards(
     if capital:
         out.append(f"Capital {fmt_inr(capital, 0)}  |  risk {risk_pct:g}% ({fmt_inr(capital * risk_pct / 100, 0)}) "
                    "per trade")
-    with_data, stale = attrs.get("with_data") or 0, attrs.get("stale") or 0
-    if with_data and stale / with_data > STALE_WARN_SHARE:
-        out.append(_paint(f"Warning: {fmt_inr(stale, 0)} of {fmt_inr(with_data, 0)} stocks have no bar for "
-                          f"{short_day(session)} (not updated or suspended).", YELLOW, color))
+    out += completeness_lines(attrs, session, color)
 
     sections = [("BUY", None)]
     if shorts:
