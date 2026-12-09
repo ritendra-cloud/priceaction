@@ -269,6 +269,7 @@ def scan(
     bse_backfill: bool = False,
     on_stock=None,
     backtest: bool = True,
+    scan_step: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -286,6 +287,11 @@ def scan(
     ``on_stock(symbol, prepared, features)`` is called for every eligible stock
     (features = ratings.stock_features); ``backtest=False`` skips phase 4 (no
     HIST stats, ``trades`` comes back empty).
+    Each step prints one permanent line on the reporter (✓ / ✗, counts, time):
+    universe, Yahoo update, NSE bhavcopy fill (or the offline note), BSE backfill
+    if asked, and the scan itself unless ``scan_step=False`` (the daily run prints
+    its own scan line with the section counts, timed from
+    ``candidates.attrs["scan_started"]``, the reporter clock).
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -296,15 +302,19 @@ def scan(
             "the scan will return no candidates. Set disabled_setups = [] in config.toml to scan anyway."
         )
     store = store or DailyStore(root=settings.store_root, history_start=settings.history_start)
-    symbols = symbols if symbols is not None else load_universe(settings.universe)
     report = reporter or Reporter.silent()
+    clock = report.clock
+    with report.step("Universe loaded") as step:
+        named = symbols is None
+        symbols = load_universe(settings.universe) if named else symbols
+        try:
+            listing = listing_dates()
+        except Exception as exc:                 # listing dates only refine the completeness check
+            LOGGER.debug("No listing dates: %s", exc)
+            listing = {}
+        step.ok(f"{len(symbols):,} stocks" + (f" in {settings.universe}" if named else ""))
     session = latest_completed_session(store.clock())
     day = f"{session:%a} {session.day} {session:%b %Y}"
-    try:
-        listing = listing_dates()
-    except Exception as exc:                 # listing dates only refine the completeness check
-        LOGGER.debug("No listing dates: %s", exc)
-        listing = {}
     provider = "offline" if not update else ("nse" if patch_nse else "yahoo")
     update_counts: dict[str, int] = {}
     nse_status: str | None = None
@@ -312,17 +322,42 @@ def scan(
 
     # [1/4] + [2/4]: bring the store up to date
     if update:
+        started_yahoo = clock()
+        yahoo_step: dict = {}
+
+        def yahoo_done(counts: dict) -> None:
+            """Between Yahoo and the NSE fill (store.update): the Yahoo line, now."""
+            ok, text = _yahoo_line(counts, day)
+            (report.done if ok else report.failed)("Yahoo update", text, clock() - started_yahoo)
+            yahoo_step["nse_started"] = clock()
+
         report.start(1, "Checking data store")
         # ^NSEI first: its dates are the session master for cleaning (store.valid_sessions)
         to_update = [MASTER_INDEX, *[x for x in symbols if store.ticker(x) != MASTER_INDEX]]
-        plan = store.plan(to_update, refresh=refresh, listing_dates=listing)
-        report.end(f"{len(plan.tickers):,} symbols, {len(plan.cached):,} already up to date for {day}"
-                   + (f", {len(plan.backfill):,} to backfill (history starts too late)" if plan.backfill else "")
-                   + (" (--refresh: downloading again)" if refresh else ""))
-        report.phase(2, f"Downloading {plan.todo:,} symbols")
-        # update() itself fills from the NSE bhavcopy what Yahoo lacks (any provider but offline)
-        with report.bar(len(plan.tickers), "Downloading", names=DOWNLOAD_NAMES) as bar:
-            summary = store.update(to_update, progress=bar, plan=plan)
+        try:
+            plan = store.plan(to_update, refresh=refresh, listing_dates=listing)
+            report.end(f"{len(plan.tickers):,} symbols, {len(plan.cached):,} already up to date for {day}"
+                       + (f", {len(plan.backfill):,} to backfill (history starts too late)" if plan.backfill else "")
+                       + (" (--refresh: downloading again)" if refresh else ""))
+            report.phase(2, f"Downloading {plan.todo:,} symbols")
+            # update() itself fills from the NSE bhavcopy what Yahoo lacks (any provider but offline)
+            with report.bar(len(plan.tickers), "Downloading", names=DOWNLOAD_NAMES) as bar:
+                summary = store.update(to_update, progress=bar, plan=plan, on_yahoo_done=yahoo_done)
+        except KeyboardInterrupt:
+            if not report.stopped:
+                report.failed("NSE bhavcopy fill" if yahoo_step else "Yahoo update", "stopped by user")
+            raise
+        except Exception as exc:
+            label, since = (("NSE bhavcopy fill", yahoo_step["nse_started"]) if yahoo_step
+                            else ("Yahoo update", started_yahoo))
+            report.failed(label, f"{type(exc).__name__}: {exc}", clock() - since)
+            raise
+        if not yahoo_step:                       # update() returned before the NSE step (nothing to do)
+            yahoo_done({"up_to_date": summary["cached"], "updated": len(summary["current"]),
+                        "earlier_nse": len(summary["filled_nse"]), "without_bar": 0, "failed": 0,
+                        "skipped": 0, "unreachable": 0})
+        ok, text = _nse_line(summary)
+        (report.done if ok else report.failed)("NSE bhavcopy fill", text, summary.get("nse_seconds"))
         update_counts = {"downloaded": summary["updated"] + summary["full_downloads"]
                          + len([t for t in summary["rebuilt_after_break"] if t not in summary["failed"]]),
                          "cached": summary["cached"], "backfilled": len(summary["backfilled"]),
@@ -343,15 +378,20 @@ def scan(
         report.start(1, "Checking data store")
         report.end("offline: using the stored history as it is")
         report.phase(2, "Downloading skipped (--provider offline)")
+        report.done("Data update", "skipped (offline: using the stored history as it is)")
 
     # optional: BSE history before NSE listing for short-history stocks
     bse_frames: dict[str, pd.DataFrame] = {}
     bse_counts = {"spliced": 0, "rejected": 0, "nothing_earlier": 0}
     bse_notes: dict[str, str] = {}
     if bse_backfill:
-        bse_frames, bse_counts, bse_notes = _bse_backfill(store, symbols, settings, report, update)
+        with report.step("BSE backfill") as step:
+            bse_frames, bse_counts, bse_notes = _bse_backfill(store, symbols, settings, report, update)
+            step.ok(f"{bse_counts['spliced']:,} spliced, {bse_counts['rejected']:,} refused, "
+                    f"{bse_counts['nothing_earlier']:,} with no earlier BSE bars")
 
     # [3/4] find today's setups; keep only the signals for phase 4
+    scan_started = clock()
     ctx = index_context(store)
     eligible: list[str] = []              # passed every skip check (random baseline pool)
     disabled = () if include_disabled else settings.disabled_setups
@@ -475,12 +515,52 @@ def scan(
     candidates.attrs["nse_status"] = nse_status
     candidates.attrs["nse_flagged"] = [t.removesuffix(".NS") for t in nse_flagged]
     candidates.attrs["data_as_of"] = max(last_dates).isoformat() if last_dates else None
+    candidates.attrs["scan_started"] = scan_started
+    if scan_step:
+        report.done("Scan", f"{candidates.attrs['scanned']:,} stocks, {len(candidates):,} candidates",
+                    clock() - scan_started)
     LOGGER.info(
         "Scan for %s done in %.1fs: %d candidates from %d symbols; skipped %s",
         session, time.monotonic() - started, len(candidates), total - sum(skipped.values()),
         skipped or "none",
     )
     return candidates, trades
+
+
+def _yahoo_line(counts: dict, day: str) -> tuple[bool, str]:
+    """(ok, text) for the Yahoo step line. Not ok only when Yahoo could not be reached:
+    every download asked for failed, on network / rate-limit errors."""
+    asked = counts["updated"] + counts["without_bar"] + counts["failed"]
+    if counts["failed"] and counts["failed"] == asked and counts.get("unreachable"):
+        return False, (f"Yahoo not reachable: all {counts['failed']:,} downloads failed (network or rate limit); "
+                       f"{counts['up_to_date']:,} were already up to date")
+    parts = [f"{counts['up_to_date']:,} up to date", f"{counts['updated']:,} updated"]
+    if counts["earlier_nse"]:
+        parts.append(f"{counts['earlier_nse']:,} keep the earlier NSE bar")
+    if counts["without_bar"]:
+        parts.append(f"{counts['without_bar']:,} without the {day} bar yet")
+    if counts["failed"]:
+        parts.append(f"{counts['failed']:,} failed")
+    if counts["skipped"]:
+        parts.append(f"{counts['skipped']:,} skipped (no Yahoo data)")
+    return True, ", ".join(parts)
+
+
+def _nse_line(summary: dict, show: int = 5) -> tuple[bool, str]:
+    """(ok, text) for the NSE bhavcopy step line. Not ok when the bhavcopy could not be
+    used (not published yet, download failed): ``nse_status`` says why."""
+    missing = [t.removesuffix(".NS") for t in summary["missing"]]
+    names = ", ".join(missing[:show]) + (f", +{len(missing) - show}" if len(missing) > show else "")
+    still = f"{len(missing):,} still missing ({names})" if missing else ""
+    if summary.get("nse_status"):
+        return False, summary["nse_status"] + (f"; {still}" if still else "")
+    now = summary.get("nse_filled_now", len(summary["filled_nse"]))
+    earlier = len(summary["filled_nse"]) - now
+    if not now and not missing:
+        return True, "not needed (every stock has the bar)" + (
+            f"; {earlier:,} keep the bar from an earlier fill" if earlier else "")
+    return True, (f"{now:,} filled" + (f" ({earlier:,} kept from an earlier fill)" if earlier else "")
+                  + (f", {still}" if still else ""))
 
 
 def _stored_rows(store: DailyStore, symbol: str) -> int:

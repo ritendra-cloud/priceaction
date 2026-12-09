@@ -215,8 +215,8 @@ def cmd_scan(args) -> str:
 # ---- daily run and short commands -------------------------------------------------------------
 
 def cmd_daily(args) -> str:
-    """The whole routine (pa_scanner/daily.py): one progress line, the text to stdout and
-    to output/daily_<date>.txt."""
+    """The whole routine (pa_scanner/daily.py): one permanent ✓ / ✗ line per step on
+    stderr, then the text to stdout and to output/daily_<date>.txt."""
     settings = _watchlist(_settings(args))
     d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
     d.update(show_shorts=args.shorts, risk_pct=args.risk_pct,
@@ -229,12 +229,7 @@ def cmd_daily(args) -> str:
                        patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh)
     c = result.candidates
     session = dt.date.fromisoformat(c.attrs["session"])
-    buys = len(cards.side_rows(c, "BUY"))
-    reporter.finish((f"Reusing results from {result.saved_at or 'earlier'} (same data and settings): "
-                     if result.reused else "Scanned ")
-                    + f"{c.attrs.get('scanned', 0):,} NSE stocks, data as of {cards.long_day(session)}, "
-                    f"{buys} buy setup{'s' if buys != 1 else ''}"
-                    + (". pa --fresh to rescan" if result.reused else ""))
+    reporter.blank()                     # the step lines stay; the report starts below them
     fo = cards.load_fo_symbols() if d["show_shorts"] else None
     text = daily.render(result, d, settings.universe, color=use_color(args), fo=fo)
     print(text, flush=True)

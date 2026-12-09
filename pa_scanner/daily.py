@@ -160,24 +160,36 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     early_cfg = load_footprints() if early_cfg is None else early_cfg
     key = cache_key(settings, daily, session, early_cfg)
     path = cache_path(out_dir, session)
+    started = reporter.clock()
     cached = None if (refresh or fresh) else load_cache(path, key)
     saved_at = None
     if cached is not None:
         candidates, rows, saved_at = cached
     else:
-        rows, candidates = zones.collect(
-            settings, backtest=True, update=update, store=store, capital=daily["capital"],
-            risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
-            patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh, early_cfg=early_cfg)
+        failures_before = reporter.failures_shown
+        try:
+            rows, candidates = zones.collect(
+                settings, backtest=True, update=update, store=store, capital=daily["capital"],
+                risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
+                patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh,
+                early_cfg=early_cfg, scan_step=False)
+        except Exception as exc:
+            if reporter.failures_shown == failures_before:     # not already a ✗ line (update steps)
+                reporter.failed("Scan", f"{type(exc).__name__}: {exc}")
+            raise
         save_cache(path, key, candidates, rows)
+        started = candidates.attrs.get("scan_started", started)
+    reporter.done("Scan", scan_text(DailyResult(candidates, rows, {}), daily, saved_at if cached else None),
+                  reporter.clock() - started)
     journal_path = Path(journal_path or out_dir / journal.JOURNAL_FILE.name)
     before = journal.read(journal_path)
-    with reporter.bar(1, "Journal") as bar:
+    with reporter.step("Journal updated") as step:
         journal.update(store, journal_path)
         if record:
             journal.record(candidates, store, journal_path)
-        bar.advance(1)
-    after = journal.read(journal_path)
+        after = journal.read(journal_path)
+        new_rows = len(after) - len(before)
+        step.ok(f"{new_rows:,} new row{'s' if new_rows != 1 else ''}")
     info = journal_changes(before, after)
     signals = [r for r in after if r["kind"] == "signal" and r.get("rule_ok") != "false"]
     closed = [float(r["r_scaled"]) for r in signals if r["status"] == "closed" and r["r_scaled"]]
@@ -186,6 +198,16 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
                        f"{len(closed):,} closed" + (f", avg R {sum(closed) / len(closed):+.2f} per trade"
                                                     if closed else "")) if signals else None
     return DailyResult(candidates, rows, info, reused=cached is not None, saved_at=saved_at)
+
+
+def scan_text(result: DailyResult, daily: dict, reused_from: str | None = None) -> str:
+    """The scan step line: stocks scanned and the row count of each table section."""
+    counts = {k: len(v[2]) for k, v in tables.sections(result, daily).items() if isinstance(k, int)}
+    text = (f"{result.candidates.attrs.get('scanned', 0):,} stocks, {counts.get(1, 0):,} setups, "
+            f"{counts.get(2, 0):,} early, {counts.get(3, 0):,} band, {counts.get(4, 0):,} zones")
+    if reused_from is not None:
+        return f"reused the results saved at {reused_from} (same data and settings), {text}; pa --fresh to rescan"
+    return text
 
 
 # ---- text -------------------------------------------------------------------------------

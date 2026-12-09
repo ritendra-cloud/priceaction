@@ -138,7 +138,7 @@ def test_backtest_tests_disabled_setups_too(project, tmp_path):
     assert stats.loc["h2_bull", "status"] == "enabled"
 
 
-def test_default_output_is_cards_and_one_summary_line(project, capfd):
+def test_default_output_is_cards_step_lines_and_one_summary_line(project, capfd):
     tmp, config = project
     cli.main(["scan", "--provider", "offline", "--config", str(config), "--out", str(tmp / "out"),
               "--lookback", "5", "--capital", "1000000"])
@@ -147,7 +147,9 @@ def test_default_output_is_cards_and_one_summary_line(project, capfd):
     assert " BUY " in out and "Buy above" in out and "SELL" not in out and "Sell below" not in out
     assert "BULLISH (buy stop)" not in out and "F1" not in out
     assert out.rstrip().endswith(cards.FOOTER)
-    assert err.count("\n") == 1 and err.startswith("Scanned 30 NSE stocks, data as of ")   # not a TTY
+    lines = err.splitlines()                                       # not a TTY: no "\r" redraws
+    assert [x.split(":")[0] for x in lines[:-1]] == ["✓ Universe loaded", "✓ Data update", "✓ Scan"]
+    assert lines[-1].startswith("Scanned 30 NSE stocks, data as of ") and "\r" not in err
     assert "[1/4]" not in err
 
 

@@ -476,7 +476,8 @@ class DailyStore:
 
     def update(self, symbols: Iterable[str], progress=None, refresh: bool = False,
                plan: "UpdatePlan | None" = None,
-               listing_dates: dict[str, dt.date] | None = None, nse_fill: bool = True) -> dict:
+               listing_dates: dict[str, dt.date] | None = None, nse_fill: bool = True,
+               on_yahoo_done=None) -> dict:
         """Bring each symbol's file up to the latest completed session.
 
         1. Yahoo, in chunks, asking for the session's bar explicitly
@@ -500,6 +501,14 @@ class DailyStore:
         has not published it), failed (download failed) or skipped (fresh
         unavailable marker). Each chunk is saved as soon as it arrives, so an
         interrupted update keeps what it already downloaded.
+
+        ``on_yahoo_done(counts)`` is called once between steps 2 and 3 with
+        {"up_to_date", "updated" (have the bar from Yahoo now), "earlier_nse" (still
+        the bar from an earlier NSE fill), "without_bar", "failed", "skipped",
+        "unreachable" (failed on a network / rate-limit error)}: the
+        caller can report the Yahoo step before the NSE fill starts. The summary's
+        "nse_seconds" is the time step 3 took and "nse_filled_now" how many it filled
+        (``filled_nse`` also counts bars kept from an earlier run's fill).
         """
         started = time.monotonic()
         plan = plan or self.plan(symbols, refresh=refresh, listing_dates=listing_dates)
@@ -563,6 +572,7 @@ class DailyStore:
             transient.update(part.transient)
 
         interrupted = False
+        nse_seconds = 0.0
         try:
             for start, group in sorted(plan.incremental.items()):
                 for part in self._chunks(group, start, end, full=False):
@@ -649,6 +659,14 @@ class DailyStore:
             # 3. NSE bhavcopy for every symbol still without the session bar
             have = set(plan.cached) | set(current) | set(filled_nse)
             unresolved = [t for t in plan.tickers if t not in have]
+            if on_yahoo_done is not None:
+                left = set(unresolved)
+                on_yahoo_done({"up_to_date": len(plan.cached), "updated": len(current),
+                               "earlier_nse": len(filled_nse),
+                               "failed": len(left & set(failed)), "skipped": len(left & set(skipped)),
+                               "unreachable": len(left & set(transient)),
+                               "without_bar": len(left - set(failed) - set(skipped))})
+            nse_started = time.monotonic()
             if nse_fill and unresolved:
                 nse_result = self.fill_from_nse_eod(unresolved, session, meta, patches)
                 filled = set(nse_result.get("patched", []))
@@ -679,6 +697,7 @@ class DailyStore:
                 missing[ticker] = reason
                 progress.advance(1, "skipped" if ticker in skipped else "failed" if ticker in failed
                                  else "missing")
+            nse_seconds = time.monotonic() - nse_started
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -707,6 +726,8 @@ class DailyStore:
                 "skipped": dict(sorted(skipped.items())),
                 "interrupted": interrupted,
                 "seconds": round(elapsed, 1),
+                "nse_seconds": round(nse_seconds, 1),
+                "nse_filled_now": len(nse_result.get("patched", [])),
             }
             LOGGER.info(
                 "Done in %.1fs for %s: %d updated from Yahoo, %d filled from NSE, %d still missing "

@@ -17,15 +17,23 @@ which prints one summary line. Ctrl+C inside the block prints
 
 Reporter groups the numbered phases of a scan ("[2/4] Downloading ...") and
 the failed-symbol report. Reporter.silent() prints nothing (library use, tests).
-Reporter(compact=True), the scan default, shows ONE line redrawn in place
-("Updating data 500/505 ...", "Scanning 478/504 ...", "Rating 478/478 ...")
-and nothing else; finish() replaces it with a summary line. Phase lines, notes
-and the failed-symbol listing appear only in the full (verbose) mode; the
-failed_<date>.txt file is written either way.
+Reporter(compact=True), the scan default, shows ONE live line while a step runs
+("Updating data 500/505 ...", "Scanning 478/504 ..."); only that bar is temporary.
+When a step ends, done() / failed() write its permanent line over the bar and the
+next bar starts on a new line, so every finished step stays on screen:
+
+    ✓ Universe loaded: 2,429 stocks (0.4s)
+    ✓ Yahoo update: 741 up to date, 0 updated (38s)
+    ✗ NSE bhavcopy fill: NSE bhavcopy for Tue 8 Dec is not published yet (6s)
+
+step() times a block and prints its line (✗ with the error if it raises). Nothing
+ever clears the screen. Phase lines, notes and the failed-symbol listing appear
+only in the full (verbose) mode; the failed_<date>.txt file is written either way.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import sys
 import time
@@ -40,6 +48,8 @@ REDRAW_SECONDS = 0.1          # at most 10 redraws a second
 ETA_AFTER_SECONDS = 3.0       # "--" before this, the rate is still noise
 BAR_WIDTH = 20
 SHOW_FAILED = 20
+MARKS = ("✓", "✗")            # step done / step failed
+PLAIN_MARKS = ("OK", "X")      # for a terminal that cannot print the ticks
 
 
 def fmt_duration(seconds: float) -> str:
@@ -51,6 +61,20 @@ def fmt_duration(seconds: float) -> str:
     if minutes:
         return f"{minutes}m {secs:02d}s"
     return f"{secs}s"
+
+
+def fmt_seconds(seconds: float) -> str:
+    """'0.4s' under 10 seconds, else as fmt_duration ('38s', '1m 05s')."""
+    seconds = max(float(seconds), 0.0)
+    return f"{seconds:.1f}s" if seconds < 10 else fmt_duration(seconds)
+
+
+def _marks(stream) -> tuple[str, str]:
+    try:
+        "".join(MARKS).encode(getattr(stream, "encoding", None) or "utf-8")
+        return MARKS
+    except (LookupError, UnicodeError):
+        return PLAIN_MARKS
 
 
 def _isatty(stream) -> bool:
@@ -203,19 +227,39 @@ class CompactProgress(Progress):
         return False
 
 
+class Step:
+    """What a step() block reports: ok(text) for the ✓ line, fail(reason) for ✗."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.text: str | None = None
+        self.error: str | None = None
+
+    def ok(self, text: str) -> None:
+        self.text = text
+
+    def fail(self, reason: str) -> None:
+        self.error = reason
+
+
 class Reporter:
-    """Numbered phase lines, progress bars and the failed-symbol report, on stderr."""
+    """Step lines, numbered phase lines, progress bars and the failed-symbol report, on stderr."""
 
     def __init__(self, phases: int = 4, stream: TextIO | None = None, quiet: bool = False,
-                 out_dir: str | Path | None = None, compact: bool = False) -> None:
+                 out_dir: str | Path | None = None, compact: bool = False,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.phases = phases
         self.stream = stream if stream is not None else sys.stderr
         self.quiet = quiet
         self.compact = compact
+        self.clock = clock
         self.out_dir = Path(out_dir) if out_dir is not None else None
         self.bars: list[Progress] = []
         self._open_phase = False
         self._state: dict = {"width": 0}
+        self._marks = _marks(self.stream)
+        self._stopped = False
+        self.failures_shown = 0         # ✗ lines written so far
 
     @classmethod
     def silent(cls) -> "Reporter":
@@ -223,8 +267,8 @@ class Reporter:
 
     @property
     def stopped(self) -> bool:
-        """True once a bar has reported a Ctrl+C."""
-        return any(bar.interrupted for bar in self.bars)
+        """True once a bar or a step has reported a Ctrl+C."""
+        return self._stopped or any(bar.interrupted for bar in self.bars)
 
     def _write(self, text: str) -> None:
         try:
@@ -269,6 +313,52 @@ class Reporter:
         bar = Progress(total, label, stream=self.stream, quiet=self.quiet, names=names)
         self.bars.append(bar)
         return bar
+
+    # ---- permanent step lines ------------------------------------------------
+
+    def _permanent(self, text: str) -> None:
+        """Write ``text`` as a line that stays: over the live bar if one is drawn."""
+        width = self._state.get("width", 0)
+        if self._open_phase:            # verbose: never write into an unfinished phase line
+            self._write("\n")
+            self._open_phase = False
+        self._write(("\r" + text.ljust(width) if width else text) + "\n")
+        self._state["width"] = 0
+
+    def blank(self) -> None:
+        """An empty line (between the step lines and what follows them)."""
+        self._permanent("")
+
+    def done(self, label: str, text: str | None = None, seconds: float | None = None) -> None:
+        """'✓ label: text (0.4s)': one permanent line for a finished step."""
+        timing = f" ({fmt_seconds(seconds)})" if seconds is not None else ""
+        self._permanent(f"{self._marks[0]} {label}{': ' + text if text else ''}{timing}")
+
+    def failed(self, label: str, reason: str, seconds: float | None = None) -> None:
+        """'✗ label: reason (6s)': one permanent line for a step that failed."""
+        timing = f" ({fmt_seconds(seconds)})" if seconds is not None else ""
+        self._permanent(f"{self._marks[1]} {label}: {_short(reason, 160)}{timing}")
+        self.failures_shown += 1
+
+    @contextlib.contextmanager
+    def step(self, label: str):
+        """Time the block and print its line: ✓ with what it set via ok(), ✗ with what it
+        set via fail(), or ✗ with the error if it raised (the error is raised again)."""
+        handle, started = Step(label), self.clock()
+        try:
+            yield handle
+        except KeyboardInterrupt:
+            if not self.stopped:        # a bar that already said "Stopped by user" is enough
+                self.failed(label, "stopped by user", self.clock() - started)
+                self._stopped = True
+            raise
+        except Exception as exc:
+            self.failed(label, f"{type(exc).__name__}: {exc}", self.clock() - started)
+            raise
+        if handle.error is not None:
+            self.failed(label, handle.error, self.clock() - started)
+        else:
+            self.done(label, handle.text, self.clock() - started)
 
     def finish(self, summary: str) -> None:
         """Replace the compact status line with ``summary`` (full mode: just print it)."""
