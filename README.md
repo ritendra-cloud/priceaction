@@ -72,7 +72,8 @@ work, but `pa help` doesn't list them.
 
 Settings are in `config.toml` `[daily]`, created with comments on first run and
 never overwritten: universe, capital, risk_pct, max_position_pct, rows_setups,
-rows_early, rows_band, rows_zones (table rows, default 15 each), top_buys and
+rows_early, rows_band, rows_zones (table rows; 0 = every row, the default for
+sections 1 and 2; 15 for 3 and 4), top_buys and
 top_zones (pa scan / pa zones), show_shorts, show_falling, min_price,
 min_turnover_cr, min_bars.
 Every command reads its defaults from there; a flag still overrides them

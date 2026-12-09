@@ -340,7 +340,7 @@ def _line(cs: list[str], widths: list[int], right: set[int], gaps: list[int]) ->
 
 def trade_table(rows: list[dict], key, groups: dict, color: bool = False) -> list[str]:
     """Header + one line per row (sections 1-3), at most LINE_WIDTH characters."""
-    def build(reason_limit: int) -> list[list[str]]:
+    def build(reason_limit: int, flags_limit: int) -> list[list[str]]:
         body = []
         for n, r in enumerate(rows, 1):
             entry = price(r["entry"]) + ("a" if r["alert"] else "")
@@ -349,19 +349,23 @@ def trade_table(rows: list[dict], key, groups: dict, color: bool = False) -> lis
                 reason = join_tags(reason.split(", "), reason_limit)
             body.append([str(n), r["symbol"], entry, price(r["sl"]),
                          "-" if pd.isna(r["sl_pct"]) else f"{r['sl_pct']:.1f}", target(r["t1"]), target(r["t2"]),
-                         target(r["t3"]), r["score"], reason, join_tags(r["flags"], FLAGS_MAX),
+                         target(r["t3"]), r["score"], reason, join_tags(r["flags"], flags_limit),
                          also(r["symbol"], key, groups)])
         return body
 
     right = {0, 2, 3, 4, 5, 6, 7, 8}
     gaps = [0, 1, 2, 1, 1, 2, 1, 1, 2, 2, 2, 2]
-    limit = REASON_MAX
-    body = build(limit)
+    reason_limit, flags_limit = REASON_MAX, FLAGS_MAX
+    body = build(reason_limit, flags_limit)
     widths = _fit(body, TRADE_COLUMNS, right)
-    over = sum(widths) + sum(gaps) - LINE_WIDTH
-    if over > 0:                                          # shrink REASON to fit the line
-        limit = max(len("REASON"), widths[9] - over)
-        body = build(limit)
+    # too wide (long tables: big prices, many flags): cut REASON and FLAGS in proportion
+    # (40:30), whole tags first, never below their headers
+    while sum(widths) + sum(gaps) > LINE_WIDTH and (reason_limit > len("REASON") or flags_limit > len("FLAGS")):
+        if reason_limit / REASON_MAX >= flags_limit / FLAGS_MAX and reason_limit > len("REASON"):
+            reason_limit = min(reason_limit, widths[9]) - 1
+        else:
+            flags_limit = min(flags_limit, widths[10]) - 1
+        body = build(reason_limit, flags_limit)
         widths = _fit(body, TRADE_COLUMNS, right)
     out = [_paint(_line(TRADE_COLUMNS, widths, right, gaps), BOLD, color)]
     for cs, r in zip(body, rows):
@@ -439,8 +443,10 @@ def render(result, daily: dict, color: bool = False, fo: set[str] | None = None)
     out = header(c.attrs, session, color)
     for key, (title, kind, rows) in secs.items():
         num = key if isinstance(key, int) else int(str(key)[0])
-        limit = int(daily.get(ROW_KEYS[num], 15))
+        limit = int(daily.get(ROW_KEYS[num], 15))          # 0 (or less): every row
         total = len(rows)
+        if limit <= 0:
+            limit = total
         shown = rows[:limit] if kind == "trade" else rows.head(limit)
         count = f"{len(shown)} of {total}" if total > len(shown) else f"{total}"
         out += ["", _paint(rule(f"{key}. {title} ({count})"), BOLD, color)]

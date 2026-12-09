@@ -250,3 +250,16 @@ def test_cloud_colour_uses_the_spans_of_26_bars_ago_and_ahead_uses_todays():
     from pa_scanner.cards import trend_text
     row = dict(band_up=5, band_n=5, cloud_pos="above", cloud_green=False, cloud_ahead_green=True, mtf_up=25, mtf_n=25)
     assert "above cloud (red now, green ahead)" in trend_text(row)
+
+
+def test_zero_rows_means_every_row_and_no_more_line():
+    rows = [candidate(), candidate(symbol="ABB", total=15)]
+    early = [early_row("TRG"), early_row("WAT", "WATCH", 4, expiry=10)]
+    r = result(rows, early)
+    every = tables.render(r, DAILY)                              # defaults: sections 1 and 2 in full
+    assert DAILY["rows_setups"] == 0 and DAILY["rows_early"] == 0
+    assert "PRICE ACTION + SMC SETUPS (2)" in every and "EARLY ACCUMULATION (2)" in every
+    assert "more: output/" not in every
+    one = tables.render(r, dict(DAILY, rows_setups=1, rows_early=1))
+    assert "(1 of 2)" in one and "1 more: output/2026-12-04/1_setups.csv" in one
+    assert "1 more: output/2026-12-04/2_early.csv" in one
