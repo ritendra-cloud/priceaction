@@ -20,22 +20,61 @@ hides those setups.
 
     scripts/pa            # or double-click daily.command in Finder, or `pa` inside the venv
 
-runs the whole routine with one progress line: data update, journal update,
-buy setup cards, early accumulation cards, stocks in discount that are turning up, a 3-line journal
-summary and what to do next. The text is also saved to `output/daily_<date>.txt`.
-A second run reuses the results (about 10 seconds) only when the data date,
-every scan setting (config.toml + flags), the universe list and the code are
-all unchanged; display settings like top_buys just re-render. `pa --fresh`
-forces a rescan.
+updates the data and the journal, then prints a SHORTLIST: a 2-line header and
+one compact table per module (`pa_scanner/tables.py`):
 
+1. PRICE ACTION + SMC SETUPS: Brooks setups and smc_ob, by TOTAL
+2. EARLY ACCUMULATION: TRIGGER rows first, then WATCH, by ACCUM
+3. BAND + CLOUD PULLBACKS: by TREND
+4. DISCOUNT ZONES, TURNING UP: deepest first
+5. JOURNAL: 2 lines
+
+Sections 1-3 have one line per stock: `# STOCK ENTRY SL SL% T1 T2 T3 SCORE
+REASON FLAGS ALSO`.
+- **ENTRY** is the buy-stop price. A WATCH row shows its alert level with a
+  trailing `a`, and its REASON starts with `watch:`.
+- **SCORE** depends on the section:
+  - section 1: TOTAL/30;
+  - section 2: T8 / W6, the stage letter plus ACCUM;
+  - section 3: TREND/20, display only. It is band EMAs up (0-5), plus the
+    cloud (above 5, inside 2, below 0), plus the MTF EMAs up scaled to 0-10.
+- **REASON** (max 40 characters) and **FLAGS** (max 30: wide SL, SL=20d low,
+  premium, bear OB<T1/T2, below/in cloud, few trades, gap>3%) are short tags.
+- **ALSO** lists the other sections the stock is in.
+
+Section 4 has `# STOCK CLOSE POS% RANGE TO BOTTOM TO EQ STRUCTURE BULL OB ALSO`.
+
+Rows whose stop breaks their setup's rule are SHOWN, flagged and sorted last:
+- a band + cloud or early accumulation stop more than 8% away is flagged "wide SL";
+- an early accumulation row with no swing low gets the 20-day low as its stop,
+  flagged "SL=20d low".
+
+The journal records these rows with `rule_ok = false` and reports them apart.
+Research results don't change.
+
+The text is saved to `output/daily_<date>.txt`, and every row of every section
+to `output/<date>/1_setups.csv` ... `4_zones.csv` (overwritten daily). Late
+breakouts go to `2_early_broke_out.csv`.
+
+A second run reuses the results (about 10 seconds) only when all of these are
+unchanged: the data date, every scan setting (config.toml + flags), the
+universe list and the code. Row limits only re-render. `pa --fresh` forces a
+rescan.
+
+    pa stock JKCEMENT                   # every detail: the full card of each module that fires,
+                                        # zone, order blocks, trend, cloud, MTF grid, footprints
     pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
-    pa stock JKCEMENT                   # one stock: setups, zone, order blocks, structure
     pa journal                          # the journal report
     pa help                             # cheat sheet
 
+`pa scan`, `pa zones` and `pa band` (the older card and table views) still
+work, but `pa help` doesn't list them.
+
 Settings are in `config.toml` `[daily]`, created with comments on first run and
-never overwritten: universe, capital, risk_pct, max_position_pct, top_buys,
-top_zones, show_shorts, show_falling, min_price, min_turnover_cr, min_bars.
+never overwritten: universe, capital, risk_pct, max_position_pct, rows_setups,
+rows_early, rows_band, rows_zones (table rows, default 15 each), top_buys and
+top_zones (pa scan / pa zones), show_shorts, show_falling, min_price,
+min_turnover_cr, min_bars.
 Every command reads its defaults from there; a flag still overrides them
 (`pa scan --universe nifty500`). `pip install -e .` puts `pa` in the venv.
 The early accumulation thresholds are in `[footprints]` (added on the next run).
@@ -129,12 +168,19 @@ data_store_meta.json; list them with
    band bottom and the cloud top cancels the setup.
 3. **Entry:** buy above the first good High 1 / High 2 bull signal bar.
 4. **Stop:** one tick below the pullback low. Skip the setup if the stop is
-   more than 8% away.
+   more than 8% away (`pa` still shows it, flagged "wide SL", outside the rule).
 5. **Targets:** 1R / 2R / the breakout leg as a measured move.
 
 Tags: down trendline break (swing pivots of 5 bars), EMA set, band, cloud and
 MTF. Every BUY card shows a `Trend` line: band colour, cloud position and the
 EMA colours on 1D / 2D / 1W / 2W / 1M (shown, not used in rules).
+The cloud has two colours:
+- "now" is the cloud under today's bar, from the spans computed 26 sessions ago.
+- "ahead" is the cloud computed today, drawn 26 bars ahead.
+
+After a rally younger than ~26 sessions a stock often sits above a red cloud
+with a green one ahead. TradingView's built-in plots the spans 25 bars ahead,
+so its cloud under a bar is one bar later than this one.
 `pa stock SYMBOL` prints the band EMAs, the cloud, the trendline points and the
 5 x 5 MTF grid.
 
@@ -165,11 +211,10 @@ that day only.
   the base high, not an order), TRIGGER (pocket pivot, band turn or CHoCH
   today: buy above today's high, next session only), BROKE OUT (closed above
   the pivot on 1.5x volume: late, listed, no order).
-- **Levels:** stop under the most recent higher swing low or spring low (no
-  card if more than 8% away), T1 1R, T2 2R, T3 the measured move or 3R.
-
-Cards: TRIGGER first, then WATCH, by ACCUM, at most 10; a stock that also has
-a buy setup is marked.
+- **Levels:** stop under the most recent higher swing low or spring low, T1
+  1R, T2 2R, T3 the measured move or 3R. A stop more than 8% away, or the
+  20-day-low stop used when there is no swing low, is outside the rule: the row
+  is shown and flagged, but never traded in research.
 
 **Validation:** `python -m pa_scanner.footprint_research` writes
 `output/footprint_research.md` (liquid stocks of nifty500 + all_nse, TRAIN

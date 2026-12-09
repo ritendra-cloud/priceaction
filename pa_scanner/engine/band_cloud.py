@@ -15,7 +15,9 @@ c) ENTRY: the first High 1 or High 2 bar of that pullback (bars.next_h in
    valid 1 session. If it does not trigger, the next H1/H2 signal bar in the
    window replaces it; once an order triggers the setup is done.
 d) STOP: one tick below the pullback low, the lowest low of bars b+1..signal
-   bar. No signal if the stop is more than 8% below the entry.
+   bar. No signal if the stop is more than 8% below the entry (``wide=True``,
+   the daily view: such a signal is returned with rule_ok False, and it does
+   not change the state of the setup, so the rule's own signals are the same).
 e) TARGETS: T1 = 1R, T2 = 2R, T3 = measured move of the breakout leg:
    pullback low + (highest high from b-20 to the signal bar - lowest low of
    the 20 bars before b), if beyond T2; else 3R. (Research also tries exit X:
@@ -49,7 +51,7 @@ MAX_STOP_PCT = 8.0
 LEG_LOOKBACK = 20
 TRENDLINE_BEFORE = 10        # trendline break between b-10 and the signal bar
 COLUMNS = ["bar", "date", "setup", "direction", "entry", "stop", "expiry", "t3", "t3_basis",
-           "breakout_bar", "bar_count", "trendline", "ema_set"]
+           "breakout_bar", "bar_count", "trendline", "ema_set", "rule_ok"]
 
 
 def _away(price: float, direction: int, tick: float) -> float:
@@ -87,7 +89,7 @@ def _side(p: pd.DataFrame, f: pd.DataFrame, direction: int) -> dict[str, np.ndar
 
 
 def _scan(a: dict, direction: int, tick: float, trendline_required: bool, require_trigger: bool,
-          start: int) -> list[dict]:
+          start: int, wide: bool = False) -> list[dict]:
     h, l, c = a["h"], a["l"], a["c"]
     n = len(c)
     with np.errstate(invalid="ignore"):
@@ -130,7 +132,8 @@ def _scan(a: dict, direction: int, tick: float, trendline_required: bool, requir
         entry, stop = h[i] + tick, pullback_low - tick
         risk = entry - stop
         real_entry = entry if direction > 0 else -entry
-        if risk <= 0 or risk / abs(real_entry) * 100 > MAX_STOP_PCT:
+        rule_ok = risk > 0 and risk / abs(real_entry) * 100 <= MAX_STOP_PCT
+        if not rule_ok and not (wide and risk > 0):
             continue
         leg_high = h[max(0, b - LEG_LOOKBACK):i + 1].max()
         leg_low = l[max(0, b - LEG_LOOKBACK):b].min() if b > 0 else l[0]
@@ -138,8 +141,9 @@ def _scan(a: dict, direction: int, tick: float, trendline_required: bool, requir
         if t3 <= entry + 2 * risk:
             t3, basis = entry + 3 * risk, "3R"
         rows.append(dict(bar=i, entry=entry, stop=stop, t3=t3, t3_basis=basis, breakout_bar=b,
-                         bar_count=int(a["count"][i]), trendline=trend_break))
-        state["pending"] = entry
+                         bar_count=int(a["count"][i]), trendline=trend_break, rule_ok=rule_ok))
+        if rule_ok:
+            state["pending"] = entry                          # a wide (shown only) signal changes nothing
     if direction < 0:
         for r in rows:
             r["entry"], r["stop"], r["t3"] = -r["entry"], -r["stop"], -r["t3"]
@@ -152,14 +156,15 @@ def _scan(a: dict, direction: int, tick: float, trendline_required: bool, requir
 
 def signals(p: pd.DataFrame, f: pd.DataFrame | None = None, tick: float = 0.05, ema_set: str = "20-60",
             trendline_required: bool = False, require_trigger: bool = True, directions=(1, -1),
-            start: int = 30) -> pd.DataFrame:
+            start: int = 30, wide: bool = False) -> pd.DataFrame:
     """band_cloud_pullback_long / _short signals of a prepared frame (rules: module docstring).
-    ``f`` = features(p, ema_set); computed if not given."""
+    ``f`` = features(p, ema_set); computed if not given. ``wide``: also the signals whose stop
+    is too far, with rule_ok False (display only)."""
     f = features(p, ema_set, mtf=False) if f is None else f
     ema_set = f.attrs.get("ema_set", ema_set)
     rows = []
     for d in directions:
-        for r in _scan(_side(p, f, d), d, tick, trendline_required, require_trigger, start):
+        for r in _scan(_side(p, f, d), d, tick, trendline_required, require_trigger, start, wide):
             rows.append(dict(r, date=p.index[r["bar"]], setup=SETUP[d], direction=d, expiry=1, ema_set=ema_set))
     out = pd.DataFrame(rows, columns=COLUMNS)
     return out.sort_values(["bar", "setup"], kind="stable").reset_index(drop=True)
@@ -190,7 +195,7 @@ def trend_columns(f: pd.DataFrame, i: int) -> dict:
     """The candidate columns behind the card's Trend line, at bar i."""
     n = len(f.attrs["lengths"])
     return {"band_up": int(f["up_count"].iat[i]), "band_n": n, "cloud_pos": str(f["cloud_pos"].iat[i]),
-            "cloud_green": bool(f["cloud_green"].iat[i]),
+            "cloud_green": bool(f["cloud_green"].iat[i]), "cloud_ahead_green": bool(f["ahead_green"].iat[i]),
             "mtf_up": int(f["mtf_up_count"].iat[i]) if "mtf_up_count" in f else -1, "mtf_n": 5 * n}
 
 

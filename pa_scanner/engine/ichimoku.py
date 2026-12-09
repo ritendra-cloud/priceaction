@@ -6,10 +6,16 @@
     span_b  = (highest high + lowest low) / 2 over 52 bars
 
 The cloud drawn over bar t is the spans computed on bar t - 26, so on bar t
-it uses only bars up to t - 26 (nothing ahead). Per bar:
+it uses only bars up to t - 26 (nothing ahead). TradingView's built-in Ichimoku
+plots the spans displacement - 1 = 25 bars ahead, so its cloud under a bar is
+the spans of 25 bars before: one bar later than here. Per bar:
 
     cloud_top / cloud_bottom   max / min of span_a[t-26], span_b[t-26]
-    cloud_green                span_a[t-26] > span_b[t-26]
+    cloud_green                span_a[t-26] > span_b[t-26]: the colour of the cloud UNDER bar t
+    ahead_green                span_a[t] > span_b[t]: the colour of the cloud computed today,
+                               drawn 26 bars ahead (the right edge of the chart). After a rally
+                               younger than ~26 bars the cloud under price is still red while
+                               the cloud ahead is already green.
     cloud_pos                  "above" (close > top), "below" (close < bottom),
                                "inside", or "" while the cloud is not formed yet
 """
@@ -40,6 +46,7 @@ def ichimoku(df: pd.DataFrame, tenkan: int = TENKAN, kijun: int = KIJUN, span_b:
     out["cloud_top"] = np.fmax(a, b).where(a.notna() & b.notna())
     out["cloud_bottom"] = np.fmin(a, b).where(a.notna() & b.notna())
     out["cloud_green"] = (a > b).to_numpy()
+    out["ahead_green"] = (out["span_a"] > out["span_b"]).to_numpy()
     top, bottom, c = out["cloud_top"].to_numpy(), out["cloud_bottom"].to_numpy(), close.to_numpy()
     with np.errstate(invalid="ignore"):
         out["cloud_pos"] = np.where(np.isnan(top), "", np.where(c > top, "above", np.where(c < bottom, "below",

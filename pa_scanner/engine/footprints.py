@@ -67,7 +67,10 @@ LEVELS (WATCH and TRIGGER)
   entry  1 tick above the pivot (WATCH: an alert, not an order) or today's high (TRIGGER)
   stop   1 tick below the most recent of: the latest swing low that is higher than the
          one before it, and the latest spring low (the low of the shakeout bar); within
-         60 bars and below the entry. No card ("skip") if none or > [8%] below the entry.
+         60 bars and below the entry. Outside the rules ("skip", rule_ok False: shown in
+         `pa` with a flag, never traded in research) if none, or > [8%] below the entry.
+         With none, the stop shown is 1 tick below the lowest low of the last 20 bars
+         (stop_basis "20d low").
   T1 = 1R, T2 = 2R, T3 = measured move if beyond T2 (A: base_high + base height;
   B: H), else 3R.
 """
@@ -92,6 +95,7 @@ A_FOOTPRINTS = ("range_contraction", "volume_dryup", "higher_lows", "updown_volu
 PATTERN_NAMES = {"A": "Base accumulation", "B": "Pullback reclaim", "A+B": "Base accumulation"}
 STAGES = ("WATCH", "TRIGGER", "BROKE OUT")
 STOP_LOOKBACK = 60
+FALLBACK_LOW_BARS = 20         # display stop when there is no swing low: the 20-day low
 OB_SOURCES = ("swing_bull_ob_", "internal_bull_ob_", "w_bull_ob_")
 
 
@@ -490,12 +494,13 @@ def _stages(fp: pd.DataFrame, h, l, c, highs: _Swings, lows: _Swings, cfg: dict,
         found = stop_for(fp, lows, l, t, entry, tick)
         if found is None:
             skip[t] = "no higher low or spring low below the entry"
-            continue
+            low20 = float(l[max(0, t - FALLBACK_LOW_BARS + 1):t + 1].min())
+            found = (_away(low20 - tick, -1, tick), "20d low")
         stop, basis = found
         risk = entry - stop
         cols["risk_pct"][t] = risk / entry * 100
         if risk <= 0 or cols["risk_pct"][t] > max_stop:
-            skip[t] = f"stop {cols['risk_pct'][t]:.1f}% below the entry (max {max_stop:g}%)"
+            skip[t] = skip[t] or f"stop {cols['risk_pct'][t]:.1f}% below the entry (max {max_stop:g}%)"
         cols["stop"][t], stop_basis[t] = stop, basis
         cols["t1"][t], cols["t2"][t] = entry + risk, entry + 2 * risk
         if active["pattern"] == "B":
@@ -595,9 +600,15 @@ def latest(symbol: str, p: pd.DataFrame, F: dict | None = None, index_close: pd.
            "footprints": footprint_list(fp, t), "close": float(p["close"].iat[t]),
            "why": why_parts(fp, p, t), "skip": r["skip"], "new_flag": bool(r["new_flag"]),
            "prev_stage": "" if prev is None else prev["stage"]}
-    for key in ("pivot", "entry", "stop", "t1", "t2", "t3", "risk_pct", "base_high", "base_low", "volx"):
+    for key in ("pivot", "entry", "stop", "t1", "t2", "t3", "risk_pct", "base_high", "base_low", "volx",
+                "base_length", "b_depth"):
         row[key] = float(r[key]) if not pd.isna(r[key]) else float("nan")
     row["stop_basis"], row["t3_basis"] = r["stop_basis"], r["t3_basis"]
+    row["rule_ok"] = not r["skip"]                     # False: wide stop or the 20-day-low stop
+    row["wide_sl"] = bool(not pd.isna(r["risk_pct"]) and r["risk_pct"] > cfg["max_stop_pct"])
+    row["zone_pos"] = float(r["zone_pos"]) if not pd.isna(r["zone_pos"]) else float("nan")
+    from pa_scanner.engine.ichimoku import ichimoku
+    row["cloud_pos"] = str(ichimoku(p)["cloud_pos"].iat[-1])
     row["expiry"] = int(cfg["watch_days"]) if r["stage"] == "WATCH" else 1     # sessions the order / alert works
     if r["stage"] == "BROKE OUT":
         j = int(r["broke_bar"])

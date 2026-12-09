@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 import numpy as np
 import pandas as pd
@@ -112,23 +113,22 @@ def result(**info):
 def test_daily_sections_in_order():
     text = daily.render(result(), DAILY, "all_nse")
     lines = text.splitlines()
-    heads = [x for x in lines if x.startswith("====") or x.startswith("---- ")]
-    assert heads[0].startswith("====  NSE DAILY  |  Fri 4 Dec 2026  |  orders for Mon 7 Dec  ====")
-    assert [h.split(" (")[0].strip("- ") for h in heads[1:]] == [
-        "1. BUY SETUPS", "1a. EARLY ACCUMULATION", "1c. BAND + CLOUD PULLBACK BUYS",
-        "2. STOCKS IN DISCOUNT, TURNING UP",
-        "3. YOUR PAPER JOURNAL", "WHAT TO DO NEXT"]
-    assert "1. BUY SETUPS (2)" in text and "TURNING UP (2 of 2)" in text
-    jk = next(x for x in lines if x.lstrip().startswith("2  JKCEMENT"))
-    assert jk.endswith("(also a buy setup above)")
-    assert not next(x for x in lines if "TORNTPOWER" in x).endswith("(also a buy setup above)")
-    assert "Also 1 in discount still falling" in text
-    journal_part = text.split("3. YOUR PAPER JOURNAL")[1].split("---- WHAT")[0].strip().splitlines()[1:]
-    assert len(journal_part) <= 3
-    assert journal_part[0].startswith("Open paper trades: 2 (1 waiting for entry); since the last run 1 filled, "
+    assert lines[0] == "NSE DAILY | data Fri 4 Dec 2026 | orders Mon 7 Dec | 478 scanned | 0 missing"
+    assert lines[1] == "Not proven to make money: shortlist only, check the chart."
+    heads = [x for x in lines if x.startswith("---- ")]
+    assert [h.split(" (")[0].strip("- ") for h in heads] == [
+        "1. PRICE ACTION + SMC SETUPS", "2. EARLY ACCUMULATION", "3. BAND + CLOUD PULLBACKS",
+        "4. DISCOUNT ZONES, TURNING UP", "5. JOURNAL"]
+    assert "1. PRICE ACTION + SMC SETUPS (2)" in text and "TURNING UP (2)" in text
+    jk = next(x for x in lines if re.match(r"\s*\d+\s+JKCEMENT ", x) and "%" in x and "/30" not in x)   # zone row
+    assert jk.rstrip().endswith("1")                                    # ALSO: in section 1 too
+    journal_part = text.split("5. JOURNAL")[1].split("Detail:")[0].strip().splitlines()[1:]
+    assert len(journal_part) == 2
+    assert journal_part[0].startswith("Open paper trades: 2 (1 waiting); since the last run 1 filled, "
                                       "1 hit T1, 0 hit T2, 1 stopped.")
-    assert journal_part[-1] == "Too early to judge (12 closed of ~100 needed)."
-    assert lines[-3].startswith("pa take JKCEMENT") and lines[-1].startswith("pa help")
+    assert journal_part[1].endswith("Too early to judge (12 closed of ~100 needed).")
+    assert lines[-1] == "Detail: pa stock SYMBOL | record: pa take/skip SYMBOL"
+    assert max(len(x) for x in lines) <= 130
 
 
 def test_journal_changes_since_last_run():
@@ -166,9 +166,9 @@ def test_daily_run_reuses_todays_results(tmp_path, monkeypatch):
     assert len(calls) == 1 and not first.reused and second.reused and second.saved_at
     assert list(second.candidates["symbol"]) == ["JKCEMENT"] and second.candidates.attrs["session"] == "2026-12-04"
     # display-only settings: reused, rendered with the new value
-    shown = daily.run(settings, dict(DAILY, top_buys=1, top_zones=1), FakeStore(), Reporter.silent(), tmp_path)
+    shown = daily.run(settings, dict(DAILY, rows_setups=1, rows_zones=1), FakeStore(), Reporter.silent(), tmp_path)
     assert len(calls) == 1 and shown.reused
-    assert "TURNING UP (1 of 2)" in daily.render(shown, dict(DAILY, top_buys=1, top_zones=1), "all_nse")
+    assert "TURNING UP (1 of 2)" in daily.render(shown, dict(DAILY, rows_setups=1, rows_zones=1), "all_nse")
     # anything that changes the results: rescan
     daily.run(settings, dict(DAILY, capital=5.0), FakeStore(), Reporter.silent(), tmp_path)
     assert len(calls) == 2
@@ -208,8 +208,8 @@ def test_min_price_in_config_invalidates_the_cache(tmp_path, monkeypatch):
     cli.main(args)
     cli.main(args)
     assert calls == [50.0]
-    cfg.write_text(cfg.read_text().replace("top_buys = 10", "top_buys = 1"))
-    assert "1 more buy setups" not in cli.main(args) and calls == [50.0]          # re-rendered only
+    cfg.write_text(cfg.read_text().replace("rows_zones = 15", "rows_zones = 1"))
+    assert "TURNING UP (1 of 2)" in cli.main(args) and calls == [50.0]           # re-rendered only
     cfg.write_text(cfg.read_text().replace("min_price = 50", "min_price = 20"))
     cli.main(args)
     assert calls == [50.0, 20.0]

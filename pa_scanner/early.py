@@ -1,23 +1,20 @@
-"""`pa` section "EARLY ACCUMULATION": cards and journal rows from the footprint rows of
-the scan (``candidates.attrs["early"]``, one dict per stock with a stage, made by
-pa_scanner.engine.footprints.latest).
+"""Early accumulation rows of the scan (``candidates.attrs["early"]``, one dict per stock
+with a stage, made by pa_scanner.engine.footprints.latest): the full card for
+`pa stock SYMBOL`, the footprint lines, and the journal rows. The daily table is in
+pa_scanner/tables.py (section 2).
 
-Order: TRIGGER cards first, then WATCH, each by ACCUM (high first), at most ``top``.
-Rows whose stop is too far (or missing) get no card, only a count; BROKE OUT stocks
-are listed in one line (late: no order). The journal gets every TRIGGER and every
-NEW WATCH (first day, or the base high moved): kind "early", setup early_trigger /
-early_watch.
+The journal gets every TRIGGER and every NEW WATCH (first day, or the base high moved):
+kind "early", setup early_trigger / early_watch; rows outside the rule (stop more than
+8% away, or the 20-day-low stop) with rule_ok "false".
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import math
-import textwrap
 
 import pandas as pd
 
-from pa_scanner.cards import INDENT, LABEL_WIDTH, TEXT_WIDTH, _pct, _wrapped, short_day, valid_text
+from pa_scanner.cards import INDENT, LABEL_WIDTH, _pct, _wrapped, short_day, valid_text
 from pa_scanner.terminal import BOLD, GREEN, RESET, YELLOW, fmt_inr, stock
 
 KIND = "early"
@@ -31,7 +28,7 @@ LABELS = {
     "tight_near_high": "tight near high",
 }
 NOT_PROVEN = ("Not proven: TRIGGER entries passed the 2022-2024 test (4 of 9 variants, mostly from 2023) but "
-              "lost money in 2025-26 (less than random entries); WATCH alerts failed. output/footprint_research.md")
+              "lost money in 2025-26 (less than random entries); WATCH alerts failed (output/footprint_research.md).")
 
 
 def _paint(text: str, code: str, color: bool) -> str:
@@ -40,16 +37,6 @@ def _paint(text: str, code: str, color: bool) -> str:
 
 def rows(candidates: pd.DataFrame) -> list[dict]:
     return list(candidates.attrs.get("early") or [])
-
-
-def split(early: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
-    """(card rows sorted TRIGGER then WATCH by ACCUM, broke-out rows, skipped rows)."""
-    cards = [r for r in early if r["stage"] in STAGE_ORDER and not r["skip"]]
-    cards.sort(key=lambda r: (STAGE_ORDER[r["stage"]], -r["accum"], stock(r["symbol"])))
-    broke = sorted((r for r in early if r["stage"] == "BROKE OUT"), key=lambda r: r.get("broke_date", ""),
-                   reverse=True)
-    skipped = [r for r in early if r["stage"] in STAGE_ORDER and r["skip"]]
-    return cards, broke, skipped
 
 
 def card(n: int, r: dict, session: dt.date, color: bool = True, capital: float | None = None,
@@ -86,52 +73,19 @@ def card(n: int, r: dict, session: dt.date, color: bool = True, capital: float |
         until = short_day(_ahead(session, int(r.get("expiry", 10))))
         out.append(f"{lead}{''.ljust(LABEL_WIDTH)}If it closes above {fmt_inr(r['pivot'])} on volume, it has broken "
                    f"out (late); watching until {until}.")
+    bad = []
+    if r.get("stop_basis") == "20d low":
+        bad.append("no higher swing low or spring low: the stop is under the 20-day low, outside the rule")
+    if r.get("wide_sl") or (r.get("skip") and r.get("stop_basis") != "20d low"):
+        bad.append(f"stop {r['risk_pct']:.1f}% below the entry, wider than the rule allows")
+    if bad:
+        out += [_paint(x, YELLOW, color) for x in _wrapped("Watch out", bad)]
     return out
 
 
 def _ahead(session: dt.date, n: int) -> dt.date:
     from pa_scanner.data.calendar import nse_sessions_ahead
     return nse_sessions_ahead(session, n)
-
-
-def section(candidates: pd.DataFrame, daily: dict, session: dt.date, color: bool = False,
-            marks: dict | None = None, title: str = "1a. EARLY ACCUMULATION", top: int = 10) -> list[str]:
-    from pa_scanner.daily import rule
-    early = rows(candidates)
-    if "early" not in candidates.attrs:
-        return ["", _paint(rule(title), BOLD, color), "Not computed in this run (pa --fresh)."]
-    shown, broke, skipped = split(early)
-    trig = sum(r["stage"] == "TRIGGER" for r in shown)
-    out = ["", _paint(rule(f"{title} ({trig} TRIGGER, {len(shown) - trig} WATCH)"), BOLD, color)]
-    marks = marks or {}
-    if not shown:
-        out.append("None today.")
-    width = max((len(stock(r["symbol"])) for r in shown[:top]), default=0)
-    for n, r in enumerate(shown[:top], 1):
-        out += card(n, r, session, color, daily.get("capital"), daily.get("risk_pct", 1.0),
-                    daily.get("max_position_pct"), marks.get(stock(r["symbol"]), ""), width)
-    if len(shown) > top:
-        rest = shown[top:]
-        out += _wrap(f"   {len(rest)} more: " + ", ".join(f"{stock(r['symbol'])} ({r['stage']} {r['accum']})"
-                                                         for r in rest[:12]) + (" ..." if len(rest) > 12 else ""))
-    if broke:
-        out += _wrap("Broke out already (late, no order): " + ", ".join(
-            f"{stock(r['symbol'])} {_short(r.get('broke_date'))} {r.get('broke_volx', math.nan):.1f}x vol"
-            for r in broke[:10]) + (f" and {len(broke) - 10} more" if len(broke) > 10 else ""))
-    if skipped:
-        out += _wrap(f"No card for {len(skipped)} (stop too far below the entry, or no swing low to "
-                     "put it under): " + ", ".join(stock(r["symbol"]) for r in skipped[:10])
-                     + (" ..." if len(skipped) > 10 else ""))
-    out += [_paint(x, YELLOW, color) for x in _wrap(NOT_PROVEN)]
-    return out
-
-
-def _wrap(text: str) -> list[str]:
-    return textwrap.wrap(text, width=TEXT_WIDTH, subsequent_indent="   ", break_on_hyphens=False) or [text]
-
-
-def _short(day: str | None) -> str:
-    return short_day(dt.date.fromisoformat(day)) if day else "?"
 
 
 # ---- journal ----------------------------------------------------------------------------------
@@ -141,7 +95,7 @@ def journal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[
     from pa_scanner.journal import _price, bare
     out = []
     for r in rows(candidates):
-        if r["stage"] not in SETUPS or r["skip"] or r["date"] != session:
+        if r["stage"] not in SETUPS or r["date"] != session or pd.isna(r.get("stop", float("nan"))):
             continue
         if r["stage"] == "WATCH" and not r["new_flag"]:
             continue
@@ -153,6 +107,26 @@ def journal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[
             "expiry": str(int(r.get("expiry", 1))), "qty": "", "risk_pct": f"{r['risk_pct']:.2f}",
             "filters": "", "n_filters": "0", "pa": "", "smc": "", "ob": "", "total": str(r["accum"]),
             "tags": " | ".join([f"pattern {r['pattern']}", *r["footprints"]]), "provider": provider,
-            "data_date": session, "my_take": "", "my_note": "", "status": "pending",
+            "data_date": session, "rule_ok": "true" if r.get("rule_ok", not r["skip"]) else "false",
+            "my_take": "", "my_note": "", "status": "pending",
         })
+    return out
+
+
+def stock_lines(symbol: str, prepared: pd.DataFrame, index_close: pd.Series | None, cfg: dict | None = None,
+                tick: float = 0.05) -> list[str]:
+    """`pa stock`: every footprint today, ACCUM, the patterns and the stage."""
+    from pa_scanner.engine import footprints as fpm
+    fp = fpm.compute(prepared, None, index_close, fpm.config(cfg), tick)
+    r = fp.iloc[-1]
+    on = [LABELS[f] for f in fpm.FOOTPRINTS if bool(r[f])]
+    off = [LABELS[f] for f in fpm.FOOTPRINTS if not bool(r[f])]
+    pats = [name for key, name in (("pattern_a", "A base accumulation"), ("pattern_b", "B pullback reclaim"))
+            if bool(r[key])]
+    base = (f"base {int(r['base_length'])} days, {fmt_inr(r['base_low'])} - {fmt_inr(r['base_high'])}"
+            if bool(r["base"]) else "no base")
+    lead = "  " + "Footprints".ljust(12)
+    out = [f"{lead}ACCUM {int(r['accum'])}/10: {', '.join(on) or 'none'}",
+           " " * 14 + f"not: {', '.join(off)}",
+           " " * 14 + f"{base}; pattern {', '.join(pats) or 'none'}; stage {r['stage'] or 'none'}"]
     return out

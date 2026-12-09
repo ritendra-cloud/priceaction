@@ -222,7 +222,8 @@ def watch_out(row, long: bool, fo_warning: bool = False) -> list[str]:
 
 
 def trend_text(row) -> str | None:
-    """'Band green (5/5 EMAs up) | above cloud (green) | MTF 18/25 up', or None without the columns."""
+    """'Band green (5/5 EMAs up) | above cloud (red now, green ahead) | MTF 18/25 up', or None
+    without the columns. "now": the cloud under today's bar; "ahead": the one computed today."""
     up, n = row.get("band_up"), row.get("band_n")
     if up is None or n is None or pd.isna(up) or pd.isna(n):
         return None
@@ -231,7 +232,12 @@ def trend_text(row) -> str | None:
     parts = [f"Band {state} ({up}/{n} EMAs up)"]
     cloud = row.get("cloud_pos")
     if isinstance(cloud, str) and cloud:
-        parts.append(f"{cloud} cloud ({'green' if bool(row.get('cloud_green')) else 'red'})")
+        now = "green" if bool(row.get("cloud_green")) else "red"
+        ahead = row.get("cloud_ahead_green")
+        if ahead is None or (isinstance(ahead, float) and pd.isna(ahead)):
+            parts.append(f"{cloud} cloud ({now})")
+        else:                     # under price (spans of 26 bars ago) and ahead (today's spans)
+            parts.append(f"{cloud} cloud ({now} now, {'green' if bool(ahead) else 'red'} ahead)")
     else:
         parts.append("no cloud yet")
     mtf, mtf_n = row.get("mtf_up"), row.get("mtf_n")

@@ -2,7 +2,7 @@
 
     pa                                            # the daily run (pa_scanner/daily.py), settings in config.toml
     pa take RELIANCE "clean H2"   /   pa skip RELIANCE
-    pa stock RELIANCE                             # one stock: setups, zone, order blocks, structure
+    pa stock RELIANCE                             # one stock: every detail (cards, zone, OBs, MTF, footprints)
     pa journal                                    # the journal report
     pa help                                       # cheat sheet
 
@@ -37,10 +37,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, daily, journal, zones
-from pa_scanner.config import DAILY_DEFAULTS, Settings, ensure_config, load_daily, load_settings
+from pa_scanner import cards, daily, early, journal, tables, zones
+from pa_scanner.config import DAILY_DEFAULTS, Settings, ensure_config, load_daily, load_footprints, load_settings
 from pa_scanner.data.calendar import latest_completed_session
-from pa_scanner.data.store import DailyStore
+from pa_scanner.data.store import MASTER_INDEX, DailyStore
 from pa_scanner.data.universe import UNIVERSES, load_universe
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.setups import find_signals
@@ -219,7 +219,7 @@ def cmd_daily(args) -> str:
     to output/daily_<date>.txt."""
     settings = _watchlist(_settings(args))
     d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
-    d.update(top_buys=args.top, show_shorts=args.shorts, risk_pct=args.risk_pct,
+    d.update(show_shorts=args.shorts, risk_pct=args.risk_pct,
              max_position_pct=args.max_position_pct, capital=args.capital or d["capital"])
     store = _store(settings)
     reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
@@ -241,7 +241,8 @@ def cmd_daily(args) -> str:
     path = out / f"daily_{session.isoformat()}.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(daily.render(result, d, settings.universe, color=False, fo=fo) + "\n", encoding="utf-8")
-    print(f"Saved: {path}", file=sys.stderr)
+    folder = tables.write_csvs(result, d, out, fo=fo)
+    print(f"Saved: {path} and {folder}/ (one CSV per section)", file=sys.stderr)
     return text
 
 
@@ -294,10 +295,11 @@ def cmd_stock(args) -> str:
                                   disabled_source=settings.disabled_source)
     store = _store(settings)
     symbol = args.symbol.upper()
+    early_cfg = load_footprints(getattr(args, "config", None))
     rows, candidates = zones.collect(
         relaxed, symbols=[symbol], backtest=True, update=args.provider != "offline", store=store,
         capital=args.capital, risk_per_trade_pct=args.risk_pct, max_position_pct=args.max_position_pct,
-        patch_nse=args.provider == "nse", include_disabled=False)
+        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg)
     note = None
     try:
         check = skip_check(store.load(symbol), settings,
@@ -305,14 +307,21 @@ def cmd_stock(args) -> str:
         note = check[2] if check else None
     except FileNotFoundError:
         pass
-    trend = None
+    trend = fps = None
     try:
         from pa_scanner.engine.bars import prepare
-        trend = daily.trend_lines(prepare(store.load(symbol)), settings.band_ema_set)
+        prepared = prepare(store.load(symbol))
+        trend = daily.trend_lines(prepared, settings.band_ema_set)
+        try:
+            index_close = store.load(MASTER_INDEX)["close"]
+        except FileNotFoundError:
+            index_close = None
+        fps = early.stock_lines(symbol, prepared, index_close, early_cfg, settings.tick)
     except (FileNotFoundError, ValueError, IndexError):
         pass
     text = daily.stock_report(symbol, rows, candidates, color=use_color(args),
-                              max_position_pct=args.max_position_pct, skip_note=note, trend=trend)
+                              max_position_pct=args.max_position_pct, skip_note=note, trend=trend,
+                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct)
     print(text, flush=True)
     return text
 
@@ -529,9 +538,8 @@ def build_parser() -> argparse.ArgumentParser:
     money.add_argument("--max-position-pct", type=float, help="one position at most this %% (default: config)")
 
     p = sub.add_parser("daily", parents=[common, money],
-                       help="the whole daily routine (also: no arguments at all)")
+                       help="the daily shortlist, one table per module (also: no arguments at all)")
     p.add_argument("--universe", choices=UNIVERSES)
-    p.add_argument("--top", type=int, help="buy cards (default: config top_buys)")
     p.add_argument("--shorts", action="store_true", help="also sell setups (default: config show_shorts)")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.add_argument("-q", "--quiet", action="store_true", help="no live progress line, just the summary")
