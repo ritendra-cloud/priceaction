@@ -284,9 +284,10 @@ def test_daily_header_lists_missing_stocks():
     r = result()
     r.candidates.attrs.update(update={"updated": 2, "cached": 0, "nse_patched": 0, "missing": 1},
                               stale_symbols=["ZZZ"], with_data=3, stale=1)
-    head = daily.render(r, DAILY, "all_nse").splitlines()[:6]
-    assert "Data for Fri 4 Dec: updated 2, filled from NSE 0, still missing 1" in head
-    assert "1 stock has no bar for Fri 4 Dec (suspended or not published yet): ZZZ" in head
+    head = daily.render(r, DAILY, "all_nse").splitlines()[:2]
+    assert head[0] == "NSE DAILY | data Fri 4 Dec 2026 | orders Mon 7 Dec | 478 scanned | 1 missing (ZZZ)"
+    r.candidates.attrs.update(update={"missing": 7}, stale_symbols=[f"S{i}" for i in range(7)])
+    assert daily.render(r, DAILY, "all_nse").splitlines()[0].endswith("7 missing (S0, S1, S2, S3, S4, +2)")
 
 
 def test_stale_stock_is_skipped_with_the_reason():

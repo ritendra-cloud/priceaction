@@ -335,41 +335,14 @@ def test_trigger_card_is_an_order_for_the_next_session():
     assert "Buy above" in text and "101.05" in text and "order valid Wed 9 Dec only" in text
 
 
-def section_of(rows, buys=()):
-    c = pd.DataFrame({"symbol": list(buys)})
-    c.attrs["early"] = rows
-    marks = {b: "(also a buy card above)" for b in buys}
-    return early.section(c, {"capital": 1e6, "risk_pct": 1.0, "max_position_pct": 20}, dt.date(2026, 12, 8),
-                         False, marks)
-
-
-def test_section_trigger_first_then_watch_by_accum_max_ten():
-    rows = [row(f"W{i}", "WATCH", i % 7) for i in range(12)] + [row("T1", "TRIGGER", 3), row("T2", "TRIGGER", 6)]
-    rows += [row("BO", "BROKE OUT", 5, broke_date="2026-12-07", broke_volx=2.3), row("SK", "WATCH", 9, skip="stop")]
-    text = "\n".join(section_of(rows, buys=["T1"]))
-    heads = [x for x in text.splitlines() if re.match(r"\s*\d+\. ", x)]
-    assert len(heads) == 10
-    assert heads[0].split()[1] == "T2" and heads[1].split()[1] == "T1" and "(also a buy card above)" in heads[1]
-    accums = [int(h.split("ACCUM ")[1].split("/")[0]) for h in heads[2:]]
-    assert accums == sorted(accums, reverse=True)
-    assert "(2 TRIGGER, 12 WATCH)" in text and "4 more:" in text
-    assert "Broke out already (late, no order): BO Mon 7 Dec 2.3x vol" in text
-    assert "No card for 1" in text and "Not proven" in text
-
-
-def test_section_without_footprint_rows():
-    c = pd.DataFrame()
-    assert "Not computed" in "\n".join(early.section(c, {}, dt.date(2026, 12, 8)))
-    assert "None today." in "\n".join(section_of([]))
-
-
-def test_journal_rows_trigger_and_new_watch_only():
+def test_journal_rows_trigger_new_watch_and_flagged_rows():
     c = pd.DataFrame()
     c.attrs["early"] = [row("A", "TRIGGER", 5), row("B", "WATCH", 4), row("C", "WATCH", 4, new_flag=False),
                         row("D", "WATCH", 4, skip="stop 9%"), row("E", "BROKE OUT", 4)]
+    c.attrs["early"][3]["rule_ok"] = False
     out = early.journal_rows(c, "yahoo", "2026-12-08")
-    assert [(r["symbol"], r["setup"], r["expiry"]) for r in out] == [("A", "early_trigger", "1"),
-                                                                     ("B", "early_watch", "10")]
+    assert [(r["symbol"], r["setup"], r["expiry"], r["rule_ok"]) for r in out] == [
+        ("A", "early_trigger", "1", "true"), ("B", "early_watch", "10", "true"), ("D", "early_watch", "10", "false")]
     assert all(r["kind"] == "early" and r["total"] in ("5", "4") for r in out)
     assert set(out[0]) == set(journal.ENTRY_COLUMNS + journal.DECISION_COLUMNS + ["status"])
 

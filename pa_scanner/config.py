@@ -49,6 +49,7 @@ VALIDATION_DISABLED = [
 
 DAILY_DEFAULTS: dict = {
     "universe": "all_nse", "capital": 1000000.0, "risk_pct": 1.0, "max_position_pct": 20.0,
+    "rows_setups": 15, "rows_early": 15, "rows_band": 15, "rows_zones": 15,
     "top_buys": 10, "top_zones": 15, "show_shorts": False, "show_falling": False,
     "min_price": 50.0, "min_turnover_cr": 5.0, "min_bars": 250,
 }
@@ -58,11 +59,15 @@ DAILY_TEMPLATE = """\
 # never overwritten.
 [daily]
 universe = "all_nse"        # nifty50, nifty500, top1000, all_nse, curated, ...
-capital = 1000000           # rupees, for the quantity on each card
+capital = 1000000           # rupees, for the quantity in `pa stock`
 risk_pct = 1.0              # risk per trade, % of capital
 max_position_pct = 20       # one position at most this % of capital
-top_buys = 10               # buy cards shown
-top_zones = 15              # discount rows shown
+rows_setups = 15            # pa table rows: 1 price action + SMC setups
+rows_early = 15             #                2 early accumulation
+rows_band = 15              #                3 band + cloud pullbacks
+rows_zones = 15             #                4 discount zones, turning up
+top_buys = 10               # pa scan: cards shown (old view)
+top_zones = 15              # pa zones: rows shown (old view)
 show_shorts = false         # also sell setups (F&O stocks only)
 show_falling = false        # also list discount stocks that are still falling
 min_price = 50              # skip stocks below this price, rupees

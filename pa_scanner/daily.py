@@ -2,10 +2,9 @@
 
     a) data update        (the scan's own update: pa_scanner.scanner.scan)
     b) journal update     (outcomes of earlier signals; today's signals recorded)
-    c) buy setups         (the scan's cards, pa_scanner/cards.py), then early accumulation
-                          (pa_scanner/early.py, engine/footprints.py, config [footprints])
-    d) discount zone list (section A of pa_scanner/zones.py)
-    e) journal summary
+    c) one compact table per module (pa_scanner/tables.py): 1 price action + SMC
+       setups, 2 early accumulation, 3 band + cloud pullbacks, 4 discount zones
+       turning up, 5 journal (2 lines); each section also as CSV in output/<date>/
 
 One scan does a), c) and d) together. Its results are cached per session in
 output/daily_cache_<date>.pkl and reused (no download, no rescan) only when
@@ -18,7 +17,8 @@ of it: changing them re-renders the saved results. Incomplete data (more than
 a rescan; `pa daily --refresh` also downloads again.
 The whole text also goes to output/daily_<date>.txt.
 
-Also here: ``stock_report`` (`pa stock SYMBOL`) and ``HELP`` (`pa help`).
+Also here: ``stock_report`` (`pa stock SYMBOL`, the one place with the full cards)
+and ``HELP`` (`pa help`).
 """
 
 from __future__ import annotations
@@ -33,27 +33,25 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, early, journal, zones
+from pa_scanner import PROJECT_ROOT, cards, early, journal, tables, zones
 from pa_scanner.config import load_footprints
 from pa_scanner.data.universe import load_universe
-from pa_scanner.data.calendar import latest_completed_session, next_nse_session
+from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.terminal import (
-    BOLD, GREEN, RESET, STALE_WARN_SHARE, YELLOW, completeness_lines, fmt_inr, stock,
+    BOLD, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, stock,
 )
 
 WIDTH = 78
 HELP = """\
-pa                      the daily run: new data, buy setups, discount stocks, your journal
+pa                      the daily shortlist: one table per module, also as CSV in output/<date>/
+pa --fresh              the same, rescanning even if today's results could be reused
+pa stock SYMBOL         every detail of one stock: entry, stop, targets, quantity, why,
+                        watch out, trend, zone, order blocks, MTF grid, footprints
 pa take SYMBOL [note]   record that you took today's trade in SYMBOL
 pa skip SYMBOL [note]   record that you passed on it
-pa stock SYMBOL         everything about one stock today: setups, zone, order blocks, structure
 pa journal              how the paper trades have done so far
-pa zones                the full discount list (pa zones --zone premium for the other end)
-pa band                 every band + Ichimoku cloud pullback setup today, as cards
-pa scan                 all setups as cards (--table for the wide table, --details for more)
 pa help                 this sheet
-Settings live in config.toml in the project folder; a flag overrides them for one run,
-e.g. pa scan --universe nifty500. Every command lists its flags with -h (pa scan -h)."""
+Settings (rows per section, capital, universe, ...) live in config.toml in the project folder."""
 
 
 @dataclasses.dataclass
@@ -181,7 +179,7 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
         bar.advance(1)
     after = journal.read(journal_path)
     info = journal_changes(before, after)
-    signals = [r for r in after if r["kind"] == "signal"]
+    signals = [r for r in after if r["kind"] == "signal" and r.get("rule_ok") != "false"]
     closed = [float(r["r_scaled"]) for r in signals if r["status"] == "closed" and r["r_scaled"]]
     days = len({r["added_on"] for r in signals})
     info["summary"] = (f"So far: {len(signals):,} signals over {days} scan day{'s' if days != 1 else ''}, "
@@ -196,94 +194,10 @@ def _paint(text: str, code: str, color: bool) -> str:
     return f"{code}{text}{RESET}" if color else text
 
 
-def rule(title: str, char: str = "-") -> str:
-    """'---- title -----...' padded to WIDTH."""
-    head = f"{char * 4}  {title}  " if char == "=" else f"{char * 4} {title} "
-    return head + char * max(4, WIDTH - len(head))
-
-
-def journal_lines(info: dict) -> list[str]:
-    """At most 3 lines."""
-    since = (f"since the last run {info['filled']} filled, {info['t1']} hit T1, {info['t2']} hit T2, "
-             f"{info['stopped']} stopped")
-    out = [f"Open paper trades: {info['open']} ({info['waiting']} waiting for entry); {since}."]
-    if info.get("summary"):
-        out.append(info["summary"] + ".")
-    if info["closed"] < journal.MIN_CLOSED:
-        out.append(f"Too early to judge ({info['closed']} closed of ~{journal.MIN_CLOSED} needed).")
-    else:
-        out.append("Enough closed trades to start judging: run `pa journal` for the full report.")
-    return out
-
-
-def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
+def render(result: DailyResult, daily: dict, universe: str = "", color: bool = False,
            fo: set[str] | None = None) -> str:
-    c, rows = result.candidates, result.zone_rows
-    attrs = c.attrs
-    session = dt.date.fromisoformat(attrs["session"])
-    scanned = attrs.get("scanned", 0)
-    out = [_paint(rule(f"NSE DAILY  |  {cards.long_day(session)}  |  orders for "
-                       f"{cards.short_day(next_nse_session(session))}", "="), BOLD, color),
-           f"{universe}: {fmt_inr(scanned, 0)} stocks scanned  |  capital {fmt_inr(daily['capital'], 0)}, risk "
-           f"{daily['risk_pct']:g}% ({fmt_inr(daily['capital'] * daily['risk_pct'] / 100, 0)}) per trade",
-           "Setups and zones are not proven to make money: use your judgment."]
-    out += completeness_lines(attrs, session, color)
-
-    # 1. buy setups
-    buys = cards.side_rows(c, "BUY")
-    shown = buys.head(daily["top_buys"])
-    out += ["", _paint(rule(f"1. BUY SETUPS ({len(buys)})"), BOLD, color)]
-    out += cards.side_lines(buys, session, "BUY", daily["top_buys"], color, daily["max_position_pct"],
-                            more="pa scan --top {n}")
-
-    # 1a. early accumulation (footprints before the breakout)
-    shown_buys = set(shown["symbol"].map(stock)) if not shown.empty else set()
-    early_marks = {stock(s): "(also a buy card above)" if stock(s) in shown_buys else "(also a buy setup: pa scan)"
-                   for s in (buys["symbol"] if not buys.empty else [])}
-    out += early.section(c, daily, session, color, early_marks)
-    if daily["show_shorts"]:
-        sells = cards.side_rows(c, "SELL", fo=fo)
-        out += ["", _paint(rule(f"1b. SELL SETUPS, F&O STOCKS ONLY ({len(sells)})"), BOLD, color)]
-        if fo is None:
-            out.append(_paint(cards.FO_HELP.format(path=cards.FO_FILE), YELLOW, color))
-        out += cards.side_lines(sells, session, "SELL", daily["top_buys"], color, daily["max_position_pct"],
-                                fo_warning=fo is None, more="pa scan --shorts --top {n}")
-
-    # 1c. band + cloud pullback (all of them, also those beyond the top cards)
-    marks_cards = {stock(s): "(card above)" for s in shown["symbol"]} if not shown.empty else {}
-    out += band_section(c, "BUY", "1c. BAND + CLOUD PULLBACK BUYS", max(daily["top_buys"], 15), color, marks_cards)
-    if daily["show_shorts"]:
-        out += band_section(c, "SELL", "1d. BAND + CLOUD PULLBACK SELLS, F&O ONLY", max(daily["top_buys"], 15),
-                            color, fo=fo)
-
-    # 2. discount, turning up
-    a, b = zones.select(rows, "discount")
-    top = daily["top_zones"]
-    marks = {stock(s): "(also a buy setup above)" for s in shown["symbol"]} if not shown.empty else {}
-    out += ["", _paint(rule(f"2. STOCKS IN DISCOUNT, TURNING UP ({min(top, len(a))} of {len(a)})"), BOLD, color)]
-    if a.empty:
-        out.append("None today.")
-    else:
-        out += zones.table(a.head(top), True, color=color, marks=marks)
-        if len(a) > top:
-            out.append(f"   {len(a) - top} more: pa zones --top {len(a)}")
-    if daily["show_falling"]:
-        out += ["", _paint(rule(f"2b. IN DISCOUNT, STILL FALLING ({min(top, len(b))} of {len(b)})"), BOLD, color)]
-        out += zones.table(b.head(top), True, color=color, marks=marks) if not b.empty else ["None today."]
-    else:
-        out.append(f"Also {len(b)} in discount still falling (show_falling = true in config.toml lists them).")
-    out.append("Discount = cheap within the recent swing range, not a buy signal.")
-
-    # 3. journal
-    out += ["", _paint(rule("3. YOUR PAPER JOURNAL"), BOLD, color)] + journal_lines(result.journal)
-
-    # what next
-    example = stock(shown["symbol"].iloc[0]) if not shown.empty else "SYMBOL"
-    out += ["", _paint(rule("WHAT TO DO NEXT"), BOLD, color),
-            f"pa take {example}".ljust(24) + "record that you took a trade",
-            f"pa skip {example}".ljust(24) + "record that you passed",
-            "pa help".ljust(24) + "all commands"]
-    return "\n".join(out)
+    """The shortlist text (pa_scanner/tables.py). ``universe`` is kept for callers; not shown."""
+    return tables.render(result, daily, color=color, fo=fo)
 
 
 # ---- band + cloud pullback ------------------------------------------------------------------
@@ -297,41 +211,6 @@ def band_candidates(candidates: pd.DataFrame) -> pd.DataFrame:
         return candidates
     out = candidates[candidates["setup"].isin(BAND_SETUPS)].copy()
     out.attrs = dict(candidates.attrs)
-    return out
-
-
-def band_table(rows: pd.DataFrame, long: bool = True, marks: dict | None = None) -> list[str]:
-    """One line per stock: rating, entry, stop, T3, days since the breakout, H1/H2, trendline, trend."""
-    import re
-    marks = marks or {}
-    head = (f" #  {'STOCK':<12}{'RATING':>7}  {'BUY ABOVE' if long else 'SELL BELOW':>10}  {'STOP':>10}  "
-            f"{'RISK':>5}  {'T3':>10}  {'BROKE OUT':>9}  {'BAR':<6} {'TRENDLINE':<9}  TREND")
-    out = [head]
-    for n, (_, r) in enumerate(rows.iterrows(), 1):
-        tags = cards._tags(r)
-        ago = next((m.group(1) for t in tags if (m := re.match(r"band breakout (\d+) bars ago", t))), "?")
-        bar = next((t for t in tags if re.fullmatch(r"(High|Low) [12]", t)), "")
-        bar = bar.replace("High ", "H").replace("Low ", "L")
-        trend = cards.trend_text(r) or ""
-        trend = trend.replace(" EMAs up", "").replace("Band ", "band ").replace(" up", "")
-        out.append(f"{n:>2}  {stock(r['symbol']):<12}{int(r['total']):>4}/30  {fmt_inr(r['entry_stop']):>10}  "
-                   f"{fmt_inr(r['stop_loss']):>10}  {r['risk_pct']:>4.1f}%  {fmt_inr(r['t3']):>10}  "
-                   f"{ago + 'd ago':>9}  {bar:<6} {'yes' if 'trendline break' in tags else 'no':<9}  {trend}"
-                   + (f"  {marks[stock(r['symbol'])]}" if stock(r["symbol"]) in marks else ""))
-    return out
-
-
-def band_section(c: pd.DataFrame, side: str, title: str, top: int, color: bool,
-                 marks: dict | None = None, fo: set[str] | None = None) -> list[str]:
-    rows = cards.side_rows(band_candidates(c), side, fo=fo if side == "SELL" else None)
-    out = ["", _paint(rule(f"{title} ({len(rows)})"), BOLD, color)]
-    if rows.empty:
-        return out + ["None today."]
-    out += band_table(rows.head(top), long=side == "BUY", marks=marks)
-    if len(rows) > top:
-        out.append(f"   {len(rows) - top} more: pa band")
-    out.append("Breakout above the EMA band and the cloud, then a pullback; full cards: pa band. "
-               "Not proven: none of 8 variants passed the 2022-2024 test.")
     return out
 
 
@@ -355,9 +234,13 @@ def trend_lines(prepared: pd.DataFrame, ema_set: str = "20-60") -> list[str]:
            f"(EMA {ema_set}): top {fmt_inr(f['band_top'].iat[i])}, bottom {fmt_inr(f['band_bottom'].iat[i])}"]
     out += [lead + x for x in cards._join_parts(emas, cards.TEXT_WIDTH - 14)]
     if f["cloud_pos"].iat[i]:
-        out.append(f"  {'Cloud'.ljust(12)}close {f['cloud_pos'].iat[i]} the cloud "
-                   f"({'green' if f['cloud_green'].iat[i] else 'red'}): top {fmt_inr(f['cloud_top'].iat[i])}, "
+        colour = lambda green: "green" if green else "red"                # noqa: E731
+        out.append(f"  {'Cloud'.ljust(12)}close {f['cloud_pos'].iat[i]} the cloud: top {fmt_inr(f['cloud_top'].iat[i])}, "
                    f"bottom {fmt_inr(f['cloud_bottom'].iat[i])}")
+        out.append(f"{lead}under today: {colour(f['cloud_green'].iat[i])} (span A {fmt_inr(f['cloud_a'].iat[i])}, "
+                   f"span B {fmt_inr(f['cloud_b'].iat[i])}, computed 26 sessions ago)")
+        out.append(f"{lead}ahead: {colour(f['ahead_green'].iat[i])} (span A {fmt_inr(f['span_a'].iat[i])}, "
+                   f"span B {fmt_inr(f['span_b'].iat[i])}, computed today, drawn 26 bars ahead)")
     else:
         out.append(f"  {'Cloud'.ljust(12)}not formed yet (needs 78 bars)")
     for label, pre, kind, word in (("Trendline", "dl_", "down", "trendline_break_up"),
@@ -385,8 +268,11 @@ def trend_lines(prepared: pd.DataFrame, ema_set: str = "20-60") -> list[str]:
 
 def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, color: bool = False,
                  max_position_pct: float | None = 20, skip_note: str | None = None,
-                 trend: list[str] | None = None) -> str:
-    """One stock: zone, structure, order blocks, liquidity, and a card per setup today."""
+                 trend: list[str] | None = None, footprints: list[str] | None = None,
+                 capital: float | None = None, risk_pct: float = 1.0) -> str:
+    """The one place for detail: zone, structure, order blocks, liquidity, trend (band,
+    cloud, trendlines, MTF grid), footprints, and the full card of every module that
+    fires today (price action / SMC, band + cloud, early accumulation)."""
     name = stock(symbol.upper())
     session = dt.date.fromisoformat(candidates.attrs["session"])
     match = rows[rows["symbol"] == name] if not rows.empty else rows
@@ -437,16 +323,22 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             out += [" " * 14 + x for x in body[1:]]
     if trend:
         out += trend
+    if footprints:
+        out += footprints
     out.append("")
     setups = []
     for side in ("BUY", "SELL"):
         found = cards.side_rows(candidates, side)
         found = found[found["symbol"].map(stock) == name] if not found.empty else found
         setups += [row for _, row in found.iterrows()]
-    if not setups:
+    mine = [r for r in early.rows(candidates) if stock(r["symbol"]) == name and r["stage"] in early.STAGE_ORDER
+            and not pd.isna(r.get("stop", float("nan")))]
+    if not setups and not mine:
         out.append("No setup fires today.")
     for n, row in enumerate(setups, 1):
         out += cards.card(n, row, session, color, max_position_pct) + [""]
+    for n, r in enumerate(mine, len(setups) + 1):
+        out += early.card(n, r, session, color, capital, risk_pct, max_position_pct) + [""]
     if out[-1] == "":
         out.pop()
     return "\n".join(out)

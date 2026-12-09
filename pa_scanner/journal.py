@@ -14,6 +14,12 @@ Early accumulation (pa_scanner/early.py): every TRIGGER card and every new WATCH
 (buy stop above the day's high, 1 bar) or early_watch (buy stop above the base high,
 valid 10 bars); TOTAL holds its ACCUM score. Same outcome rules.
 
+rule_ok: "false" for rows `pa` shows although they break their setup's own rule
+(a band + cloud stop more than 8% away; an early-accumulation stop more than 8%
+away or under the 20-day low because there is no swing low). The report keeps
+them out of every group but their own, so research results are not mixed.
+Older rows have it blank (= true).
+
 Baseline: each scan day also adds 5 random liquid stocks (they passed the
 same skip checks as the scan) with a long "random" signal on the last bar:
 buy stop one tick above its high, stop one tick below its low, 1 bar to
@@ -64,7 +70,7 @@ MIN_DAYS = 90             # ... over at least this many calendar days
 ENTRY_COLUMNS = [
     "added_on", "kind", "symbol", "setup", "signal_date", "side", "setups", "confluence",
     "close", "entry", "stop", "t1", "t2", "t3", "t3_basis", "expiry", "qty", "risk_pct",
-    "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "provider", "data_date",
+    "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "provider", "data_date", "rule_ok",
 ]
 RATING_COLUMNS = ["pa", "smc", "ob", "total", "tags"]      # added later: older rows keep blanks
 DECISION_COLUMNS = ["my_take", "my_note"]
@@ -131,6 +137,11 @@ def _price(x) -> str:
     return "" if x is None or pd.isna(x) else f"{float(x):.2f}"
 
 
+def _flag(x) -> str:
+    """rule_ok cell: "false" only for an explicit False."""
+    return "false" if x is False or (isinstance(x, (bool, np.bool_)) and not x) else "true"
+
+
 def _r(x) -> str:
     return "" if x is None or pd.isna(x) else f"{float(x):.4f}"
 
@@ -157,7 +168,8 @@ def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[d
             "n_filters": str(int(c.get("n_filters", 0) or 0)),
             **{k: _int(c.get(k)) for k in ("pa", "smc", "ob", "total")},
             "tags": "" if pd.isna(c.get("tags", "")) else str(c.get("tags", "")), "provider": provider,
-            "data_date": session, "my_take": "", "my_note": "", "status": "pending",
+            "data_date": session, "rule_ok": _flag(c.get("rule_ok", True)),
+            "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
 
@@ -192,7 +204,7 @@ def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd
             "t3_basis": targets["t3_basis"], "expiry": "1", "qty": "",
             "risk_pct": f"{(entry - stop) / entry * 100:.2f}", "filters": " ".join(passed),
             "n_filters": str(len(passed)), **{k: str(score[k]) for k in ("pa", "smc", "ob", "total")},
-            "tags": score["tags"], "provider": provider, "data_date": session,
+            "tags": score["tags"], "provider": provider, "data_date": session, "rule_ok": "true",
             "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
@@ -390,6 +402,7 @@ def frame(path: str | Path = JOURNAL_FILE) -> pd.DataFrame:
     for col in ("r_t1", "r_t2", "r_t3", "r_scaled", "pa", "smc", "ob", "total"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["n_filters"] = pd.to_numeric(df["n_filters"], errors="coerce").fillna(0).astype(int)
+    df["ok"] = df["rule_ok"] != "false"
     return df
 
 
@@ -417,7 +430,7 @@ def summary_line(path: str | Path = JOURNAL_FILE) -> str | None:
     df = frame(path)
     if df.empty:
         return None
-    sig, rnd = df[df.kind == "signal"], df[df.kind == RANDOM]
+    sig, rnd = df[(df.kind == "signal") & df.ok], df[df.kind == RANDOM]
     closed = sig[sig.status == "closed"]
     rnd_closed = rnd[rnd.status == "closed"]
 
@@ -431,9 +444,10 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
     df = frame(path)
     if df.empty:
         return f"Paper journal: no rows yet ({path}). Every scan adds its signals."
-    sig = df[df.kind == "signal"]
+    sig = df[(df.kind == "signal") & df.ok]
     rnd = df[df.kind == RANDOM]
-    early = df[df.kind == EARLY]
+    early = df[(df.kind == EARLY) & df.ok]
+    broken = df[~df.ok]
     days = sorted(df.added_on.unique())
     span = (dt.date.fromisoformat(days[-1]) - dt.date.fromisoformat(days[0])).days
     decided = sig[sig.status != "pending"]
@@ -442,7 +456,8 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
     out = [
         f"PAPER JOURNAL  ({path})",
         f"Days tracked  : {len(days)} ({days[0]} to {days[-1]})",
-        f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries, {len(early):,} early accumulation)",
+        f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries, {len(early):,} early accumulation, "
+        f"{len(broken):,} outside the rules)",
         f"Triggered     : " + (f"{len(triggered) / len(decided):.0%} of {len(decided):,} with a decided entry "
                                f"({(decided.status == 'expired').sum():,} expired, "
                                f"{(sig.status == 'pending').sum():,} still waiting)" if len(decided) else "none decided yet"),
@@ -456,7 +471,8 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
         ("my skip", sig[sig.my_take == "skip"]), ("random baseline", rnd), ("", None),
         ("early: TRIGGER", early[early.setup == "early_trigger"]),
         ("early: WATCH (alert)", early[early.setup == "early_watch"]),
-        ("early: ACCUM >= 6", early[early.total >= 6]), ("", None),
+        ("early: ACCUM >= 6", early[early.total >= 6]),
+        ("outside the rules (wide SL, 20d low)", broken), ("", None),
     ]
     groups += [(f"setup: {SETUP_NAMES.get(s, s)}", g) for s, g in sig.groupby("setup")]
     groups.append(("", None))

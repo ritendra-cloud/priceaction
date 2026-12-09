@@ -50,7 +50,8 @@ CANDIDATE_COLUMNS = [
     "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "ob_stop",
     "stock_trades", "stock_win_rate", "stock_avg_r",
     "universe_trades", "universe_win_rate", "universe_avg_r", "score", "bse_rows",
-    "band_up", "band_n", "cloud_pos", "cloud_green", "mtf_up", "mtf_n", "disabled",
+    "band_up", "band_n", "cloud_pos", "cloud_green", "cloud_ahead_green", "mtf_up", "mtf_n", "rule_ok",
+    "disabled",
 ]
 BAND_SETUPS = set(band_cloud.SETUP.values())
 MAX_POSITION_PCT = 20.0       # default cap: one position at most 20% of capital
@@ -222,6 +223,7 @@ def _candidate_rows(
             "always_in": int(prepared["always_in"].iat[b]),
             "orders_left": int(sig.orders_left), "expiry": int(sig.expiry),
             "filters": " ".join(passed), "n_filters": len(passed), "_bar": b, "_direction": int(sig.direction),
+            "rule_ok": bool(getattr(sig, "rule_ok", True)),
         })
         if sig.setup in ratings.SMC_OB.values():                 # T3 from the SMC levels
             rows[-1].update(t3=float(sig.t3), t3_basis=sig.t3_basis)
@@ -391,14 +393,17 @@ def scan(
                     smc = ratings.smc_ob_signals(features[0], prepared.index, settings.tick)
                     smc = smc[~smc["setup"].isin(set(disabled))]
                     band = band_cloud.features(prepared, settings.band_ema_set)
-                    bsig = band_cloud.signals(prepared, band, settings.tick,
-                                              trendline_required=settings.band_trendline_required)
+                    bsig = band_cloud.signals(prepared, band, settings.tick,       # wide stops shown, flagged
+                                              trendline_required=settings.band_trendline_required, wide=True)
                     bsig = bsig[~bsig["setup"].isin(set(disabled))]
                     extra = [x for x in (smc, bsig) if len(x)]
                     if extra:
                         signals = pd.concat([signals, *extra], ignore_index=True).sort_values(
                             ["bar", "setup"], kind="stable").reset_index(drop=True)
-                    found[symbol] = signals[signals["bar"] < len(prepared) - 1]
+                    rule_ok = (signals["rule_ok"].fillna(True).astype(bool) if "rule_ok" in signals
+                               else pd.Series(True, index=signals.index))
+                    signals = signals.assign(rule_ok=rule_ok)
+                    found[symbol] = signals[(signals["bar"] < len(prepared) - 1) & rule_ok]   # HIST stats: rules only
                     live = open_candidates(prepared, signals, lookback)
                     rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, ctx,
                                            features=features, band=band)
