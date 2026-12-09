@@ -116,13 +116,22 @@ class FakeYahoo:
     def __init__(self, truth: dict[str, pd.DataFrame]):
         self.truth = truth
         self.calls: list[tuple[list[str], str]] = []
+        self.ends: list[str | None] = []
 
     def __call__(self, tickers, start=None, end=None, **kwargs):
-        assert kwargs["group_by"] == "ticker" and kwargs["auto_adjust"] is True
+        assert kwargs.get("group_by", "ticker") == "ticker" and kwargs["auto_adjust"] is True
+        single = isinstance(tickers, str)
+        tickers = [tickers] if single else tickers
         self.calls.append((list(tickers), str(start)))
-        parts = {t: self.truth[t].loc[pd.Timestamp(start):] for t in tickers if t in self.truth}
+        self.ends.append(end)
+        stop = pd.Timestamp(end) - pd.Timedelta(days=1) if end else None     # end is EXCLUSIVE, as in yfinance
+        parts = {t: self.truth[t].loc[pd.Timestamp(start):stop] for t in tickers if t in self.truth}
         if not parts:
             return pd.DataFrame()
+        if single:                       # yf.download("X.NS"): columns (Price, Ticker)
+            frame = parts[tickers[0]].copy()
+            frame.columns = pd.MultiIndex.from_product([frame.columns, tickers])
+            return frame
         return pd.concat(parts, axis=1)  # columns: (Ticker, Price)
 
 
@@ -210,21 +219,25 @@ def test_small_revision_is_not_a_break(env):
 
 
 class FakeNSE:
-    def __init__(self, close: float):
+    """One bhavcopy row per symbol: ``close`` and NSE's previous close ``prev_close``."""
+
+    def __init__(self, close: float, prev_close: float = float("nan")):
         self.close = close
+        self.prev_close = prev_close
 
     def get(self, identity, session):
         return CanonicalOHLCVRecord(
             symbol=identity.nse_symbol, exchange="NSE", session=session, open=self.close,
             high=self.close + 1, low=self.close - 1, close=self.close, volume=5.0,
-            source="NSE_EOD", adjustment_state="RAW", fetched_at="", series="EQ")
+            source="NSE_EOD", adjustment_state="RAW", fetched_at="", series="EQ",
+            prev_close=self.prev_close)
 
 
 def test_nse_patch_then_overwritten_by_yahoo(env):
     store, truth, fake = env
     yahoo_late = truth["AAA.NS"].loc[:"2026-12-03"]
     save(store, "AAA.NS", yahoo_late)
-    store._nse_provider = FakeNSE(close=999.0)
+    store._nse_provider = FakeNSE(close=999.0, prev_close=float(yahoo_late["Close"].iloc[-1]))
 
     result = store.patch_latest_from_nse_eod(["AAA", "^NSEI"])
     assert result["patched"] == ["AAA.NS"] and result["skipped"] == ["^NSEI"]

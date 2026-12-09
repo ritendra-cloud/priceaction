@@ -196,9 +196,9 @@ index → "Index Constituent").
 
 Options shared by all commands:
 
-- `--provider yahoo` (default) updates the history from Yahoo first;
-  `nse` also fills the latest session from the official NSE bhavcopy when
-  Yahoo is late; `offline` uses what is stored.
+- `--provider yahoo` (default) updates the history from Yahoo first and
+  fills the latest session from the official NSE bhavcopy where Yahoo is
+  late (`nse` does the same); `offline` uses what is stored.
 - `--target-r` profit target in multiples of risk (default 2).
 - `--config` another `config.toml`; `--out` another output folder.
 
@@ -225,7 +225,7 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
 
     [1/4] Checking data store ... 2,612 symbols, 2,560 already up to date for Fri 4 Dec 2026
     [2/4] Downloading 52 symbols
-    Downloading  [####################]  2,612/2,612  100%  ok 48  cached 2,560  failed 4  3.1/s  done in 17s
+    Downloading  [####################]  2,612/2,612  100%  updated 48  cached 2,560  filled from NSE 41  still missing 8  3.1/s  done in 17s
     Failed: 4 symbols (full list: output/failed_2026-12-04.txt)
     [3/4] Scanning setups
     [4/4] Backtest stats
@@ -236,8 +236,22 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
   starts too late is re-downloaded from history_start once ("backfilled");
   if Yahoo has nothing earlier, `full_history_from` in
   `data_store_meta.json` stops it being tried again.
-- Symbols Yahoo had no data for are not asked again for 24 hours
-  ("skipped"); failed and skipped symbols with reasons go to
+- Every symbol must end with a bar for the latest completed session
+  ("updated" counts only those). Yahoo is asked with end = session + 1 day
+  (yf.download's end is exclusive). Symbols whose download failed on a
+  network or rate-limit error (429, "Too Many Requests") get a second pass
+  one by one (waits 1, 2, 4 s, at most 3 tries). Symbols Yahoo answered
+  without the bar (not published yet) and those still failing are filled
+  from that day's NSE bhavcopy ("filled from NSE", source `nse_eod`; one
+  file for all stocks), but only when the stored file ends on the previous
+  session and NSE's previous close matches the stored close within 2%. A
+  bigger difference means a corporate action: the row is not added and the
+  stock is downloaded in full from Yahoo on the next run. The next Yahoo
+  update replaces NSE rows with Yahoo's. Before the evening NSE has not
+  posted the file: one line says so. What is left is "still missing".
+- Symbols Yahoo had no data at all for are not asked again for 24 hours
+  ("skipped"); a network or rate-limit failure never causes that. Failed,
+  skipped and still-missing symbols with reasons go to
   `output/failed_<date>.txt`.
 - On a terminal each bar redraws one line (at most 10 times a second, with
   an ETA after 3 seconds). Piped, or with `--quiet`, each phase prints one
@@ -246,8 +260,11 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
 - The header shows the provider (`OFFLINE: ...` with `--provider offline`),
   where the stored data came from (`Data source: yahoo 2,540, nse_eod 20,
   legacy 52`, from `data/research_history/data_store_meta.json`; files saved
-  before that record existed count as legacy) and a yellow warning when more
-  than 5% of the stored symbols end before the latest session.
+  before that record existed count as legacy), the true counts ("Data for
+  Tue 8 Dec: updated 2,380, filled from NSE 41, still missing 8") and every
+  stock without the session's bar by name ("8 stocks have no bar for Tue 8
+  Dec (suspended or not published yet): X, Y, Z ..."; yellow when more than
+  5% of the stored symbols). Those stocks are skipped with that reason.
 
 ### Default output: cards
 

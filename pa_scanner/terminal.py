@@ -33,7 +33,7 @@ FOOTER = "Entries are stop orders for the next session. If not triggered, the se
 SKIP_LABELS = {
     "low_price": "low price", "low_turnover": "low turnover", "too_few_bars": "short history",
     "corporate_action": "corporate action",
-    "stale": "no recent data", "no_data": "no data", "error": "errors",
+    "stale": "no bar for the session", "no_data": "no data", "error": "errors",
 }
 
 
@@ -213,6 +213,48 @@ def _day(iso: str | None) -> str:
     return f"{d:%a} {d.day} {d:%b %Y}"
 
 
+MISSING_NAMES_SHOWN = 12
+
+
+def completeness_lines(attrs: dict, session: dt.date, color: bool) -> list[str]:
+    """Header lines on the latest session's data, from the scan attrs:
+
+    Data for Tue 8 Dec: updated 2,380, filled from NSE 41, still missing 8
+    NSE bhavcopy for Tue 8 Dec is not published yet (...)          (when it was not)
+    8 stocks have no bar for Tue 8 Dec (suspended or not published yet): X, Y, Z ...
+    2 not filled from NSE (previous close differs >2% from ours: corporate action?) ...
+    The "no bar" line is yellow when more than 5% of the stored stocks are behind.
+    """
+    day = f"{session:%a} {session.day} {session:%b}"
+    out = []
+    counts = attrs.get("update") or {}
+    if "updated" in counts:                          # this scan ran the update
+        out.append(f"Data for {day}: updated {fmt_inr(counts['updated'], 0)}"
+                   + (f" (+{fmt_inr(counts['cached'], 0)} already up to date)" if counts.get("cached") else "")
+                   + f", filled from NSE {fmt_inr(counts.get('nse_patched', 0), 0)}"
+                   f", still missing {fmt_inr(counts.get('missing', 0), 0)}")
+    if attrs.get("nse_status"):
+        out.append(attrs["nse_status"] + ".")
+    names = attrs.get("stale_symbols")
+    stale = len(names) if names is not None else attrs.get("stale") or 0
+    if stale:
+        with_data = attrs.get("with_data") or stale
+        listed = ""
+        if names:
+            listed = ": " + ", ".join(names[:MISSING_NAMES_SHOWN]) + (
+                f" ... (+{fmt_inr(len(names) - MISSING_NAMES_SHOWN, 0)} more, pa scan --show-skipped)"
+                if len(names) > MISSING_NAMES_SHOWN else "")
+        line = (f"{fmt_inr(stale, 0)} stock{'s have' if stale != 1 else ' has'} no bar for {day} "
+                f"(suspended or not published yet){listed}")
+        out.append(_paint(line, YELLOW, color) if stale / with_data > STALE_WARN_SHARE else line)
+    flagged = attrs.get("nse_flagged") or []
+    if flagged:
+        out.append(f"{len(flagged)} not filled from NSE (its previous close differs >2% from ours: corporate "
+                   f"action?), full Yahoo download next run: {', '.join(flagged[:MISSING_NAMES_SHOWN])}"
+                   + (" ..." if len(flagged) > MISSING_NAMES_SHOWN else ""))
+    return out
+
+
 def _data_lines(attrs: dict, session: dt.date, color: bool) -> list[str]:
     """Provider, data sources and the stale-data warning."""
     lines = []
@@ -233,11 +275,12 @@ def _data_lines(attrs: dict, session: dt.date, color: bool) -> list[str]:
         order = ["yahoo", "nse_eod", "legacy"] + sorted(set(sources) - {"yahoo", "nse_eod", "legacy"})
         lines.append("Data source   : " + ", ".join(f"{k} {fmt_inr(sources[k], 0)}" for k in order if k in sources))
     with_data, stale = attrs.get("with_data") or 0, attrs.get("stale") or 0
-    if with_data and stale / with_data > STALE_WARN_SHARE:
+    if attrs.get("stale_symbols") is None and with_data and stale / with_data > STALE_WARN_SHARE:
         lines.append(_paint(f"WARNING: {fmt_inr(stale, 0)} of {fmt_inr(with_data, 0)} stored symbols "
                             f"({stale / with_data:.1%}) end before {session:%a} {session.day} {session:%b %Y} "
                             "(not updated, suspended or delisted)", YELLOW, color))
-    return lines
+        attrs = {**attrs, "stale": 0}                 # said above (results saved before the list existed)
+    return lines + completeness_lines(attrs, session, color)
 
 
 def _num(value: float) -> str:
@@ -256,7 +299,7 @@ SKIP_ORDER = ("too_few_bars", "corporate_action", "low_turnover", "low_price", "
 SKIP_TITLES = {
     "too_few_bars": "Short history", "corporate_action": "Corporate action (price break), history too short",
     "low_turnover": "Low turnover", "low_price": "Low price",
-    "stale": "No recent data", "no_data": "No data", "error": "Errors",
+    "stale": "No bar for the latest session (suspended or not published yet)", "no_data": "No data", "error": "Errors",
 }
 
 
