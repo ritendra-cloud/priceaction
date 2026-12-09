@@ -2,7 +2,8 @@
 
     a) data update        (the scan's own update: pa_scanner.scanner.scan)
     b) journal update     (outcomes of earlier signals; today's signals recorded)
-    c) buy setups         (the scan's cards, pa_scanner/cards.py)
+    c) buy setups         (the scan's cards, pa_scanner/cards.py), then early accumulation
+                          (pa_scanner/early.py, engine/footprints.py, config [footprints])
     d) discount zone list (section A of pa_scanner/zones.py)
     e) journal summary
 
@@ -32,7 +33,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, journal, zones
+from pa_scanner import PROJECT_ROOT, cards, early, journal, zones
+from pa_scanner.config import load_footprints
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session, next_nse_session
 from pa_scanner.terminal import (
@@ -81,12 +83,12 @@ def universe_hash(name: str) -> str:
     return hashlib.sha256("\n".join(load_universe(name)).encode()).hexdigest()[:16]
 
 
-def cache_key(settings, daily: dict, session: dt.date) -> dict:
+def cache_key(settings, daily: dict, session: dt.date, early_cfg: dict | None = None) -> dict:
     fields = {k: v for k, v in dataclasses.asdict(settings).items() if k != "disabled_source"}
     fields["disabled_setups"] = sorted(fields["disabled_setups"] or [])
     return json.loads(json.dumps({
         "session": session.isoformat(), "settings": fields,
-        "daily": {k: daily[k] for k in COMPUTE_KEYS},
+        "daily": {k: daily[k] for k in COMPUTE_KEYS}, "footprints": early_cfg,
         "universe": universe_hash(settings.universe), "code": code_version(),
     }, default=str))
 
@@ -151,12 +153,14 @@ def journal_changes(before: list[dict], after: list[dict]) -> dict:
 
 def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = True, patch_nse: bool = False,
         refresh: bool = False, journal_path: Path | None = None, record: bool = True,
-        fresh: bool = False) -> DailyResult:
+        fresh: bool = False, early_cfg: dict | None = None) -> DailyResult:
     """a) + c) + d) in one scan (or the cache), then b) the journal. ``fresh``: ignore the
-    cache; ``refresh``: also download every symbol again."""
+    cache; ``refresh``: also download every symbol again. ``early_cfg``: config [footprints]
+    (read from config.toml if None)."""
     out_dir = Path(out_dir)
     session = latest_completed_session(store.clock())
-    key = cache_key(settings, daily, session)
+    early_cfg = load_footprints() if early_cfg is None else early_cfg
+    key = cache_key(settings, daily, session, early_cfg)
     path = cache_path(out_dir, session)
     cached = None if (refresh or fresh) else load_cache(path, key)
     saved_at = None
@@ -166,7 +170,7 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
         rows, candidates = zones.collect(
             settings, backtest=True, update=update, store=store, capital=daily["capital"],
             risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
-            patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh)
+            patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh, early_cfg=early_cfg)
         save_cache(path, key, candidates, rows)
     journal_path = Path(journal_path or out_dir / journal.JOURNAL_FILE.name)
     before = journal.read(journal_path)
@@ -231,6 +235,12 @@ def render(result: DailyResult, daily: dict, universe: str, color: bool = False,
     out += ["", _paint(rule(f"1. BUY SETUPS ({len(buys)})"), BOLD, color)]
     out += cards.side_lines(buys, session, "BUY", daily["top_buys"], color, daily["max_position_pct"],
                             more="pa scan --top {n}")
+
+    # 1a. early accumulation (footprints before the breakout)
+    shown_buys = set(shown["symbol"].map(stock)) if not shown.empty else set()
+    early_marks = {stock(s): "(also a buy card above)" if stock(s) in shown_buys else "(also a buy setup: pa scan)"
+                   for s in (buys["symbol"] if not buys.empty else [])}
+    out += early.section(c, daily, session, color, early_marks)
     if daily["show_shorts"]:
         sells = cards.side_rows(c, "SELL", fo=fo)
         out += ["", _paint(rule(f"1b. SELL SETUPS, F&O STOCKS ONLY ({len(sells)})"), BOLD, color)]

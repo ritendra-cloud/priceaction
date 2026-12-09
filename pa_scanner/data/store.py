@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import inspect
 import json
 import logging
 import shutil
@@ -430,10 +431,15 @@ class DailyStore:
             plan.incremental[old.index[-min(REFETCH_ROWS, len(old))].date()].append(ticker)
         return plan
 
-    def _chunks(self, tickers: list[str], start, end=None) -> Iterable[BatchChunk]:
-        """Downloader chunks; a downloader without iter_batches gives one chunk."""
+    def _chunks(self, tickers: list[str], start, end=None, full: bool = True) -> Iterable[BatchChunk]:
+        """Downloader chunks; a downloader without iter_batches gives one chunk. ``full=False``
+        (stored files, a short window): no unavailable markers (see YahooDownloader.iter_batches)."""
         if hasattr(self.downloader, "iter_batches"):
-            yield from self.downloader.iter_batches(tickers, start=start, end=end, chunk_size=self.chunk_size)
+            extra = {}
+            if not full and "markers" in inspect.signature(self.downloader.iter_batches).parameters:
+                extra["markers"] = False
+            yield from self.downloader.iter_batches(tickers, start=start, end=end, chunk_size=self.chunk_size,
+                                                    **extra)
             return
         results = self.downloader.download_batch(tickers, start=start, end=end, chunk_size=self.chunk_size)
         yield BatchChunk(tickers=list(tickers), results=results,
@@ -559,7 +565,7 @@ class DailyStore:
         interrupted = False
         try:
             for start, group in sorted(plan.incremental.items()):
-                for part in self._chunks(group, start, end):
+                for part in self._chunks(group, start, end, full=False):
                     take(part)
                     for ticker in part.tickers:
                         fresh = fresh_rows(ticker, part.results.get(ticker),
@@ -616,7 +622,7 @@ class DailyStore:
                         if not is_transient:
                             transient.pop(ticker, None)
                             mark = getattr(self.downloader, "_mark_unavailable", None)
-                            if mark is not None:
+                            if mark is not None and old is None:
                                 mark(ticker, reason)        # Yahoo answered: no data at all
                         streak = streak + 1 if is_transient else 0
                         continue
@@ -660,6 +666,12 @@ class DailyStore:
                 if ticker in filled:
                     filled_nse.append(ticker)
                     progress.advance(1, "nse")
+                    continue
+                stored = self._read_raw(ticker)
+                if stored is not None and not stored.empty and stored.index.max().date() >= session:
+                    # the file already has the bar (an earlier NSE fill): present, not missing
+                    (filled_nse if day in patches.get(ticker, []) else current).append(ticker)
+                    progress.advance(1, "nse" if day in patches.get(ticker, []) else "ok")
                     continue
                 reason = skipped.get(ticker) or failed.get(ticker) or behind.get(ticker) or "no bar"
                 if ticker in why_not:

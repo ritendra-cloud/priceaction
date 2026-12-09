@@ -9,6 +9,8 @@ output/*
 !output/validation.json
 !output/edge_research.md
 !output/rating_research.md
+!output/footprint_research.md
+!output/footprint_reference.md
 config.toml
 
 # macOS Finder metadata

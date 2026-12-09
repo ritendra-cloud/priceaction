@@ -136,9 +136,9 @@ def store():
 def test_record_appends_once(tmp_path, store):
     path = tmp_path / "paper_journal.csv"
     first = journal.record(candidates(), store, path)
-    assert first == {"signals": 3, "random": 5, "duplicates": 0}
+    assert first == {"signals": 3, "early": 0, "random": 5, "duplicates": 0}
     second = journal.record(candidates(), store, path)
-    assert second == {"signals": 0, "random": 0, "duplicates": 3}
+    assert second == {"signals": 0, "early": 0, "random": 0, "duplicates": 3}
     rows = journal.read(path)
     assert len(rows) == 8 and len({journal.key(r) for r in rows}) == 8
     s1 = [r for r in rows if r["symbol"] == "S1" and r["kind"] == "signal"]

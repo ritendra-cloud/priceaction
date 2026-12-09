@@ -233,6 +233,31 @@ def test_bhavcopy_not_published_yet_is_one_line(make):
     assert sorted(summary["missing"]) == ["AAA.NS", "BBB.NS"]
 
 
+def test_no_data_in_a_short_window_is_no_marker_and_a_stored_bar_is_not_missing(make, monkeypatch):
+    """ACEVECTOR, 9 Dec: filled from NSE on the first run; on the next run Yahoo said "possibly
+    delisted; no price data found" for the 5-day update window. That is no marker (the stock
+    has years of data) and, with Tuesday's bar already stored, not missing."""
+    published = make_frame(sessions("2026-10-01", "2026-12-08"), 100)
+    store, _ = make({"AAA.NS": published.loc[:"2026-12-07"]})
+    save(store, "AAA.NS", published.loc[:"2026-12-07"])
+    store._nse_provider = FakeNSE(close=500.0, prev_close=float(published["Close"].loc["2026-12-07"]))
+    assert store.update(["AAA"])["filled_nse"] == ["AAA.NS"]
+
+    def download(tickers, **kw):
+        YF_LOG.error("['AAA.NS']: $AAA.NS: possibly delisted; no price data found  (1d 2026-12-02 -> 2026-12-09)")
+        return pd.DataFrame()
+
+    monkeypatch.setattr(yahoo.yf, "download", download)
+    store._nse_provider = UnpublishedNSE()
+    rec = Recorder()
+
+    summary = store.update(["AAA"], progress=rec)
+
+    assert summary["missing"] == {} and summary["filled_nse"] == ["AAA.NS"] and rec.count("nse") == 1
+    assert not make.unavail.exists() or not any(make.unavail.iterdir())
+    assert store.load("AAA")["close"].iloc[-1] == 500.0
+
+
 # ---- the header lists what is still missing -----------------------------------------
 
 def test_header_shows_true_counts_and_lists_missing_stocks():

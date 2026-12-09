@@ -4,6 +4,11 @@ The [daily] section (created with DAILY_TEMPLATE by ``ensure_config`` when the
 file or the section is missing; existing text is never changed) holds the
 defaults of every command: a flag on the command line still wins.
 
+The [footprints] section (FOOTPRINTS_TEMPLATE, appended the same way when
+missing) holds every threshold of the early-accumulation module
+(pa_scanner/engine/footprints.py); ``load_footprints`` reads it over
+FOOTPRINT_DEFAULTS.
+
 Other keys, all optional (missing keys keep the default):
 
     universe = "nifty500"
@@ -66,25 +71,125 @@ min_bars = 250              # skip stocks with less history, trading days
 """
 
 
+# Early accumulation footprints (engine/footprints.py). Fixed before any result was seen.
+FOOTPRINT_DEFAULTS: dict = {
+    "base_min_bars": 15, "base_max_bars": 60, "base_atr_mult": 6.0,
+    "base_prior_lookback": 60, "base_prior_move": 0.15, "base_max_efficiency": 0.35,
+    "contraction_ratio": 0.75, "vcp_pullbacks": 3,
+    "dryup_ratio": 0.7,
+    "pivot_bars": 3, "higher_lows": 3, "higher_lows_window": 60,
+    "updown_bars": 20, "updown_ratio": 1.4, "updown_max_move": 0.05,
+    "obv_bars": 50,
+    "cmf_bars": 20, "cmf_min": 0.10,
+    "absorption_bars": 15, "absorption_volume": 2.5, "absorption_near_low_atr": 1.0, "absorption_hold_bars": 3,
+    "spring_reclaim_bars": 2, "spring_recent": 10,
+    "pocket_bars": 10,
+    "rs_bars": 50,
+    "turn_bars": 10, "band_from": 1, "band_to": 3,
+    "choch_bars": 10,
+    "ob_near_atr": 0.5,
+    "tight_bars": 5, "tight_atr": 1.5, "tight_high_bars": 20, "tight_near_high": 0.03,
+    "a_min_footprints": 3,
+    "b_trend_bars": 60, "b_trend_above": 30, "b_high_lookback": 40, "b_min_pullback": 0.10,
+    "breakout_volume": 1.5, "pattern_memory": 5, "max_stop_pct": 8.0, "watch_days": 10, "score_cap": 10,
+}
+FOOTPRINTS_TEMPLATE = """\
+# Early accumulation footprints (pa_scanner/engine/footprints.py): thresholds.
+# Changing them changes what is flagged; the validation in
+# output/footprint_research.md was run with these defaults.
+[footprints]
+base_min_bars = 15          # base: the last 15-60 bars ...
+base_max_bars = 60
+base_atr_mult = 6.0         # ... have a high-low range <= 6 x ATR(14) at the base start
+base_prior_lookback = 60    # the base follows a move: within the 60 bars before it ...
+base_prior_move = 0.15      # ... price rose or fell at least 15% into it
+base_max_efficiency = 0.35  # not a straight trend: |net move| / path length inside the base
+contraction_ratio = 0.75    # range_contraction: ATR(10) / ATR(50) below this ...
+vcp_pullbacks = 3           # ... and the last 3 pullbacks in the base each shallower
+dryup_ratio = 0.7           # volume_dryup: 10-day average volume < 0.7 x 50-day, in a base
+pivot_bars = 3              # swing highs / lows: pivot length 3
+higher_lows = 3             # higher_lows: the last 3 swing lows rising ...
+higher_lows_window = 60     # ... all within the last 60 bars
+updown_bars = 20            # updown_volume: over 20 bars, up-close volume / down-close volume ...
+updown_ratio = 1.4          # ... >= 1.4 ...
+updown_max_move = 0.05      # ... while the 20-bar price change is within +-5%
+obv_bars = 50               # obv_divergence: OBV at a 50-day high, close below its 50-day high
+cmf_bars = 20               # cmf_positive: Chaikin Money Flow(20) ...
+cmf_min = 0.10              # ... above 0.10
+absorption_bars = 15        # absorption: in the last 15 bars a bar with ...
+absorption_volume = 2.5     # ... volume >= 2.5 x the 50-day average ...
+absorption_near_low_atr = 1.0   # ... within 1 ATR of the 20-day low, closing in its upper half
+absorption_hold_bars = 3    # ... or whose low no close breaks in the next 3 bars
+spring_reclaim_bars = 2     # spring: a low below the base low / swing low / EQL, a close back above within 2 bars
+spring_recent = 10          # ... counts for 10 bars after the reclaim
+pocket_bars = 10            # pocket_pivot: volume above the highest down-close volume of 10 bars
+rs_bars = 50                # rs_leading: close / ^NSEI at a 50-day high, price not
+turn_bars = 10              # band_turn: EMA band up_count from <= 1 ...
+band_from = 1
+band_to = 3                 # ... to >= 3 within 10 bars, close above the band
+choch_bars = 10             # choch_up: latest internal event CHoCH up, at most 10 bars ago
+ob_near_atr = 0.5           # in_discount_ob: inside or within 0.5 ATR of a fresh bullish OB
+tight_bars = 5              # tight_near_high: last 5 bars' range <= 1.5 x ATR ...
+tight_atr = 1.5
+tight_high_bars = 20        # ... and close within 3% of the 20-day high
+tight_near_high = 0.03
+a_min_footprints = 3        # pattern A: base + at least 3 of its 8 footprints
+b_trend_bars = 60           # pattern B: close above the band on >= 30 of the 60 bars before the high
+b_trend_above = 30
+b_high_lookback = 40        # pattern B: the pullback starts at the highest high of the last 40 bars ...
+b_min_pullback = 0.10       # ... and is at least 10% deep
+breakout_volume = 1.5       # BROKE OUT: close above the pivot on >= 1.5 x 50-day volume
+pattern_memory = 5          # a pattern stays active 5 bars (trigger / breakout may come later)
+max_stop_pct = 8.0          # no card if the stop is more than 8% below the entry
+watch_days = 10             # a WATCH alert is tracked for 10 sessions in the journal
+score_cap = 10              # ACCUM score: footprints true, at most 10
+"""
+
+
 def _config_path(path: str | Path | None) -> Path:
     return Path(path) if path is not None else CONFIG_FILE
 
 
 def ensure_config(path: str | Path | None = None) -> str:
-    """Create config.toml with the [daily] defaults if it is missing ("created"), add the
-    [daily] section at the end if the file has none ("added"), else leave it ("ok")."""
+    """Create config.toml with the [daily] and [footprints] defaults if it is missing
+    ("created"), add either section at the end if the file has none ("added"), else leave
+    it ("ok")."""
     path = _config_path(path)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(DAILY_TEMPLATE, encoding="utf-8")
+        path.write_text(DAILY_TEMPLATE + "\n" + FOOTPRINTS_TEMPLATE, encoding="utf-8")
         return "created"
-    text = path.read_text(encoding="utf-8")
-    if "daily" in tomllib.loads(text):
-        return "ok"
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(("\n" if text and not text.endswith("\n") else "") + ("\n" if text.strip() else "")
-                     + DAILY_TEMPLATE)
-    return "added"
+    status = "ok"
+    for section, template in (("daily", DAILY_TEMPLATE), ("footprints", FOOTPRINTS_TEMPLATE)):
+        text = path.read_text(encoding="utf-8")
+        if section in tomllib.loads(text):
+            continue
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(("\n" if text and not text.endswith("\n") else "") + ("\n" if text.strip() else "")
+                         + template)
+        status = "added"
+    return status
+
+
+def load_footprints(path: str | Path | None = None) -> dict:
+    """The [footprints] section over FOOTPRINT_DEFAULTS (defaults if the file or section is missing)."""
+    path = _config_path(path)
+    out = dict(FOOTPRINT_DEFAULTS)
+    if not path.exists():
+        return out
+    with path.open("rb") as handle:
+        section = tomllib.load(handle).get("footprints") or {}
+    unknown = sorted(set(section) - set(FOOTPRINT_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown settings in [footprints] of {path}: {unknown}")
+    for name, value in section.items():
+        default = FOOTPRINT_DEFAULTS[name]
+        if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool):
+            value = float(value)
+        if type(value) is not type(default):
+            raise ValueError(f"[footprints] {name} must be {type(default).__name__}, got {value!r} in {path}")
+        out[name] = value
+    return out
 
 
 def load_daily(path: str | Path | None = None) -> dict | None:
@@ -177,6 +282,7 @@ class Settings:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
         data.pop("daily", None)
+        data.pop("footprints", None)
         known = {f.name: f for f in fields(cls) if f.name != "disabled_source"}
         unknown = sorted(set(data) - set(known))
         if unknown:

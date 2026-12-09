@@ -25,14 +25,18 @@ the swing bias: "int CHoCH up 4d | swing down".
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
 
 import pandas as pd
 
 from pa_scanner import ratings
+from pa_scanner.engine import footprints
 from pa_scanner.engine.setups import SETUP_NAMES
 from pa_scanner.engine.smc import smc_features
 from pa_scanner.terminal import BOLD, DIM, GREEN, RED, RESET, fmt_inr, stock
+
+LOGGER = logging.getLogger(__name__)
 
 ZONES = ("Discount", "Lower half", "Equilibrium", "Upper half", "Premium")
 CHOICES = ("discount", "discount-band", "premium", "premium-band")
@@ -315,14 +319,37 @@ def last_values(F: dict) -> dict:
     return {k: (v[-1] if len(v) else float("nan")) for k, v in F.items()}
 
 
-def collect(settings, swing_size: int = ratings.SWING_SIZE, **scan_kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
+def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | None = None,
+            **scan_kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run the scan (no backtest) and build one zone row per eligible stock.
-    Returns (zone rows, scan candidates)."""
+    Returns (zone rows, scan candidates). With ``early_cfg`` (config [footprints]) the
+    early accumulation rows of every eligible stock with a stage go to
+    ``candidates.attrs["early"]`` (engine/footprints.latest)."""
     from pa_scanner.scanner import scan
 
     lasts: dict[str, dict] = {}
+    early: list[dict] = []
+    index: dict[str, pd.Series | None] = {}
+
+    def index_close():
+        if "close" not in index:                 # loaded on first use: after the scan's update
+            try:
+                from pa_scanner.data.store import MASTER_INDEX, DailyStore
+                store = scan_kwargs.get("store") or DailyStore()
+                index["close"] = store.load(MASTER_INDEX)["close"]
+            except Exception:
+                index["close"] = None
+        return index["close"]
 
     def on_stock(symbol, prepared, features):
+        if early_cfg is not None:
+            try:
+                row = footprints.latest(symbol, prepared, features[0], index_close(), early_cfg, settings.tick)
+            except Exception as exc:                # one bad stock must not stop the scan
+                LOGGER.debug("%s footprints failed: %s", symbol, exc)
+                row = None
+            if row is not None:
+                early.append(row)
         last = last_values(features[0])
         if swing_size != ratings.SWING_SIZE:           # same engine, another swing length
             smc = smc_features(prepared, swing_size=swing_size, internal_size=ratings.INTERNAL_SIZE)
@@ -333,6 +360,8 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, **scan_kwargs) -> tu
     candidates, _ = scan(settings, on_stock=on_stock, **scan_kwargs)
     setups = today_setups(candidates)
     rows = [zone_row(s, last, setups.get(stock(s))) for s, last in lasts.items()]
+    if early_cfg is not None:
+        candidates.attrs["early"] = early
     out = pd.DataFrame([r for r in rows if r is not None])
     out.attrs.update(candidates.attrs)
     return out, candidates
