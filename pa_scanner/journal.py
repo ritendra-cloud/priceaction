@@ -9,6 +9,11 @@ symbol + setup + signal_date, and past rows are never rewritten except for
 the outcome columns (OUTCOME_COLUMNS) and my_take / my_note. The file is
 read and written as text, so every other cell stays exactly as written.
 
+Early accumulation (pa_scanner/early.py): every TRIGGER card and every new WATCH
+(first day, or its base high moved) is added as kind "early", setup early_trigger
+(buy stop above the day's high, 1 bar) or early_watch (buy stop above the base high,
+valid 10 bars); TOTAL holds its ACCUM score. Same outcome rules.
+
 Baseline: each scan day also adds 5 random liquid stocks (they passed the
 same skip checks as the scan) with a long "random" signal on the last bar:
 buy stop one tick above its high, stop one tick below its low, 1 bar to
@@ -52,6 +57,7 @@ MAX_HOLD = 30
 COST_PCT = 0.1
 RANDOM_PER_DAY = 5
 RANDOM = "random"
+EARLY = "early"
 MIN_CLOSED = 100          # "too early" until this many closed signal trades ...
 MIN_DAYS = 90             # ... over at least this many calendar days
 
@@ -200,7 +206,9 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
     session, provider = attrs["session"], attrs.get("provider") or ""
     existing = read(path)
     seen = {key(r) for r in existing}
+    from pa_scanner.early import journal_rows
     new = [r for r in signal_rows(candidates, provider, session) if key(r) not in seen]
+    early_new = [r for r in journal_rows(candidates, provider, session) if key(r) not in seen]
     have_random = any(r["kind"] == RANDOM and r["signal_date"] == session for r in existing)
     baseline = []
     if not have_random:
@@ -208,9 +216,9 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
         ctx = index_context(store) if ctx is None else ctx
         baseline = [r for r in random_rows(store, attrs.get("eligible", []), session, provider, ctx)
                     if key(r) not in seen]
-    if new or baseline:
-        _append(new + baseline, path)
-    return {"signals": len(new), "random": len(baseline),
+    if new or early_new or baseline:
+        _append(new + early_new + baseline, path)
+    return {"signals": len(new), "early": len(early_new), "random": len(baseline),
             "duplicates": len(signal_rows(candidates, provider, session)) - len(new)}
 
 
@@ -362,7 +370,7 @@ def mark(symbol: str, take: str, note: str = "", day: str | None = None,
     day = day or latest_completed_session().isoformat()
     rows = read(path)
     name = bare(symbol)
-    mine = [r for r in rows if r["kind"] == "signal" and r["symbol"] == name]
+    mine = [r for r in rows if r["kind"] in ("signal", EARLY) and r["symbol"] == name]
     hits = [r for r in mine if r["added_on"] == day]
     if not hits:
         last = max((r["added_on"] for r in mine), default=None)
@@ -425,6 +433,7 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
         return f"Paper journal: no rows yet ({path}). Every scan adds its signals."
     sig = df[df.kind == "signal"]
     rnd = df[df.kind == RANDOM]
+    early = df[df.kind == EARLY]
     days = sorted(df.added_on.unique())
     span = (dt.date.fromisoformat(days[-1]) - dt.date.fromisoformat(days[0])).days
     decided = sig[sig.status != "pending"]
@@ -433,7 +442,7 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
     out = [
         f"PAPER JOURNAL  ({path})",
         f"Days tracked  : {len(days)} ({days[0]} to {days[-1]})",
-        f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries)",
+        f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries, {len(early):,} early accumulation)",
         f"Triggered     : " + (f"{len(triggered) / len(decided):.0%} of {len(decided):,} with a decided entry "
                                f"({(decided.status == 'expired').sum():,} expired, "
                                f"{(sig.status == 'pending').sum():,} still waiting)" if len(decided) else "none decided yet"),
@@ -445,6 +454,9 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
     groups: list[tuple[str, pd.DataFrame]] = [
         ("all signals", sig), ("my take", sig[sig.my_take == "take"]),
         ("my skip", sig[sig.my_take == "skip"]), ("random baseline", rnd), ("", None),
+        ("early: TRIGGER", early[early.setup == "early_trigger"]),
+        ("early: WATCH (alert)", early[early.setup == "early_watch"]),
+        ("early: ACCUM >= 6", early[early.total >= 6]), ("", None),
     ]
     groups += [(f"setup: {SETUP_NAMES.get(s, s)}", g) for s, g in sig.groupby("setup")]
     groups.append(("", None))

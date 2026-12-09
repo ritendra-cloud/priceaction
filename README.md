@@ -21,7 +21,7 @@ hides those setups.
     scripts/pa            # or double-click daily.command in Finder, or `pa` inside the venv
 
 runs the whole routine with one progress line: data update, journal update,
-buy setup cards, stocks in discount that are turning up, a 3-line journal
+buy setup cards, early accumulation cards, stocks in discount that are turning up, a 3-line journal
 summary and what to do next. The text is also saved to `output/daily_<date>.txt`.
 A second run reuses the results (about 10 seconds) only when the data date,
 every scan setting (config.toml + flags), the universe list and the code are
@@ -38,6 +38,7 @@ never overwritten: universe, capital, risk_pct, max_position_pct, top_buys,
 top_zones, show_shorts, show_falling, min_price, min_turnover_cr, min_bars.
 Every command reads its defaults from there; a flag still overrides them
 (`pa scan --universe nifty500`). `pip install -e .` puts `pa` in the venv.
+The early accumulation thresholds are in `[footprints]` (added on the next run).
 
 ## Ratings (PA + SMC + OB, 0-30)
 
@@ -80,7 +81,9 @@ target) and `r_scaled` (1/3 out at each target, stop to breakeven after T1),
 after 0.1% costs. The report groups all signals, your takes, your skips,
 the random baseline, each setup and each filter count, with a t-stat on
 daily averages. It says "Too early" until there are ~100 closed trades over
-~3 months. The scan header shows one line, e.g.
+~3 months. Early accumulation cards are journalled as kind `early` (every
+TRIGGER, and a WATCH on its first day or when its base high moves) and get
+their own report groups. The scan header shows one line, e.g.
 `Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)`.
 
 ## Discount zones (`zones`)
@@ -142,6 +145,40 @@ and `band_trendline_required = false`.
 `output/band_cloud_research.md`. It uses Nifty 500, TRAIN 2017-2021, TEST
 2022-2024 and 8 pre-registered combinations. None passed, so the setup is a
 watchlist setup like the others.
+
+## Early accumulation footprints
+
+`pa` section **1a. EARLY ACCUMULATION** flags stocks while they may be under
+accumulation, before a breakout (`pa_scanner/engine/footprints.py`, cards in
+`pa_scanner/early.py`; every rule and threshold is in the module docstring and
+`config.toml [footprints]`). It is causal: a value on a day uses bars up to
+that day only.
+
+- **Footprints (14):** range contraction, volume dry-up, higher lows, up/down
+  volume, OBV divergence, CMF > 0.10, absorption, spring, pocket pivot, RS
+  leading, EMA band turn, CHoCH up, discount + fresh bullish OB, tight near
+  the high. ACCUM = how many are true (0-10).
+- **Pattern A, base accumulation:** a base after a move plus at least 3 of 8
+  accumulation footprints. **Pattern B, pullback reclaim:** a 10%+ pullback in
+  an uptrend to discount / an OB, absorption or a spring, then a CHoCH or band turn.
+- **Stages:** WATCH (pattern holds, close not above the pivot: an alert above
+  the base high, not an order), TRIGGER (pocket pivot, band turn or CHoCH
+  today: buy above today's high, next session only), BROKE OUT (closed above
+  the pivot on 1.5x volume: late, listed, no order).
+- **Levels:** stop under the most recent higher swing low or spring low (no
+  card if more than 8% away), T1 1R, T2 2R, T3 the measured move or 3R.
+
+Cards: TRIGGER first, then WATCH, by ACCUM, at most 10; a stock that also has
+a buy setup is marked.
+
+**Validation:** `python -m pa_scanner.footprint_research` writes
+`output/footprint_research.md` (liquid stocks of nifty500 + all_nse, TRAIN
+2017-2021, TEST 2022-2024, 9 pre-registered variants, 0.1% costs).
+`--reference` writes the AZAD / NSE.BO day-by-day check to
+`output/footprint_reference.md`. On TEST, 4 TRIGGER variants passed the Prompt
+15 rule, mostly because of 2023. All of them lost money in 2025-2026, though
+less than random entries. WATCH alerts failed. Treat it as a watchlist; the
+journal is the real test.
 
 ## Install
 
@@ -400,6 +437,7 @@ stop, the entry bar only counts the target if it closed beyond it, and
 - `pa_scanner/engine/`: bar features, setups, targets, backtest, SMC, order blocks,
   EMA band (`ema_band.py`, MPL 2.0), Ichimoku, trendlines, band + cloud setup
 - `pa_scanner/scanner.py`: daily scan and ranking
+- `pa_scanner/engine/footprints.py`, `pa_scanner/early.py`: early accumulation footprints and cards
 - `pa_scanner/terminal.py`: the terminal output
 - `pa_scanner/progress.py`: progress bars and phase lines (stderr)
 - `pa_scanner/report.py`: optional CSV and HTML output

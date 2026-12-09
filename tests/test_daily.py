@@ -115,7 +115,8 @@ def test_daily_sections_in_order():
     heads = [x for x in lines if x.startswith("====") or x.startswith("---- ")]
     assert heads[0].startswith("====  NSE DAILY  |  Fri 4 Dec 2026  |  orders for Mon 7 Dec  ====")
     assert [h.split(" (")[0].strip("- ") for h in heads[1:]] == [
-        "1. BUY SETUPS", "1c. BAND + CLOUD PULLBACK BUYS", "2. STOCKS IN DISCOUNT, TURNING UP",
+        "1. BUY SETUPS", "1a. EARLY ACCUMULATION", "1c. BAND + CLOUD PULLBACK BUYS",
+        "2. STOCKS IN DISCOUNT, TURNING UP",
         "3. YOUR PAPER JOURNAL", "WHAT TO DO NEXT"]
     assert "1. BUY SETUPS (2)" in text and "TURNING UP (2 of 2)" in text
     jk = next(x for x in lines if x.lstrip().startswith("2  JKCEMENT"))
