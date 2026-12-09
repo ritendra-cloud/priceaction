@@ -287,9 +287,14 @@ class YahooDownloader:
         chunk_size: int = 50,
         retries: int = 3,
         backoff_seconds: float = 2.0,
+        markers: bool = True,
     ):
         """Download many tickers, ``chunk_size`` per yf.download call, yielding a
         BatchChunk after each chunk (so callers can save and report as they go).
+
+        ``markers=False`` (an update of stored files, a window of a few days): no
+        unavailable marker is read or written. "No data" for a short recent window
+        is not "no data at all".
 
         Tickers with a fresh unavailable marker are not asked for: they come
         first, in a BatchChunk with no tickers and only ``skipped``.
@@ -302,7 +307,7 @@ class YahooDownloader:
         """
         wanted = list(dict.fromkeys(symbols))
         skipped = {s: self.unavailable_reason(s) for s in wanted
-                   if not self.force and self._recently_unavailable(s)}
+                   if markers and not self.force and self._recently_unavailable(s)}
         if skipped:
             yield BatchChunk(tickers=[], skipped=skipped)
         todo = [s for s in wanted if s not in skipped]
@@ -355,7 +360,7 @@ class YahooDownloader:
                         transient.add(ticker)
                 pending = [ticker for ticker in pending if ticker not in results]
             for ticker in pending:
-                if ticker not in transient:
+                if markers and ticker not in transient:
                     self._mark_unavailable(ticker, reasons[ticker])
             yield BatchChunk(tickers=chunk, results=results,
                              reasons={t: reasons[t] for t in pending},
