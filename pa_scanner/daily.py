@@ -1,16 +1,22 @@
 """`pa`: the whole daily routine in one command, settings from config.toml [daily].
 
-    a) data update        (the scan's own update: pa_scanner.scanner.scan)
-    b) journal update     (outcomes of earlier signals; today's signals recorded)
-    c) one compact table per module (pa_scanner/tables.py): 1 price action + SMC
-       setups, 2 early accumulation, 3 band + cloud pullbacks, 4 discount zones
-       turning up, 5 journal (2 lines); each section also as CSV in output/<date>/
+    0) curated list       (pa_scanner/curated.py: config [curated] file, each stock's
+                          ticker found; one "Curated" step line)
+    a) data update        (the scan's own update: pa_scanner.scanner.scan; the curated
+                          stocks are always scanned, without the price / turnover filters)
+    b) journal update     (outcomes of earlier signals; today's signals recorded, rows of
+                          curated stocks with curated = true)
+    c) one compact table per module (pa_scanner/tables.py): 0 my curated stocks,
+       1 price action + SMC setups, 2 early accumulation, 3 band + cloud pullbacks,
+       4 discount zones turning up, 5 journal (2 lines); each section also as CSV in
+       output/<date>/
 
 One scan does a), c) and d) together. Its results are cached per session in
 output/daily_cache_<date>.pkl and reused (no download, no rescan) only when
 ALL of these match (``cache_key``): the session, every effective scan setting
 (config.toml + flags, after defaults: Settings fields, capital, risk, position
-cap), the universe's symbol list (hash) and the code (hash of pa_scanner/*.py).
+cap), the universe's symbol list (hash), the curated stocks scanned (their
+tickers) and the code (hash of pa_scanner/*.py).
 Display settings (top_buys, top_zones, show_shorts, show_falling) are not part
 of it: changing them re-renders the saved results. Incomplete data (more than
 5% of stocks without the session's bar) is never reused. `pa --fresh` forces
@@ -33,8 +39,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, early, journal, tables, zones
-from pa_scanner.config import load_footprints
+from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, tables, zones
+from pa_scanner.config import load_curated, load_footprints
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.terminal import (
@@ -50,6 +56,8 @@ pa stock SYMBOL         every detail of one stock: entry, stop, targets, quantit
 pa take SYMBOL [note]   record that you took today's trade in SYMBOL
 pa skip SYMBOL [note]   record that you passed on it
 pa journal              how the paper trades have done so far
+pa curated              your curated list (config.toml [curated] file) and each stock's data
+pa curated add SYMBOL [note]   /   pa curated remove SYMBOL
 pa help                 this sheet
 Settings (rows per section, capital, universe, ...) live in config.toml in the project folder."""
 
@@ -81,14 +89,33 @@ def universe_hash(name: str) -> str:
     return hashlib.sha256("\n".join(load_universe(name)).encode()).hexdigest()[:16]
 
 
-def cache_key(settings, daily: dict, session: dt.date, early_cfg: dict | None = None) -> dict:
+def cache_key(settings, daily: dict, session: dt.date, early_cfg: dict | None = None,
+              always: list[str] | None = None, splice: list[str] | None = None) -> dict:
     fields = {k: v for k, v in dataclasses.asdict(settings).items() if k != "disabled_source"}
     fields["disabled_setups"] = sorted(fields["disabled_setups"] or [])
     return json.loads(json.dumps({
         "session": session.isoformat(), "settings": fields,
         "daily": {k: daily[k] for k in COMPUTE_KEYS}, "footprints": early_cfg,
-        "universe": universe_hash(settings.universe), "code": code_version(),
+        "universe": universe_hash(settings.universe), "curated": sorted(always or []),
+        "spliced": sorted(splice or []), "code": code_version(),
     }, default=str))
+
+
+def resolve_curated(store, reporter, cfg: dict, download: bool) -> tuple[list, dict]:
+    """(resolved entries, attrs["curated"]) for the list in ``cfg`` (config [curated]); one
+    "Curated" step line. No file: no line, an empty list."""
+    path = curated.list_path(cfg)
+    info = {"file": str(path), "entries": [], "summary": "", "max_rows": int(cfg.get("max_rows", 0))}
+    if not path.exists():
+        return [], info
+    with reporter.step("Curated") as step:
+        entries = curated.read_list(path)
+        hints = curated.store_series(store, [e.name for e in entries])
+        resolved = curated.resolve(entries, store, download=download, series=hints)
+        info["summary"] = curated.summary(resolved)
+        info["entries"] = [r.as_dict() for r in resolved]
+        step.ok(info["summary"])
+    return resolved, info
 
 
 def cache_path(out_dir: Path, session: dt.date) -> Path:
@@ -151,33 +178,52 @@ def journal_changes(before: list[dict], after: list[dict]) -> dict:
 
 def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = True, patch_nse: bool = False,
         refresh: bool = False, journal_path: Path | None = None, record: bool = True,
-        fresh: bool = False, early_cfg: dict | None = None) -> DailyResult:
-    """a) + c) + d) in one scan (or the cache), then b) the journal. ``fresh``: ignore the
-    cache; ``refresh``: also download every symbol again. ``early_cfg``: config [footprints]
-    (read from config.toml if None)."""
+        fresh: bool = False, early_cfg: dict | None = None, curated_cfg: dict | None = None) -> DailyResult:
+    """0) the curated list, a) + c) + d) in one scan (or the cache), then b) the journal.
+    ``fresh``: ignore the cache; ``refresh``: also download every symbol again. ``early_cfg``:
+    config [footprints], ``curated_cfg``: config [curated] (each read from config.toml if None)."""
     out_dir = Path(out_dir)
     session = latest_completed_session(store.clock())
     early_cfg = load_footprints() if early_cfg is None else early_cfg
-    key = cache_key(settings, daily, session, early_cfg)
+    curated_cfg = load_curated() if curated_cfg is None else curated_cfg
+    resolved, curated_info = resolve_curated(store, reporter, curated_cfg, download=update)
+    always = [r.symbol for r in resolved if r.status == "ok"]
+    splice = [r.symbol for r in resolved if r.status == "ok" and r.bse_rows]
+    key = cache_key(settings, daily, session, early_cfg, always, splice)
     path = cache_path(out_dir, session)
+    started = reporter.clock()
     cached = None if (refresh or fresh) else load_cache(path, key)
     saved_at = None
     if cached is not None:
         candidates, rows, saved_at = cached
+        candidates.attrs["curated"] = curated_info
     else:
-        rows, candidates = zones.collect(
-            settings, backtest=True, update=update, store=store, capital=daily["capital"],
-            risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
-            patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh, early_cfg=early_cfg)
+        failures_before = reporter.failures_shown
+        try:
+            rows, candidates = zones.collect(
+                settings, backtest=True, update=update, store=store, capital=daily["capital"],
+                risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
+                patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh,
+                early_cfg=early_cfg, scan_step=False, always=always,
+                splice=splice)
+        except Exception as exc:
+            if reporter.failures_shown == failures_before:     # not already a ✗ line (update steps)
+                reporter.failed("Scan", f"{type(exc).__name__}: {exc}")
+            raise
+        candidates.attrs["curated"] = curated_info
         save_cache(path, key, candidates, rows)
+        started = candidates.attrs.get("scan_started", started)
+    reporter.done("Scan", scan_text(DailyResult(candidates, rows, {}), daily, saved_at if cached else None),
+                  reporter.clock() - started)
     journal_path = Path(journal_path or out_dir / journal.JOURNAL_FILE.name)
     before = journal.read(journal_path)
-    with reporter.bar(1, "Journal") as bar:
+    with reporter.step("Journal updated") as step:
         journal.update(store, journal_path)
         if record:
             journal.record(candidates, store, journal_path)
-        bar.advance(1)
-    after = journal.read(journal_path)
+        after = journal.read(journal_path)
+        new_rows = len(after) - len(before)
+        step.ok(f"{new_rows:,} new row{'s' if new_rows != 1 else ''}")
     info = journal_changes(before, after)
     signals = [r for r in after if r["kind"] == "signal" and r.get("rule_ok") != "false"]
     closed = [float(r["r_scaled"]) for r in signals if r["status"] == "closed" and r["r_scaled"]]
@@ -186,6 +232,18 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
                        f"{len(closed):,} closed" + (f", avg R {sum(closed) / len(closed):+.2f} per trade"
                                                     if closed else "")) if signals else None
     return DailyResult(candidates, rows, info, reused=cached is not None, saved_at=saved_at)
+
+
+def scan_text(result: DailyResult, daily: dict, reused_from: str | None = None) -> str:
+    """The scan step line: stocks scanned and the row count of each table section."""
+    counts = {k: len(v[2]) for k, v in tables.sections(result, daily).items() if isinstance(k, int)}
+    text = (f"{result.candidates.attrs.get('scanned', 0):,} stocks, {counts.get(1, 0):,} setups, "
+            f"{counts.get(2, 0):,} early, {counts.get(3, 0):,} band, {counts.get(4, 0):,} zones")
+    if (result.candidates.attrs.get("curated") or {}).get("entries"):
+        text += f", {len(tables.curated_rows(result, daily)):,} curated"
+    if reused_from is not None:
+        return f"reused the results saved at {reused_from} (same data and settings), {text}; pa --fresh to rescan"
+    return text
 
 
 # ---- text -------------------------------------------------------------------------------

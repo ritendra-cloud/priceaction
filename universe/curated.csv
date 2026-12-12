@@ -1,184 +1,184 @@
-Symbol
-ACUTAAS.NS
-HSCL.NS
-AETHER.NS
-EXIDEIND.NS
-HBLENGINE.NS
-HAL.NS
-ASMTEC.BO
-LINDEINDIA.NS
-MOSCHIP.NS
-SPELS.BO
-NETWEB.NS
-APARINDS.NS
-NMDC.NS
-COALINDIA.NS
-NATIONALUM.NS
-GRSE.NS
-KMEW.NS
-AEROFLEX.NS
-ADOR.NS
-COCHINSHIP.NS
-TARIL.NS
-ATLANTAELE.NS
-INDOTECH.NS
-VOLTAMP.NS
-ASTRAMICRO.NS
-APOLLO.NS
-AVANTEL.NS
-CFF.BO
-TI.NS
-ASALCBR.NS
-ABDL.NS
-RADICO.NS
-INDIAGLYCO.NS
-VBL.NS
-PRICOLLTD.NS
-ASKAUTOLTD.NS
-SJS.NS
-ATHERENERG.NS
-BANCOINDIA.NS
-BELRISE.NS
-BHARATSE.NS
-GABRIEL.NS
-GNA.NS
-IMPAL.NS
-JAMNAAUTO.NS
-JBMA.NS
-NDRAUTO.NS
-RACLGEAR.NS
-SANDHAR.NS
-SHRIPISTON.NS
-SWARAJENG.NS
-TALBROAUTO.NS
-UNOMINDA.NS
-ZELIO.BO
-POCL.NS
-MSTCLTD.NS
-EFFWA-SM.NS
-ZENTEC.NS
-SOLARINDS.NS
-BHARATFORG.NS
-GOODLUCK.NS
-KELENRG.BO
-PARAS.NS
-KRISHNADEF.NS
-DATAPATTNS.NS
-IDEAFORGE.NS
-PREMEXPLN.NS
-NIBE.NS
-MIDHANI.NS
-TIRUPATIFL.NS
-ROSSTECH.NS
-UNIMECH.NS
-AZAD.NS
-PTCIL.NS
-MTARTECH.NS
-KRN.NS
-TDPOWERSYS.NS
-PRIVISCL.NS
-FCL.NS
-AVALON.NS
-EBGNG.NS
-E2E.NS
-KAYNES.NS
-AIMTRON.NS
-ADVAIT.NS
-PREMIERENE.NS
-SARDAEN.NS
-WAAREERTL.NS
-JSWENERGY.NS
-INOXWIND.NS
-SUPREMEPWR-SM.NS
-SEDEMAC.NS
-CENLUB.BO
-AMBER.NS
-SHREEREF.BO
-VOEPL.BO
-SUBROS.NS
-QPOWER.NS
-VINCOFE.NS
-YASHHV.BO
-GENUSPOWER.NS
-VMARCIND.NS
-HFCL.NS
-KEI.NS
-DYCL.NS
-544516.BO
-FRONTSP.NS
-RITES.NS
-RKFORGE.NS
-SKYGOLD.NS
-CUPID.NS
-ASTERDM.NS
-APOLLOHOSP.NS
-KIMS.NS
-JSLL.NS
-NH.NS
-MEDANTA.NS
-NEOGEN.NS
-SUMICHEM.NS
-DEEPAKFERT.NS
-VISHNU.NS
-FOSECOIND.NS
-SUDARSCHEM.NS
-KRISHANA.NS
-STALLION.NS
-SIRCA.NS
-CEMPRO.NS
-AMAGI.NS
-NAMOEWASTE-SM.NS
-BAHETI.NS
-GRAVITA.NS
-AWHCL.NS
-EIEL.NS
-WABAG.NS
-DEEPINDS.NS
-BLS.NS
-FSL.NS
-SOUTHWEST.NS
-FEDFINA.NS
-PINELABS.NS
-DEEDEV.NS
-IOLCP.NS
-STLTECH.NS
-HAPPYFORGE.NS
-SONACOMS.NS
-SANSERA.NS
-DIVGIITTS.NS
-STEELSTRIP.NS
-LLOYDSME.NS
-MANINDS.NS
-MANAKSIA.NS
-CLEANMAX.NS
-KSHINTL.NS
-DIAMONDYD.NS
-FINEORG.NS
-YASHO.NS
-SOFINA.NS
-NAVINFLUOR.NS
-AARTIIND.NS
-SENORES.NS
-GRANULES.NS
-ONESOURCE.NS
-SHILPAMED.NS
-SAKAR.NS
-RATEGAIN.NS
-BBOX.NS
-SHADOWFAX.NS
-RBLBANK.NS
-MOTILALOFS.NS
-ANTHEM.NS
-CDSL.NS
-BSE.NS
-NSDL.NS
-MCX.NS
-BORORENEW.NS
-AXISCADES.NS
-KWALITY.NS
-HONED.NS
-SHELLY.NS
-UNITEDFO.NS
-AAONCNC.NS
-STDENG.NS
-OMNI.NS
+Symbol,Name,Series
+ACUTAAS.NS,Acutaas Chemicals Ltd,EQ
+HSCL.NS,Himadri Speciality Chemical Ltd,EQ
+AETHER.NS,Aether Industries Ltd,EQ
+EXIDEIND.NS,Exide Industries Ltd,EQ
+HBLENGINE.NS,HBL Engineering Ltd,EQ
+HAL.NS,Hindustan Aeronautics Ltd,EQ
+ASMTEC.BO,ASM Technologies Ltd,B
+LINDEINDIA.NS,Linde India Ltd,EQ
+MOSCHIP.NS,MosChip Technologies Ltd,EQ
+SPELS.NS,SPEL Semiconductor Ltd,EQ
+NETWEB.NS,Netweb Technologies India Ltd,EQ
+APARINDS.NS,Apar Industries Ltd,EQ
+NMDC.NS,NMDC Ltd,EQ
+COALINDIA.NS,Coal India Ltd,EQ
+NATIONALUM.NS,National Aluminium Company Ltd,EQ
+GRSE.NS,Garden Reach Shipbuilders & Engineers Ltd,EQ
+KMEW.NS,Knowledge Marine & Engineering Works Ltd,EQ
+AEROFLEX.NS,Aeroflex Industries Ltd,EQ
+ADOR.NS,Ador Welding Ltd,EQ
+COCHINSHIP.NS,Cochin Shipyard Ltd,EQ
+TARIL.NS,Transformers & Rectifiers India Ltd,EQ
+ATLANTAELE.NS,Atlanta Electricals Ltd,EQ
+INDOTECH.NS,Indo Tech Transformers Ltd,EQ
+VOLTAMP.NS,Voltamp Transformers Ltd,EQ
+ASTRAMICRO.NS,Astra Microwave Products Ltd,EQ
+APOLLO.NS,Apollo Micro Systems Ltd,EQ
+AVANTEL.NS,Avantel Ltd,EQ
+CFF.BO,CFF Fluid Control Ltd,B
+TI.NS,Tilaknagar Industries Ltd,EQ
+ASALCBR.NS,Associated Alcohols & Breweries Ltd,EQ
+ABDL.NS,Allied Blenders & Distillers Ltd,EQ
+RADICO.NS,Radico Khaitan Ltd,EQ
+INDIAGLYCO.NS,India Glycols Ltd,EQ
+VBL.NS,Varun Beverages Ltd,EQ
+PRICOLLTD.NS,Pricol Ltd,EQ
+ASKAUTOLTD.NS,ASK Automotive Ltd,EQ
+SJS.NS,SJS Enterprises Ltd,EQ
+ATHERENERG.NS,Ather Energy Ltd,EQ
+BANCOINDIA.NS,Banco Products India Ltd,EQ
+BELRISE.NS,Belrise Industries Ltd,EQ
+BHARATSE.NS,Bharat Seats Ltd,EQ
+GABRIEL.NS,Gabriel India Ltd,EQ
+GNA.NS,G N A Axles Ltd,EQ
+IMPAL.NS,India Motor Parts & Accessories Ltd,EQ
+JAMNAAUTO.NS,Jamna Auto Industries Ltd,EQ
+JBMA.NS,JBM Auto Ltd,EQ
+NDRAUTO.NS,NDR Auto Components Ltd,EQ
+RACLGEAR.NS,RACL Geartech Ltd,EQ
+SANDHAR.NS,Sandhar Technologies Ltd,EQ
+SHRIPISTON.NS,Shriram Pistons & Rings Ltd,EQ
+SWARAJENG.NS,Swaraj Engines Ltd,EQ
+TALBROAUTO.NS,Talbros Automotive Components Ltd,EQ
+UNOMINDA.NS,Uno Minda Ltd,EQ
+ZELIO.BO,Zelio E-Mobility Ltd,M
+POCL.NS,Pondy Oxides & Chemicals Ltd,EQ
+MSTCLTD.NS,MSTC Ltd,EQ
+EFFWA-SM.NS,Effwa Infra & Research Ltd,SM
+ZENTEC.NS,Zen Technologies Ltd,EQ
+SOLARINDS.NS,Solar Industries India Ltd,EQ
+BHARATFORG.NS,Bharat Forge Ltd,EQ
+GOODLUCK.NS,Goodluck India Ltd,EQ
+KELENRG.BO,Keltech Energies Ltd,XT
+PARAS.NS,Paras Defence and Space Technologies Ltd,EQ
+KRISHNADEF.NS,Krishna Defence & Allied Industries Ltd,EQ
+DATAPATTNS.NS,Data Patterns India Ltd,EQ
+IDEAFORGE.NS,Ideaforge Technology Ltd,EQ
+PREMEXPLN.NS,Premier Explosives Ltd,EQ
+NIBE.NS,Nibe Ltd,EQ
+MIDHANI.NS,Mishra Dhatu Nigam Ltd,EQ
+TIRUPATIFL.NS,Tirupati Forge Ltd,EQ
+ROSSTECH.NS,Rossell Techsys Ltd,EQ
+UNIMECH.NS,Unimech Aerospace and Manufacturing Ltd,EQ
+AZAD.NS,Azad Engineering Ltd,EQ
+PTCIL.NS,PTC Industries Ltd,EQ
+MTARTECH.NS,MTAR Technologies Ltd,EQ
+KRN.NS,KRN Heat Exchanger and Refrigeration Ltd,EQ
+TDPOWERSYS.NS,TD Power Systems Ltd,EQ
+PRIVISCL.NS,Privi Speciality Chemicals Ltd,EQ
+FCL.NS,Fineotex Chemical Ltd,EQ
+AVALON.NS,Avalon Technologies Ltd,EQ
+EBGNG.NS,GNG Electronics Ltd,EQ
+E2E.NS,E2E Networks Ltd,EQ
+KAYNES.NS,Kaynes Technology India Ltd,EQ
+AIMTRON.NS,Aimtron Electronics Ltd,SM
+ADVAIT.NS,Advait Energy Transitions Ltd,EQ
+PREMIERENE.NS,Premier Energies Ltd,EQ
+SARDAEN.NS,Sarda Energy & Minerals Ltd,EQ
+WAAREERTL.NS,Waaree Renewable Technologies Ltd,EQ
+JSWENERGY.NS,JSW Energy Ltd,EQ
+INOXWIND.NS,Inox Wind Ltd,EQ
+SUPREMEPWR-SM.NS,Supreme Power Equipment Ltd,SM
+SEDEMAC.NS,SEDEMAC Mechatronics Limited,EQ
+CENLUB.BO,Cenlub Industries Ltd,X
+AMBER.NS,Amber Enterprises India Ltd,EQ
+SHREEREF.BO,Shree Refrigerations Ltd,M
+VOEPL.NS,Virtuoso Optoelectronics Ltd,EQ
+SUBROS.NS,Subros Ltd,EQ
+QPOWER.NS,Quality Power Electrical Equipments Limited,EQ
+VINCOFE.NS,Vintage Coffee And Beverages Limited,EQ
+YASHHV.BO,Yash Highvoltage Ltd,M
+GENUSPOWER.NS,Genus Power Infrastructures Ltd,EQ
+VMARCIND.NS,V-Marc India Ltd,SM
+HFCL.NS,HFCL Ltd,EQ
+KEI.NS,KEI Industries Ltd,EQ
+DYCL.NS,Dynamic Cables Ltd,EQ
+AIRFLOA.BO,Airfloa Rail Technology Ltd,M
+FRONTSP.NS,Frontier Springs Ltd,EQ
+RITES.NS,RITES Ltd,EQ
+RKFORGE.NS,Ramkrishna Forgings Ltd,EQ
+SKYGOLD.NS,Sky Gold Ltd,EQ
+CUPID.NS,Cupid Ltd,EQ
+ASTERDM.NS,Aster DM Healthcare Ltd,EQ
+APOLLOHOSP.NS,Apollo Hospitals Enterprise Ltd,EQ
+KIMS.NS,Krishna Institute of Medical Sciences Ltd,EQ
+JSLL.NS,Jeena Sikho Lifecare Ltd,EQ
+NH.NS,Narayana Hrudayalaya Ltd,EQ
+MEDANTA.NS,Global Health Ltd,EQ
+NEOGEN.NS,Neogen Chemicals Ltd,EQ
+SUMICHEM.NS,Sumitomo Chemical India Ltd,EQ
+DEEPAKFERT.NS,Deepak Fertilisers and Petrochemicals Corp Ltd,EQ
+VISHNU.NS,Vishnu Chemicals Ltd,EQ
+FOSECOIND.NS,Foseco India Ltd,EQ
+SUDARSCHEM.NS,Sudarshan Chemical Industries Ltd,EQ
+KRISHANA.NS,Krishana Phoschem Ltd,EQ
+STALLION.NS,Stallion India Fluorochemicals Ltd,EQ
+SIRCA.NS,Sirca Paints India Ltd,EQ
+CEMPRO.NS,Cemindia Projects Ltd,EQ
+AMAGI.NS,Amagi Media Labs Limited,EQ
+NAMOEWASTE-SM.NS,Namo eWaste Management Ltd,SM
+BAHETI.NS,Baheti Recycling Industries Ltd,EQ
+GRAVITA.NS,Gravita India Ltd,EQ
+AWHCL.NS,Antony Waste Handling Cell Ltd,EQ
+EIEL.NS,Enviro Infra Engineers Ltd,EQ
+WABAG.NS,VA Tech Wabag Ltd,EQ
+DEEPINDS.NS,Deep Industries Ltd,EQ
+BLS.NS,BLS International Services Ltd,EQ
+FSL.NS,Firstsource Solutions Ltd,EQ
+SOUTHWEST.NS,South West Pinnacle Exploration Ltd,EQ
+FEDFINA.NS,Fedbank Financial Services Ltd,EQ
+PINELABS.NS,Pine Labs Ltd,EQ
+DEEDEV.NS,DEE Development Engineers Ltd,EQ
+IOLCP.NS,IOL Chemicals and Pharmaceuticals Ltd,EQ
+STLTECH.NS,Sterlite Technologies Ltd,BE
+HAPPYFORGE.NS,Happy Forgings Ltd,EQ
+SONACOMS.NS,Sona BLW Precision Forgings Ltd,EQ
+SANSERA.NS,Sansera Engineering Ltd,EQ
+DIVGIITTS.NS,Divgi Torqtransfer Systems Ltd,EQ
+SSWL.NS,Steel Strip Wheels Ltd,EQ
+LLOYDSME.NS,Lloyds Metals & Energy Ltd,EQ
+MANINDS.NS,Man Industries (India) Ltd,EQ
+MANAKSIA.NS,Manaksia Coated Metals & Industries Ltd,EQ
+CLEANMAX.NS,Clean Max Environ Energy Solutions Ltd,EQ
+KSHINTL.NS,KSH International Ltd,EQ
+DIAMONDYD.NS,Diamond Power Infrastructure Ltd,EQ
+FINEORG.NS,Fineplex Chemical Ltd,EQ
+YASHO.NS,Yasho Industries Ltd,EQ
+SOFINA.NS,Sofina Pharma Ltd,SM
+NAVINFLUOR.NS,Nav'n Flo-ine International Ltd,EQ
+AARTIIND.NS,Aarti Industries Ltd,EQ
+SENORES.NS,Senores Pharmaceuticals Ltd,EQ
+GRANULES.NS,Granules India Ltd,EQ
+ONESOURCE.NS,OneSource Specialty Pharma Ltd,EQ
+SHILPAMED.NS,Shilpa Medcare Ltd,EQ
+SAKAR.NS,Sakar Healthcare Ltd,EQ
+RATEGAIN.NS,Rategain Travel Technologies Ltd,EQ
+BBOX.NS,Black Box Ltd,EQ
+SHADOWFAX.NS,Shadowfax Technologies Ltd,EQ
+RBLBANK.NS,RBL Bank Ltd,EQ
+MOTILALOFS.NS,Motilal Oswal Ltd,EQ
+ANTHEM.NS,Anthem Biosciences Ltd,EQ
+CDSL.NS,Central Depository Services (India) Ltd,EQ
+BSE.NS,BSE Ltd,EQ
+NSDL.BO,National Securities Depository Ltd,A
+MCX.NS,Multi Commodity Exchange of India Ltd,EQ
+BORORENEW.NS,Borosil Renewables Ltd,EQ
+AXISCADES.NS,AXISCADES Technologies Ltd,EQ
+KPL.NS,Kwality Pharmaceuticals Ltd,EQ
+HONED.NS,Honed Oilads & Chemicals Ltd,SM
+SHELLY.NS,Shelly Engineering Plastics Ltd,SM
+UFBL.NS,United Foodbrands Ltd,EQ
+AAONCNC.NS,Aaon CNC Automation Ltd,SM
+SETL.NS,Standard Engineering Technology Ltd,EQ
+OMNI.NS,Omnitech Engineering Ltd,BE

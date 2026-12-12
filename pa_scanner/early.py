@@ -108,7 +108,7 @@ def journal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[
             "filters": "", "n_filters": "0", "pa": "", "smc": "", "ob": "", "total": str(r["accum"]),
             "tags": " | ".join([f"pattern {r['pattern']}", *r["footprints"]]), "provider": provider,
             "data_date": session, "rule_ok": "true" if r.get("rule_ok", not r["skip"]) else "false",
-            "my_take": "", "my_note": "", "status": "pending",
+            "curated": "false", "my_take": "", "my_note": "", "status": "pending",
         })
     return out
 

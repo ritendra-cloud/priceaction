@@ -20,8 +20,12 @@ away or under the 20-day low because there is no swing low). The report keeps
 them out of every group but their own, so research results are not mixed.
 Older rows have it blank (= true).
 
+curated: "true" for rows of a stock in your curated list (pa_scanner/curated.py), else
+"false"; the same rows and dedupe as without the list. Older rows have it blank.
+
 Baseline: each scan day also adds 5 random liquid stocks (they passed the
-same skip checks as the scan) with a long "random" signal on the last bar:
+same skip checks as the scan; curated stocks scanned only thanks to their
+relaxed filters are left out) with a long "random" signal on the last bar:
 buy stop one tick above its high, stop one tick below its low, 1 bar to
 trigger, T1/T2 = 1R/2R, T3 = 3R.
 
@@ -70,7 +74,7 @@ MIN_DAYS = 90             # ... over at least this many calendar days
 ENTRY_COLUMNS = [
     "added_on", "kind", "symbol", "setup", "signal_date", "side", "setups", "confluence",
     "close", "entry", "stop", "t1", "t2", "t3", "t3_basis", "expiry", "qty", "risk_pct",
-    "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "provider", "data_date", "rule_ok",
+    "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "provider", "data_date", "rule_ok", "curated",
 ]
 RATING_COLUMNS = ["pa", "smc", "ob", "total", "tags"]      # added later: older rows keep blanks
 DECISION_COLUMNS = ["my_take", "my_note"]
@@ -168,7 +172,7 @@ def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[d
             "n_filters": str(int(c.get("n_filters", 0) or 0)),
             **{k: _int(c.get(k)) for k in ("pa", "smc", "ob", "total")},
             "tags": "" if pd.isna(c.get("tags", "")) else str(c.get("tags", "")), "provider": provider,
-            "data_date": session, "rule_ok": _flag(c.get("rule_ok", True)),
+            "data_date": session, "rule_ok": _flag(c.get("rule_ok", True)), "curated": "false",
             "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
@@ -205,7 +209,7 @@ def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd
             "risk_pct": f"{(entry - stop) / entry * 100:.2f}", "filters": " ".join(passed),
             "n_filters": str(len(passed)), **{k: str(score[k]) for k in ("pa", "smc", "ob", "total")},
             "tags": score["tags"], "provider": provider, "data_date": session, "rule_ok": "true",
-            "my_take": "", "my_note": "", "status": "pending",
+            "curated": "false", "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
 
@@ -226,8 +230,11 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
     if not have_random:
         from pa_scanner.scanner import index_context
         ctx = index_context(store) if ctx is None else ctx
-        baseline = [r for r in random_rows(store, attrs.get("eligible", []), session, provider, ctx)
-                    if key(r) not in seen]
+        liquid = [s for s in attrs.get("eligible", []) if s not in set(attrs.get("relaxed_only") or [])]
+        baseline = [r for r in random_rows(store, liquid, session, provider, ctx) if key(r) not in seen]
+    mine = {bare(e["symbol"]) for e in (attrs.get("curated") or {}).get("entries") or [] if e.get("symbol")}
+    for r in new + early_new + baseline:
+        r["curated"] = "true" if bare(r["symbol"]) in mine else "false"
     if new or early_new or baseline:
         _append(new + early_new + baseline, path)
     return {"signals": len(new), "early": len(early_new), "random": len(baseline),

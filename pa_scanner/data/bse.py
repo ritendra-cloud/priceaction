@@ -1,4 +1,5 @@
-"""Optional BSE backfill (scan --bse-backfill, off by default).
+"""BSE backfill: optional for the universe (scan --bse-backfill, off by default),
+on for curated stocks with short NSE history (pa_scanner/curated.py splice).
 
 Many stocks traded on BSE for years before they were listed on NSE (for
 example the 2026 bulk admissions of BSE-only companies). For a stock whose
@@ -22,9 +23,11 @@ SPLICE_TOLERANCE = 0.01
 
 
 def bse_ticker(symbol: str) -> str:
-    """RELIANCE / RELIANCE.NS -> RELIANCE.BO."""
-    base = symbol[:-3] if symbol.upper().endswith(".NS") else symbol
-    return f"{base.upper()}.BO"
+    """RELIANCE / RELIANCE.NS -> RELIANCE.BO; an NSE series suffix is dropped (EFFWA-SM -> EFFWA.BO)."""
+    base = symbol.upper()[:-3] if symbol.upper().endswith(".NS") else symbol.upper()
+    for suffix in ("-SM", "-ST", "-BE", "-BZ"):
+        base = base.removesuffix(suffix)
+    return f"{base}.BO"
 
 
 def splice_bse(nse: pd.DataFrame, bse: pd.DataFrame | None) -> tuple[pd.DataFrame | None, str]:

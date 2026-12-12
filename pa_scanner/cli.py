@@ -4,6 +4,7 @@
     pa take RELIANCE "clean H2"   /   pa skip RELIANCE
     pa stock RELIANCE                             # one stock: every detail (cards, zone, OBs, MTF, footprints)
     pa journal                                    # the journal report
+    pa curated [add SYMBOL [note] | remove SYMBOL]   # your curated list (section 0 of pa)
     pa help                                       # cheat sheet
 
 Power use (every default comes from config.toml [daily]; a flag overrides it):
@@ -37,8 +38,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, daily, early, journal, tables, zones
-from pa_scanner.config import DAILY_DEFAULTS, Settings, ensure_config, load_daily, load_footprints, load_settings
+from pa_scanner import cards, curated, daily, early, journal, tables, zones
+from pa_scanner.config import (
+    DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_settings,
+)
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
 from pa_scanner.data.universe import UNIVERSES, load_universe
@@ -50,7 +53,8 @@ from pa_scanner.scanner import scan
 from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
-COMMANDS = ("daily", "band", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal")
+COMMANDS = ("daily", "band", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal",
+            "curated")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
@@ -215,8 +219,8 @@ def cmd_scan(args) -> str:
 # ---- daily run and short commands -------------------------------------------------------------
 
 def cmd_daily(args) -> str:
-    """The whole routine (pa_scanner/daily.py): one progress line, the text to stdout and
-    to output/daily_<date>.txt."""
+    """The whole routine (pa_scanner/daily.py): one permanent ✓ / ✗ line per step on
+    stderr, then the text to stdout and to output/daily_<date>.txt."""
     settings = _watchlist(_settings(args))
     d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
     d.update(show_shorts=args.shorts, risk_pct=args.risk_pct,
@@ -229,12 +233,7 @@ def cmd_daily(args) -> str:
                        patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh)
     c = result.candidates
     session = dt.date.fromisoformat(c.attrs["session"])
-    buys = len(cards.side_rows(c, "BUY"))
-    reporter.finish((f"Reusing results from {result.saved_at or 'earlier'} (same data and settings): "
-                     if result.reused else "Scanned ")
-                    + f"{c.attrs.get('scanned', 0):,} NSE stocks, data as of {cards.long_day(session)}, "
-                    f"{buys} buy setup{'s' if buys != 1 else ''}"
-                    + (". pa --fresh to rescan" if result.reused else ""))
+    reporter.blank()                     # the step lines stay; the report starts below them
     fo = cards.load_fo_symbols() if d["show_shorts"] else None
     text = daily.render(result, d, settings.universe, color=use_color(args), fo=fo)
     print(text, flush=True)
@@ -323,6 +322,30 @@ def cmd_stock(args) -> str:
                               max_position_pct=args.max_position_pct, skip_note=note, trend=trend,
                               footprints=fps, capital=args.capital, risk_pct=args.risk_pct)
     print(text, flush=True)
+    return text
+
+
+def cmd_curated(args) -> str:
+    """pa curated: the list and each stock's stored data; add / remove edit the file."""
+    cfg = load_curated(getattr(args, "config", None))
+    path = curated.list_path(cfg)
+    if args.action in ("add", "remove"):
+        if not args.symbol:
+            raise ValueError(f"pa curated {args.action} needs a SYMBOL")
+        text = (curated.add(path, args.symbol, args.note or "") if args.action == "add"
+                else curated.remove(path, args.symbol))
+        print(text)
+        return text
+    if not path.exists():
+        text = f"No curated list at {path}: pa curated add SYMBOL [note] starts one."
+        print(text)
+        return text
+    store = _store(_settings(args))
+    entries = curated.read_list(path)
+    hints = curated.store_series(store, [e.name for e in entries])
+    resolved = curated.resolve(entries, store, download=False, series=hints)
+    text = curated.show(resolved, path, latest_completed_session(store.clock()))
+    print(text)
     return text
 
 
@@ -571,6 +594,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.set_defaults(func=cmd_stock)
 
+    p = sub.add_parser("curated", parents=[common], help="your curated list: show, add SYMBOL [note], remove SYMBOL")
+    p.add_argument("action", nargs="?", choices=("add", "remove"), help="omit to show the list")
+    p.add_argument("symbol", nargs="?")
+    p.add_argument("note", nargs="?", default="")
+    p.set_defaults(func=cmd_curated)
+
     p = sub.add_parser("help", help="a short cheat sheet")
     p.set_defaults(func=cmd_help)
 
@@ -610,14 +639,15 @@ def main(argv: list[str] | None = None):
         ensure_config()                 # config.toml with the [daily] defaults, if missing
     apply_defaults(args)
     # scan keeps the terminal clean (warnings only); backtest/chart show progress
-    quiet = args.command in ("daily", "band", "stock", "scan", "zones", "help", "take", "skip") and not getattr(args, "verbose", False)
+    quiet = args.command in ("daily", "band", "stock", "scan", "zones", "help", "take", "skip",
+                             "curated") and not getattr(args, "verbose", False)
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:
         result = args.func(args)
         return None if from_shell else result
     except ValueError as exc:
-        if args.command not in ("journal", "take", "skip"):
+        if args.command not in ("journal", "take", "skip", "curated"):
             raise
         sys.stderr.write(f"{exc}\n")
         raise SystemExit(1) from None

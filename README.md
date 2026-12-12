@@ -23,6 +23,7 @@ hides those setups.
 updates the data and the journal, then prints a SHORTLIST: a 2-line header and
 one compact table per module (`pa_scanner/tables.py`):
 
+0. MY CURATED STOCKS: your own list, every stock with anything today (below)
 1. PRICE ACTION + SMC SETUPS: Brooks setups and smc_ob, by TOTAL
 2. EARLY ACCUMULATION: TRIGGER rows first, then WATCH, by ACCUM
 3. BAND + CLOUD PULLBACKS: by TREND
@@ -43,6 +44,7 @@ REASON FLAGS ALSO`.
 - **ALSO** lists the other sections the stock is in.
 
 Section 4 has `# STOCK CLOSE POS% RANGE TO BOTTOM TO EQ STRUCTURE BULL OB ALSO`.
+A stock from your curated list has a `*` after its name in sections 1-4.
 
 Rows whose stop breaks their setup's rule are SHOWN, flagged and sorted last:
 - a band + cloud or early accumulation stop more than 8% away is flagged "wide SL";
@@ -65,6 +67,8 @@ rescan.
                                         # zone, order blocks, trend, cloud, MTF grid, footprints
     pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
     pa journal                          # the journal report
+    pa curated                          # your curated list and each stock's data
+    pa curated add TITAN "near high"    # pa curated remove TITAN
     pa help                             # cheat sheet
 
 `pa scan`, `pa zones` and `pa band` (the older card and table views) still
@@ -72,12 +76,56 @@ work, but `pa help` doesn't list them.
 
 Settings are in `config.toml` `[daily]`, created with comments on first run and
 never overwritten: universe, capital, risk_pct, max_position_pct, rows_setups,
-rows_early, rows_band, rows_zones (table rows, default 15 each), top_buys and
+rows_early, rows_band, rows_zones (table rows; 0 = every row, the default for
+sections 1 and 2; 15 for 3 and 4), top_buys and
 top_zones (pa scan / pa zones), show_shorts, show_falling, min_price,
 min_turnover_cr, min_bars.
 Every command reads its defaults from there; a flag still overrides them
 (`pa scan --universe nifty500`). `pip install -e .` puts `pa` in the venv.
 The early accumulation thresholds are in `[footprints]` (added on the next run).
+
+### My curated stocks (section 0)
+
+Your own list, `config.toml [curated] file` (default `universe/curated.csv`;
+`max_rows = 0` shows every row). The format is detected
+(`pa_scanner/curated.py`): one symbol per line, with or without a header (a
+second cell is a note); a CSV with a `Symbol` column (Note / Group / Theme /
+Tag / Comment / Sector columns become NOTE, a `Name` column is the company
+name shown by `pa curated`, a `Series` column marks SM / ST / BE names; EQ,
+or a BSE group on a `.BO` row, is no hint); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
+lines become the note). `RELIANCE`, `RELIANCE.NS`, `ASMTEC.BO` and
+`EFFWA-SM.NS` are all accepted.
+
+Each stock's Yahoo ticker is found once per run: `NAME.NS`, then for an SME /
+BE name (a suffix, the Series column, or the latest stored NSE bhavcopy)
+`NAME-SM.NS` / `NAME-BE.NS`, then `NAME.BO`; the first with at least 60 bars is
+used. A stock listed on NSE recently (under 250 NSE bars) that traded on BSE
+before gets its BSE bars in front of the NSE ones (the `data/bse.py` splice,
+refused when the median close difference over the first 5 common days is
+above 1%): it is scanned on NSE data with the longer history, flagged "BSE
+history" (SPELS: 48 NSE bars + 2,366 BSE bars). One step line sums it up:
+`Curated: 183 listed, 179 resolved (7 SME/BE, 9 via BSE, 5 with BSE history), 1 too new, 4 not found: ...`.
+A stock not found anywhere stays listed with the reason: "no data source (new
+SME listing)" for a Series SM / ST row, else "not on Yahoo (NSE or BSE)".
+
+Curated stocks are always scanned, even outside the universe, without the
+price and turnover filters (60 bars are enough; under 250 bars the setup
+statistics come from the whole universe and the row is flagged "new
+listing"). Fewer than 60 bars: listed as "too new". No bar for the session:
+listed above the table, not dropped.
+
+Section 0 has one row per curated stock with a buy setup (section 1), an
+accumulation TRIGGER or WATCH (2), a band + cloud pullback (3), a discount
+zone turning up (4), or a NEW event on the last bar (CHoCH / BOS up, band
+turned green, cloud breakout, equal lows swept, tapped a bullish order block):
+`# STOCK NOTE WHAT ENTRY SL SL% T1 T2 T3 SCORE REASON FLAGS`. WHAT is the
+strongest signal (SETUP > TRIGGER > PULLBACK > WATCH > ZONE > EVENT); the
+prices come from it (blank for ZONE / EVENT). REASON lists the stock's other
+signals as `+` tags (`+watch W6`, `+discount 4%`, `+CHoCH up today`). Rows are
+sorted by WHAT, then score. Below the table: `Quiet today: N of M curated`
+and up to 3 `Near:` lines (closest below a watch level or the cloud top).
+Every listed stock, quiet ones too, goes to `output/<date>/curated.csv`;
+journal rows of curated stocks get `curated = true`.
 
 ## Ratings (PA + SMC + OB, 0-30)
 
@@ -331,6 +379,12 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
   stock is downloaded in full from Yahoo on the next run. The next Yahoo
   update replaces NSE rows with Yahoo's. Before the evening NSE has not
   posted the file: one line says so. What is left is "still missing".
+  `.BO` tickers (curated BSE-only stocks; Yahoo's BSE bars lag and its
+  latest row often has no close) are filled the same way from BSE's daily
+  equity bhavcopy (`data/bse_eod.py`, cached in `data/bse_eod/`), matched on
+  the scrip code (`544516.BO`) or the BSE symbol (`ASMTEC.BO`), with the same
+  2% previous-close check; source `bse_eod`, replaced by Yahoo later. The
+  step line says how many: `11 filled (9 from the BSE bhavcopy)`.
 - Symbols Yahoo had no data at all for are not asked again for 24 hours
   ("skipped"); a network or rate-limit failure never causes that. Failed,
   skipped and still-missing symbols with reasons go to

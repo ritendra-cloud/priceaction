@@ -9,6 +9,10 @@ missing) holds every threshold of the early-accumulation module
 (pa_scanner/engine/footprints.py); ``load_footprints`` reads it over
 FOOTPRINT_DEFAULTS.
 
+The [curated] section (CURATED_TEMPLATE, appended the same way) names your
+curated list (pa_scanner/curated.py) and the row limit of section 0 of `pa`;
+``load_curated`` reads it over CURATED_DEFAULTS.
+
 Other keys, all optional (missing keys keep the default):
 
     universe = "nifty500"
@@ -49,7 +53,7 @@ VALIDATION_DISABLED = [
 
 DAILY_DEFAULTS: dict = {
     "universe": "all_nse", "capital": 1000000.0, "risk_pct": 1.0, "max_position_pct": 20.0,
-    "rows_setups": 15, "rows_early": 15, "rows_band": 15, "rows_zones": 15,
+    "rows_setups": 0, "rows_early": 0, "rows_band": 15, "rows_zones": 15,       # 0 = every row
     "top_buys": 10, "top_zones": 15, "show_shorts": False, "show_falling": False,
     "min_price": 50.0, "min_turnover_cr": 5.0, "min_bars": 250,
 }
@@ -62,10 +66,10 @@ universe = "all_nse"        # nifty50, nifty500, top1000, all_nse, curated, ...
 capital = 1000000           # rupees, for the quantity in `pa stock`
 risk_pct = 1.0              # risk per trade, % of capital
 max_position_pct = 20       # one position at most this % of capital
-rows_setups = 15            # pa table rows: 1 price action + SMC setups
-rows_early = 15             #                2 early accumulation
-rows_band = 15              #                3 band + cloud pullbacks
-rows_zones = 15             #                4 discount zones, turning up
+rows_setups = 0             # pa table rows (0 = all): 1 price action + SMC setups
+rows_early = 0              #                          2 early accumulation
+rows_band = 15              #                          3 band + cloud pullbacks
+rows_zones = 15             #                          4 discount zones, turning up
 top_buys = 10               # pa scan: cards shown (old view)
 top_zones = 15              # pa zones: rows shown (old view)
 show_shorts = false         # also sell setups (F&O stocks only)
@@ -151,21 +155,31 @@ score_cap = 10              # ACCUM score: footprints true, at most 10
 """
 
 
+CURATED_DEFAULTS: dict = {"file": "universe/curated.csv", "max_rows": 0}
+CURATED_TEMPLATE = """\
+# Your curated stocks (pa_scanner/curated.py): section 0 of `pa`, always scanned.
+[curated]
+file = "universe/curated.csv"   # one symbol per line, a CSV with a Symbol column, or a TradingView export
+max_rows = 0                    # section 0 rows (0 = every curated stock with something today)
+"""
+
+
 def _config_path(path: str | Path | None) -> Path:
     return Path(path) if path is not None else CONFIG_FILE
 
 
 def ensure_config(path: str | Path | None = None) -> str:
-    """Create config.toml with the [daily] and [footprints] defaults if it is missing
-    ("created"), add either section at the end if the file has none ("added"), else leave
-    it ("ok")."""
+    """Create config.toml with the [daily], [footprints] and [curated] defaults if it is
+    missing ("created"), add any of these sections at the end if the file has none
+    ("added"), else leave it ("ok")."""
     path = _config_path(path)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(DAILY_TEMPLATE + "\n" + FOOTPRINTS_TEMPLATE, encoding="utf-8")
+        path.write_text(DAILY_TEMPLATE + "\n" + FOOTPRINTS_TEMPLATE + "\n" + CURATED_TEMPLATE, encoding="utf-8")
         return "created"
     status = "ok"
-    for section, template in (("daily", DAILY_TEMPLATE), ("footprints", FOOTPRINTS_TEMPLATE)):
+    for section, template in (("daily", DAILY_TEMPLATE), ("footprints", FOOTPRINTS_TEMPLATE),
+                              ("curated", CURATED_TEMPLATE)):
         text = path.read_text(encoding="utf-8")
         if section in tomllib.loads(text):
             continue
@@ -193,6 +207,25 @@ def load_footprints(path: str | Path | None = None) -> dict:
             value = float(value)
         if type(value) is not type(default):
             raise ValueError(f"[footprints] {name} must be {type(default).__name__}, got {value!r} in {path}")
+        out[name] = value
+    return out
+
+
+def load_curated(path: str | Path | None = None) -> dict:
+    """The [curated] section over CURATED_DEFAULTS (defaults if the file or section is missing)."""
+    path = _config_path(path)
+    out = dict(CURATED_DEFAULTS)
+    if not path.exists():
+        return out
+    with path.open("rb") as handle:
+        section = tomllib.load(handle).get("curated") or {}
+    unknown = sorted(set(section) - set(CURATED_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown settings in [curated] of {path}: {unknown}")
+    for name, value in section.items():
+        if type(value) is not type(CURATED_DEFAULTS[name]):
+            raise ValueError(f"[curated] {name} must be {type(CURATED_DEFAULTS[name]).__name__}, "
+                             f"got {value!r} in {path}")
         out[name] = value
     return out
 
@@ -288,6 +321,7 @@ class Settings:
             data = tomllib.load(handle)
         data.pop("daily", None)
         data.pop("footprints", None)
+        data.pop("curated", None)
         known = {f.name: f for f in fields(cls) if f.name != "disabled_source"}
         unknown = sorted(set(data) - set(known))
         if unknown:
