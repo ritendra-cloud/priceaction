@@ -109,7 +109,24 @@ lines become the note). `RELIANCE`, `RELIANCE.NS`, `ASMTEC.BO` and
 Each stock's Yahoo ticker is found once per run: `NAME.NS`, then for an SME /
 BE name (a suffix, the Series column, or the latest stored NSE bhavcopy)
 `NAME-SM.NS` / `NAME-BE.NS`, then `NAME.BO`; the first with at least 60 bars is
-used. A stock listed on NSE recently (under 250 NSE bars) that traded on BSE
+used.
+
+Yahoo keeps almost no history for SME tickers (`NAMOEWASTE-SM.NS` answers with one
+bar). So, before choosing a ticker, every curated stock in the latest NSE bhavcopy
+whose NSE file has under 250 bars gets the missing days from NSE's own daily
+bhavcopies (`pa_scanner/data/nse_history.py`):
+- It looks back over the last 300 sessions. Each session's file is downloaded once
+  (about 30 seconds for all 300) and cached in `data/nse_eod/`.
+- The prices are raw, not adjusted for splits or bonuses. Only dates the stored file
+  lacks are added, and nothing is added if the closes on shared days differ by more
+  than 1%.
+- The added days are marked as NSE patches, so Yahoo bars replace them when Yahoo has
+  them, and no full Yahoo download wipes them.
+
+Example: NAMOEWASTE went from 3 bars ("too new") to 300. The step line counts these
+stocks: `..., 3 with NSE bhavcopy history`.
+
+A stock listed on NSE recently (under 250 NSE bars) that traded on BSE
 before gets its BSE bars in front of the NSE ones (the `data/bse.py` splice,
 refused when the median close difference over the first 5 common days is
 above 1%): it is scanned on NSE data with the longer history, flagged "BSE

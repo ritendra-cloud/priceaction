@@ -44,6 +44,13 @@ the NSE data alone has fewer than MIN_BARS bars. The daily run always scans the
 resolved stocks, even outside the configured universe, without the price and
 turnover filters (only MIN_BARS bars and the latest session's bar).
 
+NSE bhavcopy history (``nse_history``, before the BSE splice): a stock in the latest NSE
+bhavcopy whose NSE file has fewer than FULL_BARS bars (SME stocks: Yahoo keeps almost no
+history for NAME-SM.NS) gets the bars of the last 300 sessions' bhavcopies on the dates
+its file lacks (pa_scanner/data/nse_history.py; raw prices, refused when the stored closes
+differ by more than 1%), then is resolved again. The bhavcopies are downloaded once and
+cached in data/nse_eod/.
+
 ``events``: what happened on a stock's last bar (CHoCH / BOS up, band turned
 green, cloud breakout, equal lows swept, tapped a bullish order block), for the
 EVENT rows of section 0 (pa_scanner/tables.py).
@@ -332,6 +339,8 @@ class Resolved:
     last: str | None = None               # last bar date (ISO)
     tried: list[str] = field(default_factory=list)
     bse_rows: int = 0                     # BSE bars spliced in front of the NSE ones (0: none)
+    nse_rows: int = 0                     # bars from NSE bhavcopies in the stored file (0: none)
+    history: str = ""                     # what the NSE bhavcopy backfill did, or why not
     splice: str = ""                      # what the splice did, or why it was refused
 
     @property
@@ -363,7 +372,8 @@ class Resolved:
         return dict(name=e["name"], exchange=e["exchange"], series=e["series"] or "", note=e["note"],
                     given=e["given"], company=e["company"], theme=e["theme"], style=e["style"], ticker=self.ticker or "", symbol=self.symbol or "",
                     bars=self.bars, last=self.last or "", status=self.status, via_bse=self.via_bse,
-                    bse_rows=self.bse_rows, splice=self.splice, reason=self.reason)
+                    bse_rows=self.bse_rows, splice=self.splice, nse_rows=self.nse_rows, history=self.history,
+                    reason=self.reason)
 
 
 def tickers(entry: Entry) -> list[str]:
@@ -467,8 +477,80 @@ def resolve(entries: list[Entry], store, download: bool = True, series: dict[str
             LOGGER.warning("Curated list: download of %d tickers failed: %s", len(want), exc)
         downloaded.update(want)
     out = [done[e.name] for e in entries if e.name in done]
+    nse_history(out, store, plans, download=download)
     splice(out, store, download=download, downloaded=downloaded)
     return out
+
+
+def _pick(res: Resolved, store, plan: list[str]) -> None:
+    """Choose again from the stored files (no download): the first ticker with MIN_BARS bars,
+    else the longest; ``res`` changes only if that is better."""
+    best = (0, None, None)
+    for ticker in plan:
+        bars, last = _bars(store, ticker)
+        if bars >= MIN_BARS:
+            best = (bars, ticker, last)
+            break
+        if bars > best[0]:
+            best = (bars, ticker, last)
+    bars, ticker, last = best
+    if ticker and (bars >= MIN_BARS > res.bars or (res.bars < MIN_BARS and bars > res.bars) or ticker == res.ticker):
+        res.ticker, res.bars, res.last = ticker, bars, last
+
+
+def nse_history(resolved: list[Resolved], store, plans: dict[str, list[str]], download: bool = True) -> None:
+    """NSE bhavcopy history (pa_scanner/data/nse_history.py) for stocks whose NSE file has fewer
+    than FULL_BARS bars and that are in the latest bhavcopy (SME stocks Yahoo hardly covers),
+    in place: bars go into the stored NSE file (NAME-SM.NS for an SM stock without one), then
+    the stock is resolved again. No-op for stores without a bhavcopy cache (tests, offline)."""
+    from pa_scanner.data import nse_history as hist
+
+    provider = getattr(store, "nse_provider", None) if hasattr(store, "add_bhavcopy_history") else None
+    if provider is None or hist.cache_dir(provider) is None:
+        return
+    listed = hist.latest_symbols(provider)
+    todo: list[tuple[Resolved, str]] = []
+    for res in resolved:
+        entry = res.entry
+        if (entry.exchange == "BSE" and entry.name.isdigit()) or entry.name not in listed:
+            continue
+        nse = [t for t in plans.get(entry.name, []) if t.endswith(".NS")]
+        if not nse:
+            continue
+        stored = {t: _bars(store, t)[0] for t in nse}
+        target = max(nse, key=lambda t: (stored[t], -nse.index(t)))
+        if stored[target] == 0:
+            target = nse[-1] if entry.series else nse[0]          # NAME-SM.NS for an SM stock
+        if stored[target] < FULL_BARS:
+            todo.append((res, target))
+    if todo:
+        _backfill(todo, store, provider, plans, download)
+    patches = store._load_patches()
+    for res in resolved:                       # bhavcopy bars in the file, this run or earlier
+        if res.ticker and res.ticker.endswith(".NS"):
+            res.nse_rows = len(patches.get(store.ticker(res.ticker), []))
+
+
+def _backfill(todo: list[tuple[Resolved, str]], store, provider, plans: dict, download: bool) -> None:
+    from pa_scanner.data import nse_history as hist
+
+    days = hist.recent_sessions(store)
+    found, counts = hist.bars(provider, [res.entry.name for res, _ in todo], days, download=download)
+    if counts["downloaded"] or counts["failed"]:
+        LOGGER.info("NSE bhavcopies: %d downloaded, %d cached, %d not available",
+                    counts["downloaded"], counts["cached"], counts["failed"])
+    for res, target in todo:
+        rows = found.get(res.entry.name)
+        if rows is None:
+            res.history = "not in the cached NSE bhavcopies"
+            continue
+        try:
+            added, res.history = store.add_bhavcopy_history(target, rows, tolerance=hist.TOLERANCE)
+        except Exception as exc:                   # a bad file must not stop the run
+            LOGGER.warning("%s: NSE bhavcopy history not added: %s", target, exc)
+            res.history = f"not added: {exc}"
+            continue
+        _pick(res, store, plans[res.entry.name])
 
 
 def _nse_ticker(res: Resolved, store) -> str | None:
@@ -527,9 +609,11 @@ def summary(resolved: list[Resolved]) -> str:
     sme = sum(1 for r in found if r.entry.series)
     bse = sum(1 for r in found if r.via_bse)
     spliced = sum(1 for r in found if r.bse_rows)
+    nse = sum(1 for r in found if r.nse_rows >= MIN_BARS // 2 and r.ticker and r.ticker.endswith(".NS"))
     new = [r for r in found if r.status == "too new"]
     text = (f"{len(resolved):,} listed, {len(found):,} resolved ({sme} SME/BE, {bse} via BSE"
-            + (f", {spliced} with BSE history" if spliced else "") + ")")
+            + (f", {spliced} with BSE history" if spliced else "")
+            + (f", {nse} with NSE bhavcopy history" if nse else "") + ")")
     if new:
         text += f", {len(new)} too new"
     if missing:
