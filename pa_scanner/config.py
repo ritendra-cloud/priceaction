@@ -155,12 +155,14 @@ score_cap = 10              # ACCUM score: footprints true, at most 10
 """
 
 
-CURATED_DEFAULTS: dict = {"file": "universe/curated.csv", "max_rows": 0}
+CURATED_DEFAULTS: dict = {"file": "universe/curated.csv", "max_rows": 0,
+                          "theme_groups": "universe/theme_groups.csv"}
 CURATED_TEMPLATE = """\
 # Your curated stocks (pa_scanner/curated.py): section 0 of `pa`, always scanned.
 [curated]
 file = "universe/curated.csv"   # one symbol per line, a CSV with a Symbol column, or a TradingView export
 max_rows = 0                    # section 0 rows (0 = every curated stock with something today)
+theme_groups = "universe/theme_groups.csv"   # fine theme -> group table (pa_scanner/themes.py)
 """
 
 

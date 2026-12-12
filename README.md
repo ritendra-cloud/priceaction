@@ -68,7 +68,7 @@ rescan.
     pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
     pa journal                          # the journal report
     pa curated                          # your curated list and each stock's data
-    pa curated add TITAN "near high"    # pa curated remove TITAN
+    pa curated add TITAN consumer_jewellery quality_growth   # [theme] [style]; pa curated remove TITAN
     pa help                             # cheat sheet
 
 `pa scan`, `pa zones` and `pa band` (the older card and table views) still
@@ -89,10 +89,11 @@ The early accumulation thresholds are in `[footprints]` (added on the next run).
 Your own list, `config.toml [curated] file` (default `universe/curated.csv`;
 `max_rows = 0` shows every row). The format is detected
 (`pa_scanner/curated.py`): one symbol per line, with or without a header (a
-second cell is a note); a CSV with a `Symbol` column (Note / Group / Theme /
-Tag / Comment / Sector columns become NOTE, a `Name` column is the company
-name shown by `pa curated`, a `Series` column marks SM / ST / BE names; EQ,
-or a BSE group on a `.BO` row, is no hint); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
+second cell is a note); a CSV with a `Symbol` column (Note / Group / Tag /
+Comment / Sector columns become NOTE, a `Name` column is the company name
+shown by `pa curated`, a `Series` column marks SM / ST / BE names (EQ, or a
+BSE group on a `.BO` row, is no hint), `Theme` is a fine theme such as
+`defence_electronics` and `Style` one such as `sme_high_risk`); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
 lines become the note). `RELIANCE`, `RELIANCE.NS`, `ASMTEC.BO` and
 `EFFWA-SM.NS` are all accepted.
 
@@ -114,18 +115,30 @@ statistics come from the whole universe and the row is flagged "new
 listing"). Fewer than 60 bars: listed as "too new". No bar for the session:
 listed above the table, not dropped.
 
+Themes: `universe/theme_groups.csv` (yours to edit; config `[curated]
+theme_groups`) maps the ~130 fine themes to 15 groups with glob patterns,
+first match wins (`*defence*,Defence & aerospace,Defence/aero`); a theme no
+row matches is shown as it is. `pa curated` lists the stocks grouped by theme
+group. Theme and Style were imported once from AI Chart Scanner's list with
+`python -m pa_scanner.curated_import` (parsed with ast, not run; `--write`
+saves); since then only curated.csv is read.
+
 Section 0 has one row per curated stock with a buy setup (section 1), an
 accumulation TRIGGER or WATCH (2), a band + cloud pullback (3), a discount
 zone turning up (4), or a NEW event on the last bar (CHoCH / BOS up, band
 turned green, cloud breakout, equal lows swept, tapped a bullish order block):
-`# STOCK NOTE WHAT ENTRY SL SL% T1 T2 T3 SCORE REASON FLAGS`. WHAT is the
+`# STOCK THEME NOTE WHAT ENTRY SL SL% T1 T2 T3 SCORE REASON FLAGS` (THEME: the
+group's short name; FLAGS adds "SME" for Style sme_high_risk and "new listing"
+for recent_listing). Above the table: `Themes active today: Defence & aerospace
+7 of 26, ...` (stocks with a row of the group's listed stocks, top 6 by share).
+WHAT is the
 strongest signal (SETUP > TRIGGER > PULLBACK > WATCH > ZONE > EVENT); the
 prices come from it (blank for ZONE / EVENT). REASON lists the stock's other
 signals as `+` tags (`+watch W6`, `+discount 4%`, `+CHoCH up today`). Rows are
 sorted by WHAT, then score. Below the table: `Quiet today: N of M curated`
 and up to 3 `Near:` lines (closest below a watch level or the cloud top).
 Every listed stock, quiet ones too, goes to `output/<date>/curated.csv`;
-journal rows of curated stocks get `curated = true`.
+journal rows of curated stocks get `curated = true` and their `theme_group`.
 
 ## Ratings (PA + SMC + OB, 0-30)
 

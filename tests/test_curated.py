@@ -50,9 +50,10 @@ def test_csv_with_symbol_column_keeps_notes_and_series(tmp_path):
                     "RELIANCE.NS,Reliance,,core,\n"
                     "ASMTEC.BO,ASM Tech,,,\n")
     assert curated.detect_format(path.read_text()) == "csv"
-    assert names(curated.read_list(path)) == [("EFFWA", "NSE", "SM", "sme pick / water"),
+    assert names(curated.read_list(path)) == [("EFFWA", "NSE", "SM", "sme pick"),       # Theme: not a note
                                               ("QPOWER", "NSE", "BE", ""), ("RELIANCE", "NSE", None, "core"),
                                               ("ASMTEC", "BSE", None, "")]
+    assert [e.theme for e in curated.read_list(path)] == ["water", "", "", ""]
 
 
 def test_tradingview_export_sections_become_the_note(tmp_path):
@@ -162,13 +163,15 @@ def test_add_and_remove_in_each_format(tmp_path):
 
     tv = tmp_path / "tv.txt"
     tv.write_text("###Defence,NSE:HAL,NSE:BEL\n")
-    assert curated.add(tv, "BAJAJ-AUTO", "x").endswith("(TradingView lists have no notes)")
+    assert curated.add(tv, "BAJAJ-AUTO", "x").endswith("(TradingView lists have no notes or themes)")
     curated.remove(tv, "BEL")
     assert names(curated.read_list(tv)) == [("HAL", "NSE", None, "Defence"), ("BAJAJ-AUTO", "NSE", None, "Defence")]
 
     new = tmp_path / "new.csv"
     curated.add(new, "RELIANCE", "core")
     assert new.read_text() == "Symbol,Note\nRELIANCE,core\n"
+    curated.add(new, "HAL", theme="defence_aerospace", style="psu_growth")      # columns added as needed
+    assert new.read_text() == ("Symbol,Note,Theme,Style\nRELIANCE,core,,\nHAL,,defence_aerospace,psu_growth\n")
 
 
 def test_pa_curated_command(tmp_path, monkeypatch):
@@ -177,14 +180,16 @@ def test_pa_curated_command(tmp_path, monkeypatch):
     cfg = tmp_path / "pa.toml"
     cfg.write_text(f'[curated]\nfile = "{path}"\n')
     opt = ["--config", str(cfg)]
-    assert cli.main(["curated", "add", "HAL", "defence", *opt]) == "Added HAL to mine.csv"
-    cli.main(["curated", "add", "GHOSTCO", *opt])
+    assert cli.main(["curated", "add", "HAL", "defence_aerospace", "psu_growth", *opt]) == "Added HAL to mine.csv"
+    cli.main(["curated", "add", "GHOSTCO", "--note", "a tip", *opt])
     monkeypatch.setattr(cli, "_store", lambda s: ListStore({"HAL.NS": bars(300)}))
     text = cli.main(["curated", *opt])
-    assert "HAL" in text and "defence" in text and "HAL.NS" in text
+    assert "\nDefence & aerospace (1)\n" in text and "\n(no theme) (1)\n" in text      # grouped by theme
+    assert "psu_growth" in text and "HAL.NS" in text and "a tip" in text
+    assert "\nNot found, not on Yahoo (NSE or BSE): GHOSTCO.\n" in text
     assert "Curated: 2 listed, 1 resolved (0 SME/BE, 0 via BSE), 1 not found: GHOSTCO" in text
     assert cli.main(["curated", "remove", "GHOSTCO", *opt]) == "Removed GHOSTCO from mine.csv"
-    assert path.read_text() == "Symbol,Note\nHAL,defence\n"
+    assert path.read_text() == "Symbol,Theme,Style,Note\nHAL,defence_aerospace,psu_growth,\n"
 
 
 # ---- scan: always scanned, filters bypassed -----------------------------------------------------------

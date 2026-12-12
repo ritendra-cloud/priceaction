@@ -4,7 +4,7 @@
     pa take RELIANCE "clean H2"   /   pa skip RELIANCE
     pa stock RELIANCE                             # one stock: every detail (cards, zone, OBs, MTF, footprints)
     pa journal                                    # the journal report
-    pa curated [add SYMBOL [note] | remove SYMBOL]   # your curated list (section 0 of pa)
+    pa curated [add SYMBOL [theme] [style] | remove SYMBOL]   # your curated list (section 0 of pa)
     pa help                                       # cheat sheet
 
 Power use (every default comes from config.toml [daily]; a flag overrides it):
@@ -38,7 +38,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, curated, daily, early, journal, tables, zones
+from pa_scanner import cards, curated, daily, early, journal, tables, themes, zones
 from pa_scanner.config import (
     DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_settings,
 )
@@ -332,19 +332,20 @@ def cmd_curated(args) -> str:
     if args.action in ("add", "remove"):
         if not args.symbol:
             raise ValueError(f"pa curated {args.action} needs a SYMBOL")
-        text = (curated.add(path, args.symbol, args.note or "") if args.action == "add"
-                else curated.remove(path, args.symbol))
+        text = (curated.add(path, args.symbol, args.note or "", args.theme or "", args.style or "")
+                if args.action == "add" else curated.remove(path, args.symbol))
         print(text)
         return text
     if not path.exists():
-        text = f"No curated list at {path}: pa curated add SYMBOL [note] starts one."
+        text = f"No curated list at {path}: pa curated add SYMBOL [theme] [style] starts one."
         print(text)
         return text
     store = _store(_settings(args))
     entries = curated.read_list(path)
     hints = curated.store_series(store, [e.name for e in entries])
     resolved = curated.resolve(entries, store, download=False, series=hints)
-    text = curated.show(resolved, path, latest_completed_session(store.clock()))
+    rules = themes.load_rules(themes.groups_path(cfg))
+    text = curated.show(resolved, path, latest_completed_session(store.clock()), rules)
     print(text)
     return text
 
@@ -594,10 +595,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.set_defaults(func=cmd_stock)
 
-    p = sub.add_parser("curated", parents=[common], help="your curated list: show, add SYMBOL [note], remove SYMBOL")
+    p = sub.add_parser("curated", parents=[common],
+                       help="your curated list: show, add SYMBOL [theme] [style], remove SYMBOL")
     p.add_argument("action", nargs="?", choices=("add", "remove"), help="omit to show the list")
     p.add_argument("symbol", nargs="?")
-    p.add_argument("note", nargs="?", default="")
+    p.add_argument("theme", nargs="?", default="", help="a fine theme, e.g. defence_electronics")
+    p.add_argument("style", nargs="?", default="", help="e.g. high_momentum_growth, sme_high_risk")
+    p.add_argument("--note", default="", help="a note (NOTE column)")
     p.set_defaults(func=cmd_curated)
 
     p = sub.add_parser("help", help="a short cheat sheet")

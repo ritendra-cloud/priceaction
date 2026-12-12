@@ -1,0 +1,74 @@
+pattern,group,short
+# Fine theme (Theme column of curated.csv) -> readable group. First match wins, top to bottom.
+# pattern: the theme itself (wires_cables), or with * for any text: defence_* starts with
+# "defence_", *defence* contains "defence", *_exchange ends with "_exchange".
+# short: the THEME column of section 0 (at most 14 characters; blank = the group cut to 14).
+# A theme no row matches is shown as it is.
+*defence*,Defence & aerospace,Defence
+aerospace_*,Defence & aerospace,Defence
+drones_*,Defence & aerospace,Defence
+specialty_chemicals*,Chemicals,Chemicals
+*pharma*,Healthcare & pharma,Pharma
+hospital_*,Healthcare & pharma,Pharma
+healthcare_*,Healthcare & pharma,Pharma
+transformers_*,Power equipment,Power equip
+power_*,Power equipment,Power equip
+high_voltage_*,Power equipment,Power equip
+wires_cables,Power equipment,Power equip
+smart_meters_*,Power equipment,Power equip
+battery_*,Power equipment,Power equip
+energy_transition_power,Power equipment,Power equip
+engineering_electrical_equipment,Power equipment,Power equip
+renewable_*,Renewables,Renewables
+solar_*,Renewables,Renewables
+wind_*,Renewables,Renewables
+ems*,Electronics & data centres,Electronics
+semiconductors,Electronics & data centres,Electronics
+data_center_*,Electronics & data centres,Electronics
+cloud_ai_*,Electronics & data centres,Electronics
+ai_hpc_*,Electronics & data centres,Electronics
+industrial_gases_*,Chemicals,Chemicals
+industrial_products_chemicals,Chemicals,Chemicals
+alcohol_industrial_chemicals,Chemicals,Chemicals
+agrochemicals,Chemicals,Chemicals
+fluorochemicals,Chemicals,Chemicals
+chemicals_*,Chemicals,Chemicals
+paints_coatings,Chemicals,Chemicals
+engineering_plastics_*,Chemicals,Chemicals
+auto_*,Auto,Auto
+electric_two_wheelers,Auto,Auto
+railway_*,Railways,Railways
+recycling_*,Recycling & water,Recycling
+*recycling*,Recycling & water,Recycling
+waste_management,Recycling & water,Recycling
+water_*,Recycling & water,Recycling
+aluminium_*,Metals & mining,Metals
+iron_ore_*,Metals & mining,Metals
+coal_*,Metals & mining,Metals
+metals_*,Metals & mining,Metals
+energy_metals_*,Metals & mining,Metals
+coated_metals_*,Metals & mining,Metals
+banking_*,Financials,Financials
+financial_*,Financials,Financials
+fintech_*,Financials,Financials
+*_exchange,Financials,Financials
+oil_gas_*,Oil & gas,Oil & gas
+drilling_*,Oil & gas,Oil & gas
+alcohol_*,Consumer,Consumer
+*beverages,Consumer,Consumer
+food_*,Consumer,Consumer
+gold_*,Consumer,Consumer
+hvac_consumer_*,Consumer,Consumer
+hvac_*,Capital goods,Cap goods
+industrial_*,Capital goods,Cap goods
+forgings_*,Capital goods,Cap goods
+automation_*,Capital goods,Cap goods
+engineering_*,Capital goods,Cap goods
+shipbuilding_*,Capital goods,Cap goods
+marine_*,Capital goods,Cap goods
+infra_*,Capital goods,Cap goods
+information_technology_*,Tech & services,Tech
+technology_*,Tech & services,Tech
+*_technology*,Tech & services,Tech
+telecom_*,Tech & services,Tech
+visa_*,Tech & services,Tech

@@ -39,7 +39,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, tables, zones
+from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, tables, themes, zones
 from pa_scanner.config import load_curated, load_footprints
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session
@@ -57,7 +57,7 @@ pa take SYMBOL [note]   record that you took today's trade in SYMBOL
 pa skip SYMBOL [note]   record that you passed on it
 pa journal              how the paper trades have done so far
 pa curated              your curated list (config.toml [curated] file) and each stock's data
-pa curated add SYMBOL [note]   /   pa curated remove SYMBOL
+pa curated add SYMBOL [theme] [style]   /   pa curated remove SYMBOL
 pa help                 this sheet
 Settings (rows per section, capital, universe, ...) live in config.toml in the project folder."""
 
@@ -113,7 +113,8 @@ def resolve_curated(store, reporter, cfg: dict, download: bool) -> tuple[list, d
         hints = curated.store_series(store, [e.name for e in entries])
         resolved = curated.resolve(entries, store, download=download, series=hints)
         info["summary"] = curated.summary(resolved)
-        info["entries"] = [r.as_dict() for r in resolved]
+        rules = themes.load_rules(themes.groups_path(cfg))
+        info["entries"] = curated.with_groups([r.as_dict() for r in resolved], rules)
         step.ok(info["summary"])
     return resolved, info
 

@@ -26,16 +26,18 @@ accumulation stop more than 8% away or under the 20-day low) are shown, flagged
 Section 0, MY CURATED STOCKS (``curated_rows``): one row per stock of your list with
 anything today: a row in sections 1-4 or a NEW event on the last bar (CHoCH / BOS up,
 band turned green, cloud breakout, EQL swept, tapped a bull OB; curated.events).
-    #  STOCK  NOTE  WHAT  ENTRY  SL  SL%  T1  T2  T3  SCORE  REASON  FLAGS
-NOTE (from the list) is left out when no stock shown has one. WHAT is the strongest signal, SETUP (section 1) > TRIGGER (2) > PULLBACK (3) > WATCH (2)
+    #  STOCK  THEME  NOTE  WHAT  ENTRY  SL  SL%  T1  T2  T3  SCORE  REASON  FLAGS
+THEME is the stock's theme group, short form (pa_scanner/themes.py); NOTE (from the
+list) is left out when no stock shown has one (THEME too). WHAT is the strongest signal, SETUP (section 1) > TRIGGER (2) > PULLBACK (3) > WATCH (2)
 > ZONE (4) > EVENT; ENTRY..T3, SCORE and FLAGS come from that signal (blank prices for
 ZONE / EVENT). REASON starts with the signal's first tag, then the stock's other signals
 ("+trigger T7", "+discount 8%", "+CHoCH up today"), then the signal's other tags. FLAGS
-adds "BSE" (BSE data), "BSE history" (NSE data with the BSE bars from before the NSE
+adds the list's Style as "SME" (sme_high_risk) or "new listing" (recent_listing), "BSE" (BSE data), "BSE history" (NSE data with the BSE bars from before the NSE
 listing in front) and "new listing" (fewer than 250 bars: setup stats come from the
 whole universe). Sorted by WHAT, rows inside their rule first, then score; every row
 unless config [curated] max_rows > 0. Above the table: curated stocks without the
-session's bar, too new (< 60 bars) or not found (with the reason); below it: "Quiet today: N of M
+session's bar, too new (< 60 bars) or not found (with the reason), then "Themes
+active today: <group> N of M, ..." (top 6 by active share); below it: "Quiet today: N of M
 curated" and up to 3 "Near:" lines (closest to a watch level or the cloud top, within 5%).
 In sections 1-4 a curated stock has a "*" after its name.
 
@@ -70,10 +72,11 @@ FOOTER = "Detail: pa stock SYMBOL | record: pa take/skip SYMBOL"
 CURATED_FOOTER = " | * = in your curated list (pa curated)"
 CURATED_TITLE = "MY CURATED STOCKS"
 CURATED_FILE = "curated.csv"
-CURATED_COLUMNS = ["#", "STOCK", "NOTE", "WHAT", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE", "REASON", "FLAGS"]
+CURATED_COLUMNS = ["#", "STOCK", "THEME", "NOTE", "WHAT", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE", "REASON", "FLAGS"]
 WHAT_ORDER = ("SETUP", "TRIGGER", "PULLBACK", "WATCH", "ZONE", "EVENT")
 NO_TRADE = ("ZONE", "EVENT")                 # no entry, stop or targets
 NOTE_MAX = 16
+THEMES_SHOWN = 6                             # "Themes active today": the top 6 groups
 NEAR_PCT = 5.0                               # "Near:" lines: at most 5% below the level
 NEAR_ROWS = 3
 WIDE_SL_PCT = {1: cards.WIDE_STOP_PCT, 3: band_cloud.MAX_STOP_PCT}   # section 2: the row's own flag
@@ -368,7 +371,7 @@ def _line(cs: list[str], widths: list[int], right: set[int], gaps: list[int]) ->
 
 
 RIGHT = {"#", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE"}
-GAPS = {"STOCK": 1, "SL": 1, "SL%": 1, "T2": 1, "T3": 1}         # every other column: 2 spaces
+GAPS = {"STOCK": 1, "THEME": 1, "SL": 1, "SL%": 1, "T2": 1, "T3": 1}   # every other column: 2 spaces
 PRICE_COLUMNS = ("ENTRY", "SL", "SL%", "T1", "T2", "T3")
 
 
@@ -389,6 +392,8 @@ def _cell(n: int, r: dict, column: str, key, groups: dict, marks: set[str] | Non
         return r["symbol"] + ("*" if marks and r["symbol"] in marks else "")
     if column == "NOTE":
         return join_tags([r.get("note") or ""], NOTE_MAX)
+    if column == "THEME":
+        return r.get("theme_short") or ""
     if column == "WHAT":
         return r.get("what", "")
     if column == "ENTRY":
@@ -554,11 +559,15 @@ def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
             row["flags"].append("BSE")
         if e.get("bse_rows"):
             row["flags"].append("BSE history")
-        if 0 < int(e.get("bars") or 0) < curated.FULL_BARS:
+        style = curated.STYLE_FLAGS.get(e.get("style") or "")
+        if style:
+            row["flags"].insert(0, style)
+        if 0 < int(e.get("bars") or 0) < curated.FULL_BARS and "new listing" not in row["flags"]:
             row["flags"].append("new listing")
         sort = (row["csv"].get("pos", 0.0) if what == "ZONE" else -len(events) if what == "EVENT"
                 else _score_key(what, main))
         row.update(symbol=e["name"], note=e.get("note") or "", what=what, ticker=e.get("ticker", ""),
+                   theme_group=e.get("theme_group") or "", theme_short=e.get("theme_short") or "",
                    signals=[w for w, _ in signals] + (["EVENT"] if events else []), events=events,
                    _key=(WHAT_ORDER.index(what), not row["rule_ok"], sort, e["name"]))
         out.append(row)
@@ -621,6 +630,40 @@ def near_lines(result, rows: list[dict], secs: dict) -> list[str]:
     return [f"Near: {name} {dist:.1f}% below {what} {price(level)}" for dist, name, what, level in found]
 
 
+def themes_line(entries: list[dict], rows: list[dict], show: int = THEMES_SHOWN) -> list[str]:
+    """'Themes active today: Defence & aerospace 7 of 31, Power equipment 5 of 18, ...': per theme
+    group, the stocks with a section 0 row of all the group's listed stocks; groups with any,
+    by active share (then count), the top ``show``; wrapped at LINE_WIDTH. [] without themes."""
+    total: dict[str, int] = {}
+    group_of = {}
+    for e in entries:
+        group = e.get("theme_group") or ""
+        if group:
+            total[group] = total.get(group, 0) + 1
+            group_of[e["name"]] = group
+    if not total:
+        return []
+    active: dict[str, int] = {}
+    for r in rows:
+        group = group_of.get(r["symbol"])
+        if group:
+            active[group] = active.get(group, 0) + 1
+    if not active:
+        return ["Themes active today: none"]
+    top = sorted(active, key=lambda g: (-active[g] / total[g], -active[g], g))[:show]
+    head = "Themes active today: "
+    items = [f"{g} {active[g]} of {total[g]}" for g in top]
+    out, line = [], head
+    for k, item in enumerate(items):
+        text = item + ("," if k < len(items) - 1 else "")
+        if line.strip() and len(line) + len(text) + 1 > LINE_WIDTH and line != head:
+            out.append(line.rstrip())
+            line = " " * len(head)
+        line += text + " "
+    out.append(line.rstrip())
+    return out
+
+
 def curated_section(result, daily: dict, secs: dict, color: bool = False) -> list[str]:
     """Section 0 as text lines ([] without a curated list)."""
     attrs = result.candidates.attrs
@@ -634,7 +677,9 @@ def curated_section(result, daily: dict, secs: dict, color: bool = False) -> lis
     count = f"{len(shown)} of {len(rows)}" if len(rows) > len(shown) else f"{len(rows)}"
     out = ["", _paint(rule(f"0. {CURATED_TITLE} ({count})"), BOLD, color)]
     out += curated_status(attrs, session)
-    columns = CURATED_COLUMNS if any(r.get("note") for r in shown) else [c for c in CURATED_COLUMNS if c != "NOTE"]
+    out += themes_line(entries, rows)
+    columns = [c for c in CURATED_COLUMNS if not (c == "NOTE" and not any(r.get("note") for r in shown))
+               and not (c == "THEME" and not any(r.get("theme_short") for r in shown))]
     out += trade_table(shown, 0, {}, color, columns=columns) if rows else ["None today."]
     if len(rows) > len(shown):
         out.append(f"   {len(rows) - len(shown)} more: output/{session.isoformat()}/{CURATED_FILE}")
@@ -750,8 +795,11 @@ def write_csvs(result, daily: dict, out_dir: Path, fo: set[str] | None = None) -
         eligible = set(result.candidates.attrs.get("eligible") or [])
         out = []
         for n, r in enumerate(rows, 1):
-            company = by_entry.get(r["symbol"], {}).get("company", "")
+            e = by_entry.get(r["symbol"], {})
+            company = e.get("company", "")
             out.append({"rank": n, "stock": r["symbol"], "ticker": r["ticker"], "name": company,
+                        "theme_group": e.get("theme_group", ""), "theme": e.get("theme", ""),
+                        "style": e.get("style", ""),
                         "note": r["note"], "what": r["what"],
                         "entry": r["entry"], "alert": r["alert"], "sl": r["sl"], "sl_pct": round(r["sl_pct"], 2),
                         "t1": r["t1"], "t2": r["t2"], "t3": r["t3"], "score": r["score"],
@@ -764,7 +812,9 @@ def write_csvs(result, daily: dict, out_dir: Path, fo: set[str] | None = None) -
             status = ("quiet" if e.get("symbol") in eligible else e["status"] if e["status"] != "ok"
                       else "not scanned")
             out.append({"rank": "", "stock": e["name"], "ticker": e.get("ticker", ""),
-                        "name": e.get("company", ""), "note": e.get("note", ""), "status": status,
+                        "name": e.get("company", ""), "theme_group": e.get("theme_group", ""),
+                        "theme": e.get("theme", ""), "style": e.get("style", ""),
+                        "note": e.get("note", ""), "status": status,
                         "why": e.get("reason", "")})
         pd.DataFrame(out).to_csv(folder / CURATED_FILE, index=False, float_format="%.4f")
     if result.candidates.attrs.get("early"):                       # broke out (late): CSV only
