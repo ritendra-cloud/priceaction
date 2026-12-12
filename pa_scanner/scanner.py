@@ -18,6 +18,7 @@ Command line: ``python -m pa_scanner scan`` (see pa_scanner/cli.py).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import math
 import time
@@ -30,6 +31,7 @@ from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
 from pa_scanner.data.bse import bse_ticker, splice_bse
+from pa_scanner.data.symbols import canonical_symbol
 from pa_scanner.data.universe import listing_dates, load_universe
 from pa_scanner.engine import band_cloud
 from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
@@ -55,6 +57,7 @@ CANDIDATE_COLUMNS = [
 ]
 BAND_SETUPS = set(band_cloud.SETUP.values())
 MAX_POSITION_PCT = 20.0       # default cap: one position at most 20% of capital
+CURATED_MIN_BARS = 60          # curated stocks: no price / turnover filter, only 60 bars
 FILTER_NAMES = {               # the context filters of pa_scanner.research (edge_research.md)
     "F1": "market always-in", "F2": "strong trend", "F3": "not barbwire",
     "F4": "signal bar", "F5": "at the EMA", "F6": "relative strength",
@@ -270,6 +273,7 @@ def scan(
     on_stock=None,
     backtest: bool = True,
     scan_step: bool = True,
+    always: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -292,6 +296,10 @@ def scan(
     if asked, and the scan itself unless ``scan_step=False`` (the daily run prints
     its own scan line with the section counts, timed from
     ``candidates.attrs["scan_started"]``, the reporter clock).
+    ``always``: symbols scanned in any case (your curated list, pa_scanner/curated.py), added
+    to the universe, without the price and turnover filters and with CURATED_MIN_BARS bars
+    instead of min_bars (the latest session's bar is still needed). A universe symbol with
+    the same base name but another ticker (SPELS vs SPELS.BO) is replaced by the ``always`` one.
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -307,12 +315,19 @@ def scan(
     with report.step("Universe loaded") as step:
         named = symbols is None
         symbols = load_universe(settings.universe) if named else symbols
+        always = list(dict.fromkeys(always or []))
+        if always:
+            symbols, extra = merge_symbols(symbols, always)
         try:
             listing = listing_dates()
         except Exception as exc:                 # listing dates only refine the completeness check
             LOGGER.debug("No listing dates: %s", exc)
             listing = {}
-        step.ok(f"{len(symbols):,} stocks" + (f" in {settings.universe}" if named else ""))
+        step.ok(f"{len(symbols):,} stocks" + (f" in {settings.universe}" if named else "")
+                + (f" + {extra:,} curated" if always and extra else ""))
+    relaxed = dataclasses.replace(settings, min_price=0.0, min_avg_turnover_cr=0.0,
+                                  min_bars=CURATED_MIN_BARS, disabled_source=settings.disabled_source)
+    always_set = set(always)
     session = latest_completed_session(store.clock())
     day = f"{session:%a} {session.day} {session:%b %Y}"
     provider = "offline" if not update else ("nse" if patch_nse else "yahoo")
@@ -394,6 +409,7 @@ def scan(
     scan_started = clock()
     ctx = index_context(store)
     eligible: list[str] = []              # passed every skip check (random baseline pool)
+    relaxed_only: list[str] = []          # curated, scanned only thanks to the relaxed filters
     disabled = () if include_disabled else settings.disabled_setups
     candidate_rows: list[dict] = []
     found: dict[str, pd.DataFrame] = {}
@@ -413,7 +429,8 @@ def scan(
                     if df.index[-1].date() < session:
                         no_session_bar.append(symbol)
                 history_df = bse_frames.get(symbol, df)          # NSE, or BSE + NSE
-                check = skip_check(df, settings, session, bars=len(history_df))
+                check = skip_check(df, relaxed if symbol in always_set else settings, session,
+                                   bars=len(history_df))
                 if check:
                     reason, value, detail = check
                     skipped[reason] = skipped.get(reason, 0) + 1
@@ -426,6 +443,8 @@ def scan(
                     status = "skipped"
                 else:
                     eligible.append(symbol)
+                    if symbol in always_set and skip_check(df, settings, session, bars=len(history_df)):
+                        relaxed_only.append(symbol)
                     prepared = prepare(history_df)
                     features = ratings.stock_features(prepared, ctx)
                     signals = find_signals(prepared, tick=settings.tick, prepared=True,
@@ -503,6 +522,7 @@ def scan(
     candidates.attrs["provider"] = provider
     candidates.attrs["skipped_rows"] = skipped_rows
     candidates.attrs["eligible"] = eligible
+    candidates.attrs["relaxed_only"] = relaxed_only
     candidates.attrs["bse_backfill"] = bse_counts if bse_backfill else None
     candidates.attrs["filters"] = {"min_price": settings.min_price,
                                    "min_turnover_cr": settings.min_avg_turnover_cr,
@@ -525,6 +545,24 @@ def scan(
         skipped or "none",
     )
     return candidates, trades
+
+
+def base_name(symbol: str) -> str:
+    """RELIANCE.NS / RELIANCE.BO / EFFWA-SM -> RELIANCE / RELIANCE / EFFWA."""
+    name = canonical_symbol(symbol)
+    for suffix in ("-SM", "-ST", "-BE", "-BZ"):
+        name = name.removesuffix(suffix)
+    return name
+
+
+def merge_symbols(universe: list[str], always: list[str]) -> tuple[list[str], int]:
+    """(universe + the ``always`` symbols not in it, how many were added). A universe symbol
+    whose base name is an ``always`` symbol's under another ticker is dropped."""
+    mine = {base_name(s): s for s in always}
+    kept = [s for s in universe if mine.get(base_name(s), s) == s]
+    have = set(kept)
+    extra = [s for s in always if s not in have]
+    return kept + extra, len(extra)
 
 
 def _yahoo_line(counts: dict, day: str) -> tuple[bool, str]:

@@ -324,11 +324,17 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
     """Run the scan (no backtest) and build one zone row per eligible stock.
     Returns (zone rows, scan candidates). With ``early_cfg`` (config [footprints]) the
     early accumulation rows of every eligible stock with a stage go to
-    ``candidates.attrs["early"]`` (engine/footprints.latest)."""
+    ``candidates.attrs["early"]`` (engine/footprints.latest). The curated symbols
+    (``always``, see scanner.scan) also get today's events in
+    ``candidates.attrs["curated_events"]`` ({symbol: pa_scanner.curated.events})."""
+    from pa_scanner import curated as curated_mod
+    from pa_scanner.engine import band_cloud
     from pa_scanner.scanner import scan
 
     lasts: dict[str, dict] = {}
     early: list[dict] = []
+    mine = set(scan_kwargs.get("always") or [])
+    happened: dict[str, dict] = {}
     index: dict[str, pd.Series | None] = {}
 
     def index_close():
@@ -350,6 +356,12 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
                 row = None
             if row is not None:
                 early.append(row)
+        if symbol in mine:
+            try:
+                band = band_cloud.features(prepared, settings.band_ema_set, mtf=False)
+                happened[symbol] = curated_mod.events(prepared, features[0], band)
+            except Exception as exc:                # one bad stock must not stop the scan
+                LOGGER.debug("%s events failed: %s", symbol, exc)
         last = last_values(features[0])
         if swing_size != ratings.SWING_SIZE:           # same engine, another swing length
             smc = smc_features(prepared, swing_size=swing_size, internal_size=ratings.INTERNAL_SIZE)
@@ -362,6 +374,7 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
     rows = [zone_row(s, last, setups.get(stock(s))) for s, last in lasts.items()]
     if early_cfg is not None:
         candidates.attrs["early"] = early
+    candidates.attrs["curated_events"] = happened
     out = pd.DataFrame([r for r in rows if r is not None])
     out.attrs.update(candidates.attrs)
     return out, candidates
