@@ -121,7 +121,7 @@ def test_daily_sections_in_order():
         "4. DISCOUNT ZONES, TURNING UP", "5. JOURNAL"]
     assert "1. PRICE ACTION + SMC SETUPS (2)" in text and "TURNING UP (2)" in text
     jk = next(x for x in lines if re.match(r"\s*\d+\s+JKCEMENT ", x) and "%" in x and "/30" not in x)   # zone row
-    assert jk.rstrip().endswith("1")                                    # ALSO: in section 1 too
+    assert re.search(r"\s1\s+-$", jk.rstrip())                         # ALSO: in section 1 too; no levels
     journal_part = text.split("5. JOURNAL")[1].split("Detail:")[0].strip().splitlines()[1:]
     assert len(journal_part) == 2
     assert journal_part[0].startswith("Open paper trades: 2 (1 waiting); since the last run 1 filled, "

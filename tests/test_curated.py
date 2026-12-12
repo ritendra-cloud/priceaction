@@ -276,16 +276,16 @@ def test_what_order_reason_and_blank_prices():
     text = tables.render(result, DAILY)
     lines = section0(text)
     head = next(i for i, x in enumerate(lines) if x.lstrip().startswith("#"))
-    assert lines[head].split() == ["#", "STOCK", "NOTE", "WHAT", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE",
-                                   "REASON", "FLAGS"]
+    assert lines[head].split() == ["#", "STOCK", "CLOSE", "NOTE", "WHAT", "ENTRY", "TO", "ENT", "SL", "SL%", "T1",
+                                   "T2", "T3", "SCORE", "REASON", "FLAGS"]
     table = lines[head + 1:head + 7]
     assert [x.split()[1] for x in table] == ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
-    assert " core " in table[0] and "5,425.05" in table[0] and "22/30" in table[0]
+    assert " core " in table[0] and " 5,425 " in table[0] and "22/30" in table[0]
     assert "104.05a" in table[3] and " W5 " in table[3]
-    for row in table[4:]:                                         # ZONE / EVENT: no prices
-        assert not any(ch.isdigit() for ch in row.split(None, 3)[3].split("-")[0]) or "discount" in row
-        assert row.split()[3] == "-"                              # SCORE right after WHAT: prices blank
-    assert "+CHoCH up today" not in table[5] and "CHoCH up today, cloud breakout" in table[5]
+    for row in table[4:]:                                         # ZONE / EVENT without levels: no prices
+        assert row.split()[4] == "-"                              # SCORE right after WHAT: prices blank
+    assert "+CHoCH up today" not in table[5] and "CHoCH up today" in table[5]
+    assert rows[5]["reason"] == ["CHoCH up today", "cloud breakout"]           # the full list (CSV)
     assert max(len(x) for x in text.splitlines()) <= tables.LINE_WIDTH
 
 
@@ -318,7 +318,7 @@ def test_star_marks_curated_stocks_in_sections_1_to_4():
     for e in no_notes.candidates.attrs["curated"]["entries"]:
         e["note"] = ""
     head = next(x for x in section0(tables.render(no_notes, DAILY)) if x.lstrip().startswith("#"))
-    assert head.split()[:4] == ["#", "STOCK", "WHAT", "ENTRY"]                 # no NOTE column without notes
+    assert head.split()[:5] == ["#", "STOCK", "CLOSE", "WHAT", "ENTRY"]        # no NOTE column without notes
     plain = tables.render(daily.DailyResult(frame([candidate()]), pd.DataFrame(), dict(INFO)), DAILY)
     assert "0. MY CURATED STOCKS" not in plain and "*" not in plain
 

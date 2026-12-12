@@ -54,25 +54,28 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, curated, early, journal, zones
+from pa_scanner import cards, curated, early, journal, provisional, zones
 from pa_scanner.data.calendar import next_nse_session
 from pa_scanner.engine import band_cloud
 from pa_scanner.terminal import BOLD, DIM, GREEN, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, stock
 
-LINE_WIDTH = 130
-REASON_MAX, FLAGS_MAX = 40, 30
+LINE_WIDTH = 140
+REASON_MAX, FLAGS_MAX = 26, 22               # cut in the table; the CSV and `pa stock` keep the full text
 TITLES = {1: "PRICE ACTION + SMC SETUPS", 2: "EARLY ACCUMULATION", 3: "BAND + CLOUD PULLBACKS",
           4: "DISCOUNT ZONES, TURNING UP"}
 FILES = {1: "1_setups.csv", 2: "2_early.csv", 3: "3_band.csv", 4: "4_zones.csv"}
 ROW_KEYS = {1: "rows_setups", 2: "rows_early", 3: "rows_band", 4: "rows_zones"}
-TRADE_COLUMNS = ["#", "STOCK", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE", "REASON", "FLAGS", "ALSO"]
-ZONE_COLUMNS = ["#", "STOCK", "CLOSE", "POS%", "RANGE", "TO BOTTOM", "TO EQ", "STRUCTURE", "BULL OB", "ALSO"]
+TRADE_COLUMNS = ["#", "STOCK", "CLOSE", "ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3", "SCORE", "REASON", "FLAGS",
+                 "ALSO"]
+ZONE_COLUMNS = ["#", "STOCK", "CLOSE", "POS%", "RANGE", "TO BOTTOM", "TO EQ", "STRUCTURE", "BULL OB", "ALSO",
+                "ENTRY", "SL", "SL%", "T1", "T2", "T3"]
 NOT_PROVEN = "Not proven to make money: shortlist only, check the chart."
 FOOTER = "Detail: pa stock SYMBOL | record: pa take/skip SYMBOL"
 CURATED_FOOTER = " | * = in your curated list (pa curated)"
 CURATED_TITLE = "MY CURATED STOCKS"
 CURATED_FILE = "curated.csv"
-CURATED_COLUMNS = ["#", "STOCK", "THEME", "NOTE", "WHAT", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE", "REASON", "FLAGS"]
+CURATED_COLUMNS = ["#", "STOCK", "THEME", "CLOSE", "NOTE", "WHAT", "ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3",
+                   "SCORE", "REASON", "FLAGS"]
 WHAT_ORDER = ("SETUP", "TRIGGER", "PULLBACK", "WATCH", "ZONE", "EVENT")
 NO_TRADE = ("ZONE", "EVENT")                 # no entry, stop or targets
 NOTE_MAX = 16
@@ -122,7 +125,18 @@ def join_tags(tags: list[str], limit: int) -> str:
 
 
 def price(x) -> str:
-    return "-" if x is None or pd.isna(x) else fmt_inr(float(x))
+    """Prices in the tables: no decimals from 1,000, 2 below (the CSV keeps every digit)."""
+    if x is None or pd.isna(x):
+        return "-"
+    x = float(x)
+    return fmt_inr(x, 0 if x >= 1000 else 2)
+
+
+def to_entry(entry, close) -> float:
+    """% from the last close to the entry (negative: the close is already above a buy stop)."""
+    if entry is None or close is None or pd.isna(entry) or pd.isna(close) or not float(close):
+        return float("nan")
+    return (float(entry) / float(close) - 1) * 100
 
 
 def target(x) -> str:
@@ -228,11 +242,14 @@ def common_flags(row, long: bool, wide_pct: float | None) -> list[str]:
 # ---- the four sections as rows -----------------------------------------------------------------
 
 def _trade(symbol, entry, sl, t1, t2, t3, score, reason, flags, *, alert=False, rule_ok=True, style="setup",
-           csv=None) -> dict:
+           csv=None, close=float("nan"), long: bool = True) -> dict:
     sl_pct = abs(float(entry) - float(sl)) / float(entry) * 100 if not pd.isna(sl) else float("nan")
+    gap = to_entry(entry, close)
+    if not pd.isna(gap) and (gap < 0 if long else gap > 0):
+        flags = list(flags) + ["above entry" if long else "below entry"]
     return dict(symbol=stock(symbol), entry=float(entry), sl=float(sl), sl_pct=sl_pct, t1=t1, t2=t2, t3=t3,
                 score=score, reason=reason, flags=flags, alert=alert, rule_ok=bool(rule_ok), style=style,
-                csv=csv or {})
+                csv=csv or {}, close=float(close) if not pd.isna(close) else float("nan"))
 
 
 def _candidate_csv(r) -> dict:
@@ -250,7 +267,8 @@ def setup_rows(c: pd.DataFrame, long: bool = True, fo: set[str] | None = None) -
     for _, r in rows.iterrows():
         out.append(_trade(r["symbol"], r["entry_stop"], r["stop_loss"], r["t1"], r["t2"], r["t3"],
                           f"{int(r['total'])}/30", setup_tags(r, long), common_flags(r, long, WIDE_SL_PCT[1]),
-                          rule_ok=not _false(r.get("rule_ok")), csv=_candidate_csv(r)))
+                          rule_ok=not _false(r.get("rule_ok")), csv=_candidate_csv(r), close=r.get("close"),
+                          long=long))
     return _rules_last(out)
 
 
@@ -265,7 +283,7 @@ def band_rows(c: pd.DataFrame, long: bool = True, fo: set[str] | None = None) ->
         out.append(_trade(r["symbol"], r["entry_stop"], r["stop_loss"], r["t1"], r["t2"], r["t3"],
                           f"{score}/20", band_tags(r), common_flags(r, long, WIDE_SL_PCT[3]),
                           rule_ok=not _false(r.get("rule_ok")),
-                          csv={**_candidate_csv(r), "trend": score}))
+                          csv={**_candidate_csv(r), "trend": score}, close=r.get("close"), long=long))
         out[-1]["_key"] = (-score, -int(r["total"]))
     out.sort(key=lambda x: x.pop("_key"))
     return _rules_last(out)
@@ -307,7 +325,8 @@ def early_rows(c: pd.DataFrame) -> list[dict]:
         csv["why"] = "; ".join(r["why"])
         out.append(_trade(r["symbol"], r["entry"], r["stop"], r["t1"], r["t2"], r["t3"],
                           f"{'T' if trigger else 'W'}{r['accum']}", [reason], flags, alert=not trigger,
-                          rule_ok=rule_ok, style="trigger" if trigger else "watch", csv=csv))
+                          rule_ok=rule_ok, style="trigger" if trigger else "watch", csv=csv,
+                          close=r.get("close")))
         out[-1]["_key"] = (early.STAGE_ORDER[r["stage"]], -r["accum"], stock(r["symbol"]))
     out.sort(key=lambda x: x.pop("_key"))
     return _rules_last(out)
@@ -370,9 +389,9 @@ def _line(cs: list[str], widths: list[int], right: set[int], gaps: list[int]) ->
     return "".join(parts).rstrip()
 
 
-RIGHT = {"#", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE"}
+RIGHT = {"#", "CLOSE", "ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3", "SCORE"}
 GAPS = {"STOCK": 1, "THEME": 1, "SL": 1, "SL%": 1, "T2": 1, "T3": 1}   # every other column: 2 spaces
-PRICE_COLUMNS = ("ENTRY", "SL", "SL%", "T1", "T2", "T3")
+PRICE_COLUMNS = ("ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3")
 
 
 def _reason(r: dict, limit: int) -> str:
@@ -384,7 +403,7 @@ def _reason(r: dict, limit: int) -> str:
 
 def _cell(n: int, r: dict, column: str, key, groups: dict, marks: set[str] | None,
           reason_limit: int, flags_limit: int) -> str:
-    if r.get("what") in NO_TRADE and column in PRICE_COLUMNS:
+    if r.get("what") in NO_TRADE and column in PRICE_COLUMNS and not r.get("provisional"):
         return ""
     if column == "#":
         return str(n)
@@ -397,7 +416,11 @@ def _cell(n: int, r: dict, column: str, key, groups: dict, marks: set[str] | Non
     if column == "WHAT":
         return r.get("what", "")
     if column == "ENTRY":
-        return price(r["entry"]) + ("a" if r["alert"] else "")
+        return price(r["entry"]) + ("p" if r.get("provisional") else "a" if r["alert"] else "")
+    if column == "CLOSE":
+        return price(r.get("close"))
+    if column == "TO ENT":
+        return _pct(to_entry(r["entry"], r.get("close")))
     if column == "SL":
         return price(r["sl"])
     if column == "SL%":
@@ -459,16 +482,36 @@ def _structure(row) -> str:
     return (row.get("structure") or "-").replace("int ", "")
 
 
+def _level_cells(r) -> list[str]:
+    """ENTRY SL SL% T1 T2 T3 of a zone row's provisional levels ("p" after the entry)."""
+    lv = provisional.unflat(r)
+    if not lv:
+        return ["-", "", "", "", "", ""]
+    return [price(lv["entry"]) + "p", price(lv["sl"]), f"{lv['sl_pct']:.1f}", target(lv["t1"]), target(lv["t2"]),
+            target(lv["t3"])]
+
+
 def zone_table(rows: pd.DataFrame, key, groups: dict, color: bool = False,
                marks: set[str] | None = None) -> list[str]:
-    body = []
-    for n, (_, r) in enumerate(rows.iterrows(), 1):
-        body.append([str(n), r["symbol"] + ("*" if marks and r["symbol"] in marks else ""), price(r["close"]), f"{r['pos']:.0f}%",
-                     f"{target(r['bottom'])} - {target(r['top'])}", _pct(r["to_bottom"]), _pct(r["to_eq"]),
-                     _structure(r), zones._ob_cell(r, True), also(r["symbol"], key, groups)])
-    right = {0, 2, 3, 5, 6}
-    gaps = [0] + [2] * (len(ZONE_COLUMNS) - 1)
+    """Section 4, at most LINE_WIDTH wide: one space between columns (two before the
+    provisional ENTRY); if still too wide, STRUCTURE drops its "| swing ..." part."""
+    def build(short: bool) -> list[list[str]]:
+        body = []
+        for n, (_, r) in enumerate(rows.iterrows(), 1):
+            structure = _structure(r).split(" | ")[0] if short else _structure(r)
+            body.append([str(n), r["symbol"] + ("*" if marks and r["symbol"] in marks else ""), price(r["close"]),
+                         f"{r['pos']:.0f}%", f"{target(r['bottom'])}-{target(r['top'])}", _pct(r["to_bottom"]),
+                         _pct(r["to_eq"]), structure, zones._ob_cell(r, True).replace("(internal)", "(int)"),
+                         also(r["symbol"], key, groups), *_level_cells(r)])
+        return body
+
+    right = {0, 2, 3, 5, 6, 10, 11, 12, 13, 14, 15}
+    gaps = [0] + [1] * 9 + [2, 1, 1, 2, 1, 1]
+    body = build(False)
     widths = _fit(body, ZONE_COLUMNS, right)
+    if sum(widths) + sum(gaps) > LINE_WIDTH:
+        body = build(True)
+        widths = _fit(body, ZONE_COLUMNS, right)
     out = [_paint(_line(ZONE_COLUMNS, widths, right, gaps), BOLD, color)]
     out += [_line(cs, widths, right, gaps) for cs in body]
     return out
@@ -544,14 +587,14 @@ def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
         what, main = signals[0] if signals else ("EVENT", None)
         others = [_other_tag(w, r) for w, r in signals[1:]] + ["+" + t for t in events]
         if what == "EVENT":
-            row = dict(symbol=name, entry=float("nan"), sl=float("nan"), sl_pct=float("nan"), t1=float("nan"),
-                       t2=float("nan"), t3=float("nan"), score="-", reason=list(events), flags=[], alert=False,
-                       rule_ok=True, style="setup", csv={})
+            ev = happened.get(e["symbol"]) or {}
+            levels = ev.get("levels")
+            reason = [levels["event"]] + levels["others"] if levels else list(events)
+            row = _provisional_row(name, levels, reason, ev.get("close"), {})
         elif what == "ZONE":
             tags = [t for t in _main_tags(what, main) if t]
-            row = dict(symbol=name, entry=float("nan"), sl=float("nan"), sl_pct=float("nan"), t1=float("nan"),
-                       t2=float("nan"), t3=float("nan"), score="-", reason=tags[:1] + others + tags[1:],
-                       flags=[], alert=False, rule_ok=True, style="setup", csv={"pos": main["pos"]})
+            row = _provisional_row(name, provisional.unflat(main), tags[:1] + others + tags[1:], main["close"],
+                                   {"pos": main["pos"]})
         else:
             tags = _main_tags(what, main)
             row = dict(main, reason=tags[:1] + others + tags[1:], flags=list(main["flags"]))
@@ -564,6 +607,8 @@ def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
             row["flags"].insert(0, style)
         if 0 < int(e.get("bars") or 0) < curated.FULL_BARS and "new listing" not in row["flags"]:
             row["flags"].append("new listing")
+        if "provisional" in row["flags"]:                     # always the first flag
+            row["flags"] = ["provisional"] + [f for f in row["flags"] if f != "provisional"]
         sort = (row["csv"].get("pos", 0.0) if what == "ZONE" else -len(events) if what == "EVENT"
                 else _score_key(what, main))
         row.update(symbol=e["name"], note=e.get("note") or "", what=what, ticker=e.get("ticker", ""),
@@ -575,6 +620,22 @@ def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
     for row in out:
         row.pop("_key")
     return out
+
+
+def _provisional_row(name: str, levels: dict | None, reason: list[str], close, csv: dict) -> dict:
+    """A ZONE / EVENT row of section 0: provisional levels (pa_scanner/provisional.py), or blank
+    prices when there are none."""
+    close = float("nan") if close is None else float(close)
+    if not levels:
+        return dict(symbol=name, entry=float("nan"), sl=float("nan"), sl_pct=float("nan"), t1=float("nan"),
+                    t2=float("nan"), t3=float("nan"), score="-", reason=reason, flags=[], alert=False,
+                    rule_ok=True, style="setup", csv=csv, close=close)
+    row = _trade(name, levels["entry"], levels["sl"], levels["t1"], levels["t2"], levels["t3"],
+                 provisional.score_text(levels), reason, list(levels["flags"]), close=close,
+                 csv={**csv, "t3_basis": levels["t3_basis"], "provisional": True,
+                      "levels_how": " | ".join(levels["how"])})
+    row["provisional"] = True
+    return row
 
 
 def _names(items: list[str], show: int = 10) -> str:

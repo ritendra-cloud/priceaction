@@ -120,7 +120,7 @@ def test_themes_line_theme_column_and_style_flags():
     lines = section0(tables.render(themed_result(), DAILY))
     assert lines[3] == "Themes active today: Defence & aerospace 2 of 3, Power equipment 1 of 3"
     head = next(x for x in lines if x.lstrip().startswith("#"))
-    assert head.split()[:5] == ["#", "STOCK", "THEME", "NOTE", "WHAT"]
+    assert head.split()[:6] == ["#", "STOCK", "THEME", "CLOSE", "NOTE", "WHAT"]
     row = {x.split()[1]: x for x in lines if x.split() and x.split()[0].isdigit()}
     assert "Defence" in row["AAA"] and "Power equip" in row["CCC"]
     rows = {r["symbol"]: r for r in tables.curated_rows(themed_result(), DAILY)}

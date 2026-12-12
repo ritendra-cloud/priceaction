@@ -30,20 +30,29 @@ one compact table per module (`pa_scanner/tables.py`):
 4. DISCOUNT ZONES, TURNING UP: deepest first
 5. JOURNAL: 2 lines
 
-Sections 1-3 have one line per stock: `# STOCK ENTRY SL SL% T1 T2 T3 SCORE
-REASON FLAGS ALSO`.
+Sections 1-3 have one line per stock: `# STOCK CLOSE ENTRY TO ENT SL SL% T1 T2
+T3 SCORE REASON FLAGS ALSO`, at most 140 characters wide. Prices from 1,000
+are shown without decimals and those below 1,000 with 2; the CSVs keep every
+digit.
+- **CLOSE** is the last close.
+- **TO ENT** is the % from the close up to the entry. A negative value means
+  the close is already above the buy stop, and the row is flagged "above entry".
 - **ENTRY** is the buy-stop price. A WATCH row shows its alert level with a
-  trailing `a`, and its REASON starts with `watch:`.
+  trailing `a`, and its REASON starts with `watch:`. A provisional level
+  (below) has a trailing `p`.
 - **SCORE** depends on the section:
   - section 1: TOTAL/30;
   - section 2: T8 / W6, the stage letter plus ACCUM;
   - section 3: TREND/20, display only. It is band EMAs up (0-5), plus the
     cloud (above 5, inside 2, below 0), plus the MTF EMAs up scaled to 0-10.
-- **REASON** (max 40 characters) and **FLAGS** (max 30: wide SL, SL=20d low,
-  premium, bear OB<T1/T2, below/in cloud, few trades, gap>3%) are short tags.
+- **REASON** (max 26 characters) and **FLAGS** (max 22: wide SL, SL=20d low,
+  premium, bear OB<T1/T2, below/in cloud, few trades, gap>3%, above entry) are
+  short tags, cut whole from the end.
 - **ALSO** lists the other sections the stock is in.
 
-Section 4 has `# STOCK CLOSE POS% RANGE TO BOTTOM TO EQ STRUCTURE BULL OB ALSO`.
+Section 4 has `# STOCK CLOSE POS% RANGE TO BOTTOM TO EQ STRUCTURE BULL OB ALSO
+ENTRY SL SL% T1 T2 T3`. The last six columns are provisional levels, so ENTRY
+has a trailing `p`.
 A stock from your curated list has a `*` after its name in sections 1-4.
 
 Rows whose stop breaks their setup's rule are SHOWN, flagged and sorted last:
@@ -127,18 +136,60 @@ Section 0 has one row per curated stock with a buy setup (section 1), an
 accumulation TRIGGER or WATCH (2), a band + cloud pullback (3), a discount
 zone turning up (4), or a NEW event on the last bar (CHoCH / BOS up, band
 turned green, cloud breakout, equal lows swept, tapped a bullish order block):
-`# STOCK THEME NOTE WHAT ENTRY SL SL% T1 T2 T3 SCORE REASON FLAGS` (THEME: the
+`# STOCK THEME CLOSE NOTE WHAT ENTRY TO ENT SL SL% T1 T2 T3 SCORE REASON FLAGS` (THEME: the
 group's short name; FLAGS adds "SME" for Style sme_high_risk and "new listing"
 for recent_listing). Above the table: `Themes active today: Defence & aerospace
 7 of 26, ...` (stocks with a row of the group's listed stocks, top 6 by share).
 WHAT is the
 strongest signal (SETUP > TRIGGER > PULLBACK > WATCH > ZONE > EVENT); the
-prices come from it (blank for ZONE / EVENT). REASON lists the stock's other
+prices come from it (provisional for ZONE / EVENT, below). REASON lists the stock's other
 signals as `+` tags (`+watch W6`, `+discount 4%`, `+CHoCH up today`). Rows are
 sorted by WHAT, then score. Below the table: `Quiet today: N of M curated`
 and up to 3 `Near:` lines (closest below a watch level or the cloud top).
 Every listed stock, quiet ones too, goes to `output/<date>/curated.csv`;
 journal rows of curated stocks get `curated = true` and their `theme_group`.
+
+### Provisional levels (ZONE and EVENT rows)
+
+A ZONE or EVENT row has no setup of its own. To let you shortlist it like any
+other row, it gets provisional levels from `pa_scanner/provisional.py`. **They
+are not validated setups.** They are marked three ways:
+- ENTRY has a trailing `p` (`1,235p`).
+- SCORE is the PA + SMC + OB rating for that entry and SL, shown as `14p`.
+- "provisional" is the first item in FLAGS.
+
+All the levels are for the long side. They are computed from the last completed
+bar and rounded to the tick: entries up, stops down.
+
+| Row | ENTRY | SL |
+|---|---|---|
+| tapped bull OB | today's high + tick | OB bottom - tick |
+| CHoCH / BOS up | max(break bar high, today's high) + tick | the pivot low the break started from - tick |
+| band green | today's high + tick | min(band bottom, 5-bar low) - tick |
+| cloud breakout | max(breakout bar high, today's high) + tick | min(cloud top, breakout bar low) - tick |
+| EQL / low swept | sweep bar high + tick | sweep low - tick |
+| ZONE | 3-bar high + tick | max(range bottom, 10-bar low) - tick, the higher one that is below the entry |
+
+When a stock has several events on the bar:
+- the event with the tightest valid SL (below the entry) sets the levels;
+- the other events go to REASON.
+
+Targets and flags:
+- T1 = 1R and T2 = 2R.
+- T3 is the nearest level beyond T2 among these:
+  - the range equilibrium (ZONE rows below it);
+  - the nearest unmitigated bearish OB bottom above the entry;
+  - the last swing high.
+  If none of them is beyond T2, T3 = 3R.
+- Flags: "wide SL" (SL% over 8) and "gap>3%" (entry more than 3% above the close).
+
+`pa stock SYMBOL` shows how each level was derived, e.g.
+`SL 2,251.40 = OB bottom 2,251.45 - tick`, and the T3 basis.
+
+The journal logs these rows (every section 4 zone with levels, and every
+curated EVENT) as kind `provisional`, with setup `zone` or `event`. They are
+resolved like the other rows but kept out of every other statistic. `pa
+journal` reports them in their own groups (ZONE, EVENT, score >= 15).
 
 ## Ratings (PA + SMC + OB, 0-30)
 
@@ -183,7 +234,8 @@ the random baseline, each setup and each filter count, with a t-stat on
 daily averages. It says "Too early" until there are ~100 closed trades over
 ~3 months. Early accumulation cards are journalled as kind `early` (every
 TRIGGER, and a WATCH on its first day or when its base high moves) and get
-their own report groups. The scan header shows one line, e.g.
+their own report groups; provisional ZONE / EVENT levels are kind
+`provisional`, also apart (see section 0). The scan header shows one line, e.g.
 `Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)`.
 
 ## Discount zones (`zones`)

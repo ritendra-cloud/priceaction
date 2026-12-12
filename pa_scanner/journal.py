@@ -14,6 +14,12 @@ Early accumulation (pa_scanner/early.py): every TRIGGER card and every new WATCH
 (buy stop above the day's high, 1 bar) or early_watch (buy stop above the base high,
 valid 10 bars); TOTAL holds its ACCUM score. Same outcome rules.
 
+Provisional (pa_scanner/provisional.py): the ZONE rows of section 4 (discount zones turning
+up) and the EVENT levels of curated stocks, kind "provisional", setup "zone" or "event"
+(SETUPS: the event used), buy stop valid 5 bars, TOTAL = the p-score, TAGS = how each
+level was derived. Not validated setups: they stay out of every other statistic and
+`pa journal` shows them as their own group.
+
 rule_ok: "false" for rows `pa` shows although they break their setup's own rule
 (a band + cloud stop more than 8% away; an early-accumulation stop more than 8%
 away or under the 20-day low because there is no swing low). The report keeps
@@ -69,6 +75,7 @@ MAX_HOLD = 30
 COST_PCT = 0.1
 RANDOM_PER_DAY = 5
 RANDOM = "random"
+PROVISIONAL = "provisional"
 EARLY = "early"
 MIN_CLOSED = 100          # "too early" until this many closed signal trades ...
 MIN_DAYS = 90             # ... over at least this many calendar days
@@ -217,9 +224,43 @@ def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd
     return rows
 
 
+def provisional_rows(zone_rows: pd.DataFrame | None, candidates: pd.DataFrame) -> list[dict]:
+    """Kind "provisional" rows: every discount zone turning up (section 4) with levels, and
+    every curated stock's EVENT levels (candidates.attrs["curated_events"])."""
+    from pa_scanner import provisional, zones
+    attrs = candidates.attrs
+    session, provider = attrs["session"], attrs.get("provider") or ""
+    found: list[tuple[str, str, dict]] = []
+    if zone_rows is not None and not zone_rows.empty:
+        turning, _ = zones.select(zone_rows, "discount")
+        for _, z in turning.iterrows():
+            levels = provisional.unflat(z)
+            if levels:
+                found.append((z["symbol"], "zone", levels))
+    for symbol, ev in (attrs.get("curated_events") or {}).items():
+        if (ev or {}).get("levels"):
+            found.append((symbol, "event", ev["levels"]))
+    out = []
+    for symbol, setup, lv in found:
+        out.append({
+            "added_on": session, "kind": PROVISIONAL, "symbol": bare(symbol), "setup": setup,
+            "signal_date": session, "side": "BUY",
+            "setups": " + ".join([lv["event"], *lv.get("others", [])]), "confluence": "",
+            "close": _price(lv["close"]), "entry": _price(lv["entry"]), "stop": _price(lv["sl"]),
+            "t1": _price(lv["t1"]), "t2": _price(lv["t2"]), "t3": _price(lv["t3"]), "t3_basis": lv["t3_basis"],
+            "expiry": str(provisional.EXPIRY), "qty": "", "risk_pct": f"{lv['sl_pct']:.2f}", "filters": "",
+            "n_filters": "0", "pa": "", "smc": "", "ob": "", "total": "" if lv["score"] is None else str(lv["score"]),
+            "tags": " | ".join([*lv["flags"], *lv["how"]]), "provider": provider, "data_date": session,
+            "rule_ok": "true", "curated": "false", "theme_group": "", "my_take": "", "my_note": "",
+            "status": "pending",
+        })
+    return out
+
+
 def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
-           ctx: pd.DataFrame | None = None) -> dict:
-    """Append the scan's new signals and (once per day) the random baseline. Returns counts."""
+           ctx: pd.DataFrame | None = None, provisional: list[dict] | None = None) -> dict:
+    """Append the scan's new signals, (once per day) the random baseline and the
+    ``provisional`` rows (provisional_rows). Returns counts."""
     path = Path(path)
     attrs = candidates.attrs
     session, provider = attrs["session"], attrs.get("provider") or ""
@@ -235,14 +276,19 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
         ctx = index_context(store) if ctx is None else ctx
         liquid = [s for s in attrs.get("eligible", []) if s not in set(attrs.get("relaxed_only") or [])]
         baseline = [r for r in random_rows(store, liquid, session, provider, ctx) if key(r) not in seen]
+    prov, keys = [], set(seen)
+    for r in provisional or []:
+        if key(r) not in keys:
+            keys.add(key(r))
+            prov.append(r)
     mine = {bare(e["symbol"]): e.get("theme_group", "")
             for e in (attrs.get("curated") or {}).get("entries") or [] if e.get("symbol")}
-    for r in new + early_new + baseline:
+    for r in new + early_new + baseline + prov:
         r["curated"] = "true" if bare(r["symbol"]) in mine else "false"
         r["theme_group"] = mine.get(bare(r["symbol"]), "")
-    if new or early_new or baseline:
-        _append(new + early_new + baseline, path)
-    return {"signals": len(new), "early": len(early_new), "random": len(baseline),
+    if new or early_new or baseline or prov:
+        _append(new + early_new + baseline + prov, path)
+    return {"signals": len(new), "early": len(early_new), "random": len(baseline), "provisional": len(prov),
             "duplicates": len(signal_rows(candidates, provider, session)) - len(new)}
 
 
@@ -459,7 +505,8 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
     sig = df[(df.kind == "signal") & df.ok]
     rnd = df[df.kind == RANDOM]
     early = df[(df.kind == EARLY) & df.ok]
-    broken = df[~df.ok]
+    prov = df[df.kind == PROVISIONAL]
+    broken = df[~df.ok & (df.kind != PROVISIONAL)]
     days = sorted(df.added_on.unique())
     span = (dt.date.fromisoformat(days[-1]) - dt.date.fromisoformat(days[0])).days
     decided = sig[sig.status != "pending"]
@@ -469,7 +516,7 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
         f"PAPER JOURNAL  ({path})",
         f"Days tracked  : {len(days)} ({days[0]} to {days[-1]})",
         f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries, {len(early):,} early accumulation, "
-        f"{len(broken):,} outside the rules)",
+        f"{len(broken):,} outside the rules, {len(prov):,} provisional levels kept apart)",
         f"Triggered     : " + (f"{len(triggered) / len(decided):.0%} of {len(decided):,} with a decided entry "
                                f"({(decided.status == 'expired').sum():,} expired, "
                                f"{(sig.status == 'pending').sum():,} still waiting)" if len(decided) else "none decided yet"),
@@ -485,6 +532,9 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
         ("early: WATCH (alert)", early[early.setup == "early_watch"]),
         ("early: ACCUM >= 6", early[early.total >= 6]),
         ("outside the rules (wide SL, 20d low)", broken), ("", None),
+        ("provisional: ZONE (not validated)", prov[prov.setup == "zone"]),
+        ("provisional: EVENT (not validated)", prov[prov.setup == "event"]),
+        ("provisional: score >= 15", prov[prov.total >= 15]), ("", None),
     ]
     groups += [(f"setup: {SETUP_NAMES.get(s, s)}", g) for s, g in sig.groupby("setup")]
     groups.append(("", None))

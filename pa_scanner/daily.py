@@ -5,7 +5,8 @@
     a) data update        (the scan's own update: pa_scanner.scanner.scan; the curated
                           stocks are always scanned, without the price / turnover filters)
     b) journal update     (outcomes of earlier signals; today's signals recorded, rows of
-                          curated stocks with curated = true)
+                          curated stocks with curated = true; ZONE / EVENT provisional levels
+                          as kind "provisional")
     c) one compact table per module (pa_scanner/tables.py): 0 my curated stocks,
        1 price action + SMC setups, 2 early accumulation, 3 band + cloud pullbacks,
        4 discount zones turning up, 5 journal (2 lines); each section also as CSV in
@@ -39,7 +40,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, tables, themes, zones
+from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, provisional, tables, themes, zones
 from pa_scanner.config import load_curated, load_footprints
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session
@@ -221,7 +222,8 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     with reporter.step("Journal updated") as step:
         journal.update(store, journal_path)
         if record:
-            journal.record(candidates, store, journal_path)
+            journal.record(candidates, store, journal_path,
+                           provisional=journal.provisional_rows(rows, candidates))
         after = journal.read(journal_path)
         new_rows = len(after) - len(before)
         step.ok(f"{new_rows:,} new row{'s' if new_rows != 1 else ''}")
@@ -380,6 +382,13 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             body = textwrap.wrap(text, cards.TEXT_WIDTH - 14) if label == "In short" else [text]
             out.append(f"  {label.ljust(12)}{body[0]}")
             out += [" " * 14 + x for x in body[1:]]
+    zone_levels = None
+    if not match.empty:
+        z = match.iloc[0]
+        if z["zone"] in ("Discount", "Lower half") and zones.turning(z, True):   # a section 4 row
+            zone_levels = provisional.unflat(z)
+    happened = next((v for k, v in (candidates.attrs.get("curated_events") or {}).items() if stock(k) == name), {})
+    out += provisional.report_lines(zone_levels, (happened or {}).get("levels"))
     if trend:
         out += trend
     if footprints:

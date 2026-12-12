@@ -298,7 +298,7 @@ def cmd_stock(args) -> str:
     rows, candidates = zones.collect(
         relaxed, symbols=[symbol], backtest=True, update=args.provider != "offline", store=store,
         capital=args.capital, risk_per_trade_pct=args.risk_pct, max_position_pct=args.max_position_pct,
-        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg)
+        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg, events_for=[symbol])
     note = None
     try:
         check = skip_check(store.load(symbol), settings,

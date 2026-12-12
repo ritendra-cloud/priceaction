@@ -63,6 +63,7 @@ import pandas as pd
 
 from pa_scanner import DATA_DIR, PROJECT_ROOT
 from pa_scanner.data.bse import splice_bse
+from pa_scanner.engine.smc import SWEEP_BARS
 from pa_scanner.data.symbols import canonical_symbol, normalize_market_symbol, resolve_symbol_identity
 
 LOGGER = logging.getLogger(__name__)
@@ -550,23 +551,27 @@ def _num(a, i) -> float:
 
 
 def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) -> dict:
-    """{"events": [tags of what happened on the last bar], "close", "cloud_top"}.
+    """{"events": [tags of what happened on the last bar], "close", "cloud_top", "details"}.
 
     CHoCH up / BOS up today (swing or internal), band turned green (every EMA up today, not
     yesterday), cloud breakout (close above the cloud top today, not yesterday), EQL swept
     (low below yesterday's equal lows, close back above; "low swept" for a new sweep of the
     swing low), tapped bull OB (low into a bullish order block that yesterday's low did not
-    reach, close not below it)."""
+    reach, close not below it). ``details[tag]``: what pa_scanner/provisional.py needs for
+    the tag's levels (the bar, the structure, the order block, the swept level)."""
     i = len(prepared) - 1
     out: list[str] = []
+    details: dict[str, dict] = {}
     if i < 1:
-        return {"events": out, "close": float("nan"), "cloud_top": float("nan")}
+        return {"events": out, "close": float("nan"), "cloud_top": float("nan"), "details": details}
     for name in ("swing", "internal"):
         column = F.get(f"{name}_event")
         ev = "" if column is None or len(column) <= i else str(column[i] or "")
         if ev.endswith("_UP"):
             text = ev.replace("CHOCH", "CHoCH").replace("_UP", " up today")
-            out.append(text if name == "internal" else f"swing {text}")
+            tag = text if name == "internal" else f"swing {text}"
+            out.append(tag)
+            details[tag] = {"kind": "structure", "structure": name, "bar": i}
     low, close = prepared["low"].to_numpy(float), prepared["close"].to_numpy(float)
     cloud_top = float("nan")
     if band is not None and len(band) == len(prepared):
@@ -574,16 +579,21 @@ def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) ->
         up = band["up_count"].to_numpy(float)
         if n and up[i] >= n and up[i - 1] < n:
             out.append("band green")
+            details["band green"] = {"kind": "band", "bar": i}
         top = band["cloud_top"].to_numpy(float)
         cloud_top = float(top[i])
         if not math.isnan(top[i]) and not math.isnan(top[i - 1]) and close[i] > top[i] and close[i - 1] <= top[i - 1]:
             out.append("cloud breakout")
+            details["cloud breakout"] = {"kind": "cloud", "bar": i, "cloud_top": float(top[i])}
     eql = _num(F.get("eql", []), i - 1)
     sweep = F.get("liquidity_sweep_low")
     if not math.isnan(eql) and low[i] < eql < close[i]:
         out.append("EQL swept")
+        details["EQL swept"] = {"kind": "sweep", "bar": i, "level": eql}
     elif sweep is not None and bool(sweep[i]) and not bool(sweep[i - 1]):
         out.append("low swept")
+        first = max(0, i - SWEEP_BARS + 1)
+        details["low swept"] = {"kind": "sweep", "bar": first + int(low[first:i + 1].argmin())}
     for p in OB_SOURCES:
         top, bottom = _num(F.get(p + "top", []), i), _num(F.get(p + "bottom", []), i)
         prev_top = _num(F.get(p + "top", []), i - 1)
@@ -591,8 +601,10 @@ def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) ->
             continue
         if low[i] <= top and close[i] >= bottom and (math.isnan(prev_top) or low[i - 1] > prev_top):
             out.append("tapped bull OB")
+            details["tapped bull OB"] = {"kind": "ob", "bar": i, "ob_top": top, "ob_bottom": bottom,
+                                         "ob_source": p.rstrip("_")}
             break
-    return {"events": out, "close": float(close[i]), "cloud_top": cloud_top}
+    return {"events": out, "close": float(close[i]), "cloud_top": cloud_top, "details": details}
 
 
 # ---- pa curated --------------------------------------------------------------------------------------
