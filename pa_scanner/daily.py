@@ -90,13 +90,14 @@ def universe_hash(name: str) -> str:
 
 
 def cache_key(settings, daily: dict, session: dt.date, early_cfg: dict | None = None,
-              always: list[str] | None = None) -> dict:
+              always: list[str] | None = None, splice: list[str] | None = None) -> dict:
     fields = {k: v for k, v in dataclasses.asdict(settings).items() if k != "disabled_source"}
     fields["disabled_setups"] = sorted(fields["disabled_setups"] or [])
     return json.loads(json.dumps({
         "session": session.isoformat(), "settings": fields,
         "daily": {k: daily[k] for k in COMPUTE_KEYS}, "footprints": early_cfg,
-        "universe": universe_hash(settings.universe), "curated": sorted(always or []), "code": code_version(),
+        "universe": universe_hash(settings.universe), "curated": sorted(always or []),
+        "spliced": sorted(splice or []), "code": code_version(),
     }, default=str))
 
 
@@ -187,7 +188,8 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     curated_cfg = load_curated() if curated_cfg is None else curated_cfg
     resolved, curated_info = resolve_curated(store, reporter, curated_cfg, download=update)
     always = [r.symbol for r in resolved if r.status == "ok"]
-    key = cache_key(settings, daily, session, early_cfg, always)
+    splice = [r.symbol for r in resolved if r.status == "ok" and r.bse_rows]
+    key = cache_key(settings, daily, session, early_cfg, always, splice)
     path = cache_path(out_dir, session)
     started = reporter.clock()
     cached = None if (refresh or fresh) else load_cache(path, key)
@@ -202,7 +204,8 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
                 settings, backtest=True, update=update, store=store, capital=daily["capital"],
                 risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
                 patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh,
-                early_cfg=early_cfg, scan_step=False, always=always)
+                early_cfg=early_cfg, scan_step=False, always=always,
+                splice=splice)
         except Exception as exc:
             if reporter.failures_shown == failures_before:     # not already a ✗ line (update steps)
                 reporter.failed("Scan", f"{type(exc).__name__}: {exc}")

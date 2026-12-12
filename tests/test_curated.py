@@ -380,3 +380,80 @@ def test_curated_config_section(tmp_path):
     path.write_text('[curated]\nmax_rows = "all"\n')
     with pytest.raises(ValueError):
         config.load_curated(path)
+
+
+# ---- names, reasons, BSE history ------------------------------------------------------------------------------
+
+def test_name_column_and_series_eq_or_bse_group(tmp_path):
+    path = tmp_path / "curated.csv"
+    path.write_text("Symbol,Name,Series\n"
+                    "SSWL.NS,Steel Strip Wheels Ltd,EQ\n"
+                    "AIRFLOA.BO,Airfloa Rail Technology Ltd,M\n"
+                    "EFFWA-SM.NS,Effwa Infra,SM\n"
+                    "SHELLY.NS,Shelly Engineering Plastics Ltd,SM\n")
+    got = [(e.name, e.exchange, e.series, e.note, e.company) for e in curated.read_list(path)]
+    assert got == [("SSWL", "NSE", None, "", "Steel Strip Wheels Ltd"),          # EQ: no hint
+                   ("AIRFLOA", "BSE", None, "", "Airfloa Rail Technology Ltd"),  # a BSE group: ignored
+                   ("EFFWA", "NSE", "SM", "", "Effwa Infra"),
+                   ("SHELLY", "NSE", "SM", "", "Shelly Engineering Plastics Ltd")]
+
+
+def test_not_found_reason_for_new_sme_listings():
+    out = curated.resolve(curated.parse("Symbol,Series\nSHELLY,SM\nGHOST,\nHAL,\n"),
+                          ListStore({"HAL.NS": bars(300)}))
+    assert [r.reason for r in out] == [curated.NO_SOURCE, curated.NOT_ON_YAHOO, ""]
+    assert curated.NO_SOURCE == "no data source (new SME listing)"
+    assert out[0].as_dict()["reason"] == curated.NO_SOURCE
+    result = section0_result()
+    entries = result.candidates.attrs["curated"]["entries"]
+    entries.append(dict(entry("SHELLY", status="not found", bars_=0), reason=curated.NO_SOURCE))
+    lines = section0(tables.render(result, DAILY))
+    assert "Not found on Yahoo (NSE or BSE): JJJ." in lines
+    assert "Not found, no data source (new SME listing): SHELLY." in lines
+
+
+def overlap(n_bse: int, n_nse: int, ratio: float = 1.0) -> tuple[pd.DataFrame, pd.DataFrame]:
+    idx = pd.bdate_range("2025-01-01", periods=n_bse, name="date")
+    bse = pd.DataFrame({"close": np.linspace(50.0, 90.0, n_bse)}, index=idx)
+    return bse.iloc[n_bse - n_nse:] * ratio, bse
+
+
+def test_short_nse_history_gets_bse_bars_in_front():
+    spels_nse, spels_bse = overlap(800, 48)                  # 48 NSE bars: under MIN_BARS on its own
+    kpl_nse, kpl_bse = overlap(900, 79)
+    odd_nse, odd_bse = overlap(500, 70, ratio=1.3)           # BSE closes 30% apart: refused
+    store_ = ListStore({"SPELS.NS": spels_nse, "SPELS.BO": spels_bse, "KPL.NS": kpl_nse, "ODD.NS": odd_nse,
+                        "HAL.NS": bars(300)}, yahoo={"KPL.BO": kpl_bse, "ODD.BO": odd_bse})
+    out = {r.entry.name: r for r in curated.resolve(curated.parse("SPELS.NS\nKPL.NS\nODD\nHAL\n"), store_)}
+    spels, kpl, odd = out["SPELS"], out["KPL"], out["ODD"]
+    assert (spels.ticker, spels.bars, spels.bse_rows, spels.symbol) == ("SPELS.NS", 800, 752, "SPELS")
+    assert (kpl.ticker, kpl.bars, kpl.bse_rows) == ("KPL.NS", 900, 821)
+    assert (odd.ticker, odd.bars, odd.bse_rows) == ("ODD.NS", 70, 0) and "median" in odd.splice
+    assert out["HAL"].bse_rows == 0 and out["HAL"].splice == ""             # 300 NSE bars: no splice
+    assert ["KPL.BO", "ODD.BO"] in store_.asked                             # BSE history downloaded once
+    assert curated.summary(list(out.values())) == ("4 listed, 4 resolved (0 SME/BE, 0 via BSE, "
+                                                   "2 with BSE history)")
+    assert "+752 BSE bars" in curated.show(list(out.values()), curated.Path("curated.csv"), dt.date(2026, 12, 4))
+
+
+def test_scan_uses_the_spliced_history_for_curated_stocks(store):  # noqa: F811
+    daily_store, _frames = store
+    eq = daily_store.root / "equities"
+    full = walk(400, seed=8).rename(columns=str.capitalize)
+    full.iloc[-45:].to_parquet(eq / "SPELS.NS.parquet")     # 45 NSE bars
+    full.to_parquet(eq / "SPELS.BO.parquet")                 # BSE: the whole history
+    plain, _ = scan(settings(), update=False, symbols=["SPELS"], store=daily_store, backtest=False,
+                    always=["SPELS"])
+    assert plain.attrs["skipped"] == {"too_few_bars": 1} and plain.attrs["spliced"] == []
+    mine, _ = scan(settings(), update=False, symbols=["SPELS"], store=daily_store, backtest=False,
+                   always=["SPELS"], splice=["SPELS"])
+    assert mine.attrs["eligible"] == ["SPELS"] and mine.attrs["spliced"] == ["SPELS"]
+    assert mine.attrs["skipped"] == {}
+
+
+def test_spliced_stock_is_flagged_bse_history():
+    result = section0_result()
+    result.candidates.attrs["curated"]["entries"][0].update(bse_rows=700, bars=820)
+    rows = {r["symbol"]: r for r in tables.curated_rows(result, DAILY)}
+    assert "BSE history" in rows["AAA"]["flags"] and "new listing" not in rows["AAA"]["flags"]
+    assert "BSE history" not in rows["BBB"]["flags"]

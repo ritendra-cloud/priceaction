@@ -19,7 +19,7 @@ def _private_config(tmp_path, monkeypatch):
 
 
 class _OfflineNSE:
-    """No bhavcopy in tests unless a test sets store._nse_provider: never the network."""
+    """No NSE bhavcopy in tests unless a test sets store._nse_provider: never the network."""
     not_published = False
     last_error = "offline (tests)"
 
@@ -33,3 +33,20 @@ class _OfflineNSE:
 @pytest.fixture(autouse=True)
 def _offline_nse(monkeypatch):
     monkeypatch.setattr(store_mod.DailyStore, "_make_nse_provider", staticmethod(_OfflineNSE))
+
+
+class _OfflineBSE:
+    """No BSE bhavcopy in tests unless a test sets store._bse_provider."""
+    not_published = False
+    last_error = "offline (tests)"
+
+    def load_session(self, session):
+        return {}
+
+    def get(self, ticker, session):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _offline_bse(monkeypatch):
+    monkeypatch.setattr(store_mod.DailyStore, "_make_bse_provider", staticmethod(_OfflineBSE))

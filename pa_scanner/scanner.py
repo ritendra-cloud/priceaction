@@ -274,6 +274,7 @@ def scan(
     backtest: bool = True,
     scan_step: bool = True,
     always: list[str] | None = None,
+    splice: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -300,6 +301,8 @@ def scan(
     to the universe, without the price and turnover filters and with CURATED_MIN_BARS bars
     instead of min_bars (the latest session's bar is still needed). A universe symbol with
     the same base name but another ticker (SPELS vs SPELS.BO) is replaced by the ``always`` one.
+    ``splice``: curated symbols scanned on their NSE bars with the stored BSE (.BO) history in
+    front (pa_scanner.curated.splice decided which; the BSE file is not downloaded here).
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -404,6 +407,11 @@ def scan(
             bse_frames, bse_counts, bse_notes = _bse_backfill(store, symbols, settings, report, update)
             step.ok(f"{bse_counts['spliced']:,} spliced, {bse_counts['rejected']:,} refused, "
                     f"{bse_counts['nothing_earlier']:,} with no earlier BSE bars")
+
+    if splice:                            # curated: BSE history in front of short NSE data
+        frames, _counts, notes, _refused = _splice_frames(store, [x for x in splice if x not in bse_frames])
+        bse_frames.update(frames)
+        bse_notes.update(notes)
 
     # [3/4] find today's setups; keep only the signals for phase 4
     scan_started = clock()
@@ -524,6 +532,7 @@ def scan(
     candidates.attrs["eligible"] = eligible
     candidates.attrs["relaxed_only"] = relaxed_only
     candidates.attrs["bse_backfill"] = bse_counts if bse_backfill else None
+    candidates.attrs["spliced"] = sorted(x for x in (splice or []) if x in bse_frames)
     candidates.attrs["filters"] = {"min_price": settings.min_price,
                                    "min_turnover_cr": settings.min_avg_turnover_cr,
                                    "min_bars": settings.min_bars}
@@ -590,15 +599,19 @@ def _nse_line(summary: dict, show: int = 5) -> tuple[bool, str]:
     missing = [t.removesuffix(".NS") for t in summary["missing"]]
     names = ", ".join(missing[:show]) + (f", +{len(missing) - show}" if len(missing) > show else "")
     still = f"{len(missing):,} still missing ({names})" if missing else ""
+    bse_now = summary.get("bse_filled_now", 0)
+    bse_status = summary.get("bse_status")
     if summary.get("nse_status"):
-        return False, summary["nse_status"] + (f"; {still}" if still else "")
+        return False, "; ".join(x for x in (summary["nse_status"], bse_status, still) if x)
     now = summary.get("nse_filled_now", len(summary["filled_nse"]))
     earlier = len(summary["filled_nse"]) - now
     if not now and not missing:
-        return True, "not needed (every stock has the bar)" + (
+        text = "not needed (every stock has the bar)" + (
             f"; {earlier:,} keep the bar from an earlier fill" if earlier else "")
-    return True, (f"{now:,} filled" + (f" ({earlier:,} kept from an earlier fill)" if earlier else "")
-                  + (f", {still}" if still else ""))
+    else:
+        text = (f"{now:,} filled" + (f" ({bse_now:,} from the BSE bhavcopy)" if bse_now else "")
+                + (f" ({earlier:,} kept from an earlier fill)" if earlier else "") + (f", {still}" if still else ""))
+    return True, text + (f"; {bse_status}" if bse_status else "")
 
 
 def _stored_rows(store: DailyStore, symbol: str) -> int:
@@ -609,15 +622,10 @@ def _stored_rows(store: DailyStore, symbol: str) -> int:
     return len(pd.read_parquet(path, columns=[]))
 
 
-def _bse_backfill(store: DailyStore, symbols: list[str], settings: Settings, report: Reporter,
-                  update: bool) -> tuple[dict[str, pd.DataFrame], dict[str, int], dict[str, str]]:
-    """For stocks with fewer than min_bars NSE rows: download their .BO history
-    (unless offline) and splice it in front. Returns (frames, counts, notes)."""
-    short = [s for s in symbols if 0 < _stored_rows(store, s) < settings.min_bars]
-    if update and short:
-        report.note(f"      BSE backfill: {len(short):,} stocks have fewer than {settings.min_bars} NSE bars")
-        with report.bar(len(short), "BSE .BO") as bar:
-            store.update([bse_ticker(s) for s in short], progress=bar)
+def _splice_frames(store: DailyStore, short: list[str]
+                   ) -> tuple[dict[str, pd.DataFrame], dict[str, int], dict[str, str], list[str]]:
+    """BSE (.BO) bars spliced in front of each symbol's stored NSE bars (data/bse.splice_bse).
+    Returns (frames, counts, notes, refused lines)."""
     frames: dict[str, pd.DataFrame] = {}
     counts = {"spliced": 0, "rejected": 0, "nothing_earlier": 0}
     notes: dict[str, str] = {}
@@ -647,6 +655,19 @@ def _bse_backfill(store: DailyStore, symbols: list[str], settings: Settings, rep
         else:
             counts["nothing_earlier"] += 1
             notes[symbol] = message
+    return frames, counts, notes, rejected
+
+
+def _bse_backfill(store: DailyStore, symbols: list[str], settings: Settings, report: Reporter,
+                  update: bool) -> tuple[dict[str, pd.DataFrame], dict[str, int], dict[str, str]]:
+    """For stocks with fewer than min_bars NSE rows: download their .BO history
+    (unless offline) and splice it in front. Returns (frames, counts, notes)."""
+    short = [s for s in symbols if 0 < _stored_rows(store, s) < settings.min_bars]
+    if update and short:
+        report.note(f"      BSE backfill: {len(short):,} stocks have fewer than {settings.min_bars} NSE bars")
+        with report.bar(len(short), "BSE .BO") as bar:
+            store.update([bse_ticker(s) for s in short], progress=bar)
+    frames, counts, notes, rejected = _splice_frames(store, short)
     if short:
         report.note(f"      BSE backfill: {counts['spliced']:,} spliced, {counts['rejected']:,} refused, "
                     f"{counts['nothing_earlier']:,} with no earlier BSE bars")

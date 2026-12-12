@@ -7,7 +7,9 @@ these formats, detected from the text:
                  a second cell on the line is a note ("RELIANCE,core")
     csv          a CSV with a Symbol column; Note / Group / Theme / Tag /
                  Comment / Sector / Category columns are shown as NOTE, a
-                 Series column (SM / ST / BE / BZ, blank for EQ) is a series hint
+                 Series column (SM / ST / BE / BZ, blank or EQ for EQ) is a series
+                 hint (a .BO row may carry its BSE group there: ignored), a
+                 Name / Company column is the company name (pa curated, curated.csv)
     tradingview  a TradingView watchlist export: "NSE:RELIANCE,NSE:TCS" and
                  "###Section" tokens (comma or line separated); a ### token is
                  the group (NOTE) of the symbols after it; "_" means "-"
@@ -28,7 +30,15 @@ for 24 h) before moving to the next.
     given as .BO      NAME.NS, NAME.BO (a numeric BSE code: only NAME.BO)
 
 No ticker with MIN_BARS bars: the longest one is kept as "too new: N bars"
-(not scanned), or the stock is "not found". The daily run always scans the
+(not scanned), or the stock is "not found" (``Resolved.reason``: "no data source
+(new SME listing)" for an SM / ST stock, else "not on Yahoo (NSE or BSE)").
+
+BSE history (``splice``): a stock with NSE data shorter than FULL_BARS (listed on
+NSE recently) that traded on BSE before gets its BSE bars (NAME.BO) in front of
+the NSE ones (pa_scanner.data.bse.splice_bse: refused when the median close
+difference over the first 5 common days is above 1%). It is then scanned on
+NSE data with the BSE history in front (scanner.scan ``splice``), also when
+the NSE data alone has fewer than MIN_BARS bars. The daily run always scans the
 resolved stocks, even outside the configured universe, without the price and
 turnover filters (only MIN_BARS bars and the latest session's bar).
 
@@ -50,6 +60,7 @@ from pathlib import Path
 import pandas as pd
 
 from pa_scanner import DATA_DIR, PROJECT_ROOT
+from pa_scanner.data.bse import splice_bse
 from pa_scanner.data.symbols import canonical_symbol, normalize_market_symbol, resolve_symbol_identity
 
 LOGGER = logging.getLogger(__name__)
@@ -61,6 +72,9 @@ SYMBOL_COLUMNS = ("symbol", "symbols", "ticker", "tradingsymbol", "scrip", "stoc
 NOTE_COLUMNS = ("note", "notes", "group", "theme", "tag", "tags", "comment", "comments", "sector", "category",
                 "list", "watchlist", "section")
 SERIES_COLUMNS = ("series",)
+NAME_COLUMNS = ("name", "company", "company name", "company_name")
+NO_SOURCE = "no data source (new SME listing)"
+NOT_ON_YAHOO = "not on Yahoo (NSE or BSE)"
 VALID = re.compile(r"^[A-Z0-9][A-Z0-9&\-]*$")
 
 
@@ -74,6 +88,7 @@ class Entry:
     series: str | None = None     # SM / ST / BE / BZ (None = EQ or unknown)
     note: str = ""
     given: str = ""               # the symbol as written in the file
+    company: str = ""             # Name column of a CSV list
 
 
 def parse_symbol(text: str, series: str | None = None) -> Entry | None:
@@ -143,10 +158,12 @@ def parse(text: str) -> list[Entry]:
         sym = fields[next(c for c in SYMBOL_COLUMNS if c in fields)]
         notes = [fields[c] for c in NOTE_COLUMNS if c in fields]
         series = next((fields[c] for c in SERIES_COLUMNS if c in fields), None)
+        company = next((fields[c] for c in NAME_COLUMNS if c in fields), None)
         for row in reader:
             entry = parse_symbol(row.get(sym) or "", (row.get(series) or "") if series else None)
             if entry:
                 entry.note = " / ".join(str(row.get(c) or "").strip() for c in notes if str(row.get(c) or "").strip())
+                entry.company = str(row.get(company) or "").strip() if company else ""
                 out.append(entry)
     else:
         for n, line in enumerate(text.splitlines()):
@@ -289,6 +306,8 @@ class Resolved:
     bars: int = 0
     last: str | None = None               # last bar date (ISO)
     tried: list[str] = field(default_factory=list)
+    bse_rows: int = 0                     # BSE bars spliced in front of the NSE ones (0: none)
+    splice: str = ""                      # what the splice did, or why it was refused
 
     @property
     def symbol(self) -> str | None:
@@ -307,11 +326,19 @@ class Resolved:
     def via_bse(self) -> bool:
         return bool(self.ticker and self.ticker.endswith(".BO"))
 
+    @property
+    def reason(self) -> str:
+        """Why a stock is not found ("" when it is)."""
+        if self.ticker:
+            return ""
+        return NO_SOURCE if self.entry.series in ("SM", "ST") else NOT_ON_YAHOO
+
     def as_dict(self) -> dict:
         e = asdict(self.entry)
         return dict(name=e["name"], exchange=e["exchange"], series=e["series"] or "", note=e["note"],
-                    given=e["given"], ticker=self.ticker or "", symbol=self.symbol or "", bars=self.bars,
-                    last=self.last or "", status=self.status, via_bse=self.via_bse)
+                    given=e["given"], company=e["company"], ticker=self.ticker or "", symbol=self.symbol or "",
+                    bars=self.bars, last=self.last or "", status=self.status, via_bse=self.via_bse,
+                    bse_rows=self.bse_rows, splice=self.splice, reason=self.reason)
 
 
 def tickers(entry: Entry) -> list[str]:
@@ -351,6 +378,14 @@ def store_series(store, names) -> dict[str, str]:
     """bhavcopy_series from the bhavcopy cache next to the store (data/nse_eod)."""
     root = getattr(store, "root", None)
     return bhavcopy_series(names, Path(root).parent / "nse_eod") if root else {}
+
+
+def _load(store, ticker: str) -> pd.DataFrame | None:
+    try:
+        frame = store.load(ticker)
+    except (FileNotFoundError, ValueError, KeyError):
+        return None
+    return None if frame is None or frame.empty else frame
 
 
 def _bars(store, ticker: str) -> tuple[int, str | None]:
@@ -406,7 +441,58 @@ def resolve(entries: list[Entry], store, download: bool = True, series: dict[str
         except Exception as exc:                   # no network: use what is stored
             LOGGER.warning("Curated list: download of %d tickers failed: %s", len(want), exc)
         downloaded.update(want)
-    return [done[e.name] for e in entries if e.name in done]
+    out = [done[e.name] for e in entries if e.name in done]
+    splice(out, store, download=download, downloaded=downloaded)
+    return out
+
+
+def _nse_ticker(res: Resolved, store) -> str | None:
+    """The NSE ticker a stock has stored bars under: the resolved one, or (resolved to .BO, or
+    too new) the first NSE ticker of its list with any bars."""
+    if res.ticker and res.ticker.endswith(".NS"):
+        return res.ticker
+    if res.entry.exchange == "BSE" and res.entry.name.isdigit():
+        return None
+    for ticker in tickers(res.entry):
+        if ticker.endswith(".NS") and _bars(store, ticker)[0] > 0:
+            return ticker
+    return None
+
+
+def splice(resolved: list[Resolved], store, download: bool = True, downloaded: set | None = None) -> None:
+    """BSE history in front of short NSE data (see the module docstring), in place: the stock
+    is then scanned on its NSE ticker with ``bars`` = NSE + BSE bars and ``bse_rows`` set."""
+    downloaded = set(downloaded or ())
+    todo: list[tuple[Resolved, str, str]] = []
+    for res in resolved:
+        nse = _nse_ticker(res, store)
+        if nse is None:
+            continue
+        bars = _bars(store, nse)[0]
+        if 0 < bars < FULL_BARS:
+            todo.append((res, nse, f"{res.entry.name}.BO"))
+    want = [bse for _, _, bse in todo if bse not in downloaded and _bars(store, bse)[0] == 0]
+    if download and want:
+        try:
+            store.update(list(dict.fromkeys(want)), nse_fill=False)        # bse_fill follows nse_fill
+        except Exception as exc:                   # no network: splice what is stored
+            LOGGER.warning("Curated list: BSE history download of %d tickers failed: %s", len(want), exc)
+    for res, nse, bse in todo:
+        frame = _load(store, nse)
+        if frame is None:
+            continue
+        if frame.attrs.get("price_break"):        # BSE bars from before a break are another series
+            res.splice = f"not spliced: price break on {frame.attrs['price_break']}"
+            continue
+        spliced, message = splice_bse(frame, _load(store, bse))
+        if spliced is None:
+            res.splice = f"not spliced: {message}"
+            continue
+        if len(spliced) < MIN_BARS:
+            res.splice = f"not spliced: {len(spliced)} bars with BSE history (need {MIN_BARS})"
+            continue
+        res.ticker, res.bars, res.last = nse, len(spliced), frame.index[-1].date().isoformat()
+        res.bse_rows, res.splice = int(spliced.attrs.get("bse_rows", 0)), message
 
 
 def summary(resolved: list[Resolved]) -> str:
@@ -415,8 +501,10 @@ def summary(resolved: list[Resolved]) -> str:
     missing = [r.entry.name for r in resolved if not r.ticker]
     sme = sum(1 for r in found if r.entry.series)
     bse = sum(1 for r in found if r.via_bse)
+    spliced = sum(1 for r in found if r.bse_rows)
     new = [r for r in found if r.status == "too new"]
-    text = f"{len(resolved):,} listed, {len(found):,} resolved ({sme} SME/BE, {bse} via BSE)"
+    text = (f"{len(resolved):,} listed, {len(found):,} resolved ({sme} SME/BE, {bse} via BSE"
+            + (f", {spliced} with BSE history" if spliced else "") + ")")
     if new:
         text += f", {len(new)} too new"
     if missing:
@@ -498,11 +586,19 @@ def show(resolved: list[Resolved], path: Path, session) -> str:
             status = "ok, new listing"
         if r.entry.series and status.startswith("ok"):
             status += f" ({r.entry.series})"
-        rows.append([str(n), r.entry.name, r.entry.note[:24], r.ticker or "-", f"{r.bars:,}" if r.ticker else "-",
-                     f"{last:%a} {last.day} {last:%b}" if last else "-", status])
-    header = ["#", "STOCK", "NOTE", "DATA", "BARS", "LAST BAR", "STATUS"]
+        if r.bse_rows:
+            status += f", +{r.bse_rows:,} BSE bars"
+        if status == "not found":
+            status += f": {r.reason}"
+        rows.append([str(n), r.entry.name, r.entry.company[:26], r.entry.note[:24], r.ticker or "-",
+                     f"{r.bars:,}" if r.ticker else "-", f"{last:%a} {last.day} {last:%b}" if last else "-", status])
+    header = ["#", "STOCK", "NAME", "NOTE", "DATA", "BARS", "LAST BAR", "STATUS"]
+    for k in (3, 2):                                   # no empty NAME / NOTE column
+        if not any(x[k] for x in rows):
+            header.pop(k)
+            rows = [x[:k] + x[k + 1:] for x in rows]
     widths = [max(len(x[k]) for x in [header, *rows]) for k in range(len(header))]
-    right = {0, 4}
+    right = {0, header.index("BARS")}
 
     def line(cells):
         return "  ".join(c.rjust(w) if k in right else c.ljust(w) for k, (c, w) in enumerate(zip(cells, widths))).rstrip()

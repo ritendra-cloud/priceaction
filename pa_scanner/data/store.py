@@ -3,10 +3,11 @@
 Files (Yahoo column names, split/dividend adjusted, auto_adjust=True):
     equities/<SYM>.NS.parquet     one file per stock
     benchmark/^NSEI.parquet       indices
-    nse_eod_patches.json          dates appended from the NSE bhavcopy (raw
-                                  prices), replaced by Yahoo on the next update
+    nse_eod_patches.json          dates appended from the NSE bhavcopy (.NS) or
+                                  the BSE bhavcopy (.BO) (raw prices), replaced
+                                  by Yahoo on the next update
     data_store_meta.json          per ticker, the last save: source (yahoo /
-                                  nse_eod), last_downloaded_at (IST),
+                                  nse_eod / bse_eod), last_downloaded_at (IST),
                                   last_bar_date, rows_added. Files without an
                                   entry predate it and count as "legacy".
                                   "redownload": the NSE previous close did not
@@ -19,7 +20,9 @@ end is exclusive); symbols whose download failed on a network / rate-limit
 error get a second pass one by one (waits 1, 2, 4 s, at most 3 tries); every
 symbol still without the session bar is filled from that day's NSE bhavcopy
 (one file for all stocks) when its stored file ends on the previous session
-and NSE's previous close matches the stored close within 2%. What is still
+and NSE's previous close matches the stored close within 2%. A .BO ticker
+(a curated BSE-only stock) is filled the same way from that day's BSE
+bhavcopy (pa_scanner/data/bse_eod.py; source "bse_eod"). What is still
 missing after that is listed in the summary ("missing"), never dropped silently.
 
 ``load`` returns the OHLC contract from ohlc.py (lower-case float columns,
@@ -188,11 +191,13 @@ class DailyStore:
         self.history_start = history_start
         self.downloader = downloader or YahooDownloader()
         self._nse_provider = nse_provider
+        self._bse_provider = None
         self.clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
         self.chunk_size = chunk_size
         self._valid: tuple[frozenset, pd.Timestamp | None] | None = None
         self.clean_reports: dict[str, dict[str, int]] = {}     # last clean per ticker
         self.nse_status: str | None = None     # one line when the NSE bhavcopy was not available
+        self.bse_status: str | None = None     # the same for the BSE bhavcopy (.BO tickers)
 
     # ---- paths and reading ---------------------------------------------------
 
@@ -464,8 +469,9 @@ class DailyStore:
         if ticker in patches:
             covered = {d.date().isoformat() for d in fresh.index}
             patches[ticker] = [d for d in patches[ticker] if d not in covered]
-        # rows from the bhavcopy still in the file: the source stays nse_eod
-        self._record(meta, ticker, "nse_eod" if patches.get(ticker) else "yahoo", merged, len(merged) - len(old))
+        # rows from the bhavcopy still in the file: the source stays nse_eod / bse_eod
+        self._record(meta, ticker, _patch_source(ticker) if patches.get(ticker) else "yahoo", merged,
+                     len(merged) - len(old))
         return merged
 
     def _save_full(self, ticker: str, fresh: pd.DataFrame, patches: dict, meta: dict) -> pd.DataFrame:
@@ -477,7 +483,7 @@ class DailyStore:
     def update(self, symbols: Iterable[str], progress=None, refresh: bool = False,
                plan: "UpdatePlan | None" = None,
                listing_dates: dict[str, dt.date] | None = None, nse_fill: bool = True,
-               on_yahoo_done=None) -> dict:
+               on_yahoo_done=None, bse_fill: bool | None = None) -> dict:
         """Bring each symbol's file up to the latest completed session.
 
         1. Yahoo, in chunks, asking for the session's bar explicitly
@@ -493,7 +499,9 @@ class DailyStore:
            Yahoo answered WITHOUT the session bar are not retried: it has not
            published that bar, and asking again gives the same answer.)
         3. ``nse_fill``: every symbol still without the session bar is filled
-           from the NSE bhavcopy where safe (see fill_from_nse_eod).
+           from the NSE bhavcopy where safe (see fill_from_nse_eod); ``bse_fill``
+           (default: as nse_fill) does the same for .BO tickers from the BSE
+           bhavcopy (fill_from_bse_eod; summary "filled_bse", "bse_status").
 
         ``progress.advance(n, status)`` (see pa_scanner.progress) hears about
         every symbol once: cached, ok / backfilled (has the session bar from
@@ -518,6 +526,9 @@ class DailyStore:
         meta = self.load_meta()
         progress = progress or _NoProgress()
         self.nse_status = None
+        self.bse_status = None
+        bse_fill = nse_fill if bse_fill is None else bse_fill
+        bse_result: dict[str, list[str]] = {}
         LOGGER.info(
             "Update to %s: %d symbols, %d already up to date, %d incremental, %d full",
             session, len(plan.tickers), len(plan.cached), plan.todo - len(plan.full), len(plan.full),
@@ -667,19 +678,22 @@ class DailyStore:
                                "unreachable": len(left & set(transient)),
                                "without_bar": len(left - set(failed) - set(skipped))})
             nse_started = time.monotonic()
-            if nse_fill and unresolved:
-                nse_result = self.fill_from_nse_eod(unresolved, session, meta, patches)
-                filled = set(nse_result.get("patched", []))
-            else:
-                filled = set()
+            on_nse = [t for t in unresolved if not t.endswith(".BO")]
+            on_bse = [t for t in unresolved if t.endswith(".BO")]
+            if nse_fill and on_nse:
+                nse_result = self.fill_from_nse_eod(on_nse, session, meta, patches)
+            if bse_fill and on_bse:
+                bse_result = self.fill_from_bse_eod(on_bse, session, meta, patches)
+            filled = set(nse_result.get("patched", [])) | set(bse_result.get("patched", []))
             why_not = {}
-            for key, text in (("prevclose_mismatch", "NSE previous close differs >2% from the stored close "
-                                                     "(corporate action?): full Yahoo download next run"),
-                              ("not_in_bhavcopy", "not in the NSE bhavcopy (suspended?)"),
-                              ("gap", "stored file ends before the previous session"),
-                              ("no_prev_close", "NSE row has no previous close to check")):
-                for ticker in nse_result.get(key, []):
-                    why_not[ticker] = text
+            for exchange, result in (("NSE", nse_result), ("BSE", bse_result)):
+                for key, text in (("prevclose_mismatch", f"{exchange} previous close differs >2% from the stored "
+                                                         "close (corporate action?): full Yahoo download next run"),
+                                  ("not_in_bhavcopy", f"not in the {exchange} bhavcopy (suspended?)"),
+                                  ("gap", "stored file ends before the previous session"),
+                                  ("no_prev_close", f"{exchange} row has no previous close to check")):
+                    for ticker in result.get(key, []):
+                        why_not[ticker] = text
             for ticker in unresolved:
                 if ticker in filled:
                     filled_nse.append(ticker)
@@ -717,17 +731,21 @@ class DailyStore:
                 "redownloaded": [t for t in downloaded_full if t in set(plan.redownload)],
                 "current": sorted(current),
                 "filled_nse": sorted(filled_nse),
+                "filled_bse": sorted(t for t in filled_nse if t.endswith(".BO")),
                 "missing": dict(sorted(missing.items())),
                 "retried": retried,
                 "nse_status": self.nse_status,
-                "nse_flagged": sorted(nse_result.get("prevclose_mismatch", [])),
+                "nse_flagged": sorted(nse_result.get("prevclose_mismatch", [])
+                                      + bse_result.get("prevclose_mismatch", [])),
+                "bse_status": self.bse_status,
                 "failed": sorted(failed),
                 "failed_reasons": dict(sorted(failed.items())),
                 "skipped": dict(sorted(skipped.items())),
                 "interrupted": interrupted,
                 "seconds": round(elapsed, 1),
                 "nse_seconds": round(nse_seconds, 1),
-                "nse_filled_now": len(nse_result.get("patched", [])),
+                "nse_filled_now": len(nse_result.get("patched", [])) + len(bse_result.get("patched", [])),
+                "bse_filled_now": len(bse_result.get("patched", [])),
             }
             LOGGER.info(
                 "Done in %.1fs for %s: %d updated from Yahoo, %d filled from NSE, %d still missing "
@@ -790,6 +808,18 @@ class DailyStore:
 
         return NSEOfficialEODProvider()
 
+    @property
+    def bse_provider(self):
+        if self._bse_provider is None:
+            self._bse_provider = self._make_bse_provider()
+        return self._bse_provider
+
+    @staticmethod
+    def _make_bse_provider():
+        from pa_scanner.data.bse_eod import BSEOfficialEODProvider
+
+        return BSEOfficialEODProvider()
+
     def fill_from_nse_eod(self, tickers: Iterable[str], session: dt.date, meta: dict,
                           patches: dict) -> dict[str, list[str]]:
         """Append ``session``'s row from the NSE bhavcopy to stored files that lack it.
@@ -806,11 +836,26 @@ class DailyStore:
         Returns {"patched", "already_current", "gap", "skipped", "not_in_bhavcopy",
         "prevclose_mismatch", "no_prev_close", "bhavcopy_unavailable": [tickers]} (non-empty keys).
         """
+        provider = self.nse_provider
+        return self._fill_from_eod(tickers, session, meta, patches, "NSE", ".NS", provider,
+                                   lambda ticker: provider.get(resolve_symbol_identity(ticker), session))
+
+    def fill_from_bse_eod(self, tickers: Iterable[str], session: dt.date, meta: dict,
+                          patches: dict) -> dict[str, list[str]]:
+        """fill_from_nse_eod for .BO tickers, from the BSE bhavcopy (pa_scanner/data/bse_eod.py):
+        matched on the scrip code (544516.BO) or the BSE symbol (ASMTEC.BO), the same
+        previous-close check, source "bse_eod"; ``self.bse_status`` when the file is missing."""
+        provider = self.bse_provider
+        return self._fill_from_eod(tickers, session, meta, patches, "BSE", ".BO", provider,
+                                   lambda ticker: provider.get(ticker, session))
+
+    def _fill_from_eod(self, tickers: Iterable[str], session: dt.date, meta: dict, patches: dict,
+                       exchange: str, suffix: str, provider, lookup) -> dict[str, list[str]]:
         previous = previous_nse_session(session)
         result: dict[str, list[str]] = defaultdict(list)
         todo: list[tuple[str, pd.DataFrame]] = []
         for ticker in dict.fromkeys(self.ticker(t) for t in tickers):
-            old = None if ticker.startswith("^") or not ticker.endswith(".NS") else self._read_raw(ticker)
+            old = None if ticker.startswith("^") or not ticker.endswith(suffix) else self._read_raw(ticker)
             if old is None:
                 result["skipped"].append(ticker)
                 continue
@@ -823,22 +868,25 @@ class DailyStore:
                 todo.append((ticker, old))
         if not todo:
             return dict(result)
-        provider = self.nse_provider
         day = f"{session:%a} {session.day} {session:%b}"
         loader = getattr(provider, "load_session", None)
         if loader is not None and not loader(session):
             if getattr(provider, "not_published", False):
-                self.nse_status = (f"NSE bhavcopy for {day} is not published yet (NSE posts it in the "
-                                   f"evening): {len(todo):,} stock{'s' if len(todo) != 1 else ''} "
-                                   "not filled from it")
+                status = (f"{exchange} bhavcopy for {day} is not published yet ({exchange} posts it in the "
+                          f"evening): {len(todo):,} stock{'s' if len(todo) != 1 else ''} not filled from it")
             else:
                 error = " ".join(str(getattr(provider, "last_error", "")).split())[:100]
-                self.nse_status = f"NSE bhavcopy for {day} could not be downloaded ({error})"
-            LOGGER.warning(self.nse_status)
+                status = f"{exchange} bhavcopy for {day} could not be downloaded ({error})"
+            if exchange == "BSE":
+                self.bse_status = status
+            else:
+                self.nse_status = status
+            LOGGER.warning(status)
             result["bhavcopy_unavailable"] = [t for t, _ in todo]
             return dict(result)
+        source = _patch_source(suffix)
         for ticker, old in todo:
-            record = provider.get(resolve_symbol_identity(ticker), session)
+            record = lookup(ticker)
             if record is None:
                 result["not_in_bhavcopy"].append(ticker)
                 continue
@@ -849,10 +897,10 @@ class DailyStore:
                 continue
             diff = prev / stored - 1
             if abs(diff) > NSE_PREVCLOSE_TOLERANCE:
-                LOGGER.info("%s: NSE previous close %.2f vs stored %.2f (%+.1f%%): not patched, "
-                            "full download next run", ticker, prev, stored, diff * 100)
+                LOGGER.info("%s: %s previous close %.2f vs stored %.2f (%+.1f%%): not patched, "
+                            "full download next run", ticker, exchange, prev, stored, diff * 100)
                 meta.setdefault(ticker, {})[REDOWNLOAD] = {
-                    "reason": f"NSE previous close {prev:g} vs stored close {stored:g} ({diff:+.1%}) "
+                    "reason": f"{exchange} previous close {prev:g} vs stored close {stored:g} ({diff:+.1%}) "
                               f"on {previous}: corporate action?",
                     "flagged_on": session.isoformat()}
                 result["prevclose_mismatch"].append(ticker)
@@ -860,7 +908,7 @@ class DailyStore:
             row = pd.DataFrame([record.as_ohlcv_row()], index=pd.DatetimeIndex([pd.Timestamp(session)]))
             merged, _ = validate(pd.concat([old, row]))
             merged = self._save(ticker, merged)
-            self._record(meta, ticker, "nse_eod", merged, len(merged) - len(old))
+            self._record(meta, ticker, source, merged, len(merged) - len(old))
             patches.setdefault(ticker, []).append(session.isoformat())
             result["patched"].append(ticker)
         return dict(result)
@@ -881,6 +929,11 @@ class DailyStore:
             ", ".join(f"{k} {len(v)}" for k, v in result.items()) or "nothing to do",
         )
         return result
+
+
+def _patch_source(ticker: str) -> str:
+    """The meta source of a bhavcopy row: bse_eod for .BO tickers, nse_eod otherwise."""
+    return "bse_eod" if ticker.upper().endswith(".BO") else "nse_eod"
 
 
 def price_break_text(rows: list[dict], universe: str, limit: int = 30) -> str:

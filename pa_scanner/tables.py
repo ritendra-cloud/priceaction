@@ -31,10 +31,11 @@ NOTE (from the list) is left out when no stock shown has one. WHAT is the strong
 > ZONE (4) > EVENT; ENTRY..T3, SCORE and FLAGS come from that signal (blank prices for
 ZONE / EVENT). REASON starts with the signal's first tag, then the stock's other signals
 ("+trigger T7", "+discount 8%", "+CHoCH up today"), then the signal's other tags. FLAGS
-adds "BSE" (BSE data) and "new listing" (fewer than 250 bars: setup stats come from the
+adds "BSE" (BSE data), "BSE history" (NSE data with the BSE bars from before the NSE
+listing in front) and "new listing" (fewer than 250 bars: setup stats come from the
 whole universe). Sorted by WHAT, rows inside their rule first, then score; every row
 unless config [curated] max_rows > 0. Above the table: curated stocks without the
-session's bar, too new (< 60 bars) or not found; below it: "Quiet today: N of M
+session's bar, too new (< 60 bars) or not found (with the reason); below it: "Quiet today: N of M
 curated" and up to 3 "Near:" lines (closest to a watch level or the cloud top, within 5%).
 In sections 1-4 a curated stock has a "*" after its name.
 
@@ -551,6 +552,8 @@ def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
             row = dict(main, reason=tags[:1] + others + tags[1:], flags=list(main["flags"]))
         if e.get("via_bse"):
             row["flags"].append("BSE")
+        if e.get("bse_rows"):
+            row["flags"].append("BSE history")
         if 0 < int(e.get("bars") or 0) < curated.FULL_BARS:
             row["flags"].append("new listing")
         sort = (row["csv"].get("pos", 0.0) if what == "ZONE" else -len(events) if what == "EVENT"
@@ -585,9 +588,13 @@ def curated_status(attrs: dict, session: dt.date) -> list[str]:
         out.append(f"Too new (under {curated.MIN_BARS} bars): {_names(new)}.")
     if other:
         out.append(f"Not scanned: {_names(other, 5)}.")
-    lost = [e["name"] for e in entries if e["status"] == "not found"]
-    if lost:
-        out.append(f"Not found on Yahoo (NSE or BSE): {_names(lost)}.")
+    lost: dict[str, list[str]] = {}
+    for e in entries:
+        if e["status"] == "not found":
+            lost.setdefault(e.get("reason") or curated.NOT_ON_YAHOO, []).append(e["name"])
+    for reason, names in lost.items():
+        out.append(f"Not found, {reason}: {_names(names)}." if reason != curated.NOT_ON_YAHOO
+                   else f"Not found on Yahoo (NSE or BSE): {_names(names)}.")
     return out
 
 
@@ -739,10 +746,13 @@ def write_csvs(result, daily: dict, out_dir: Path, fo: set[str] | None = None) -
     if entries:
         rows = curated_rows(result, daily, secs)
         by_name = {r["symbol"]: r for r in rows}
+        by_entry = {e["name"]: e for e in entries}
         eligible = set(result.candidates.attrs.get("eligible") or [])
         out = []
         for n, r in enumerate(rows, 1):
-            out.append({"rank": n, "stock": r["symbol"], "ticker": r["ticker"], "note": r["note"], "what": r["what"],
+            company = by_entry.get(r["symbol"], {}).get("company", "")
+            out.append({"rank": n, "stock": r["symbol"], "ticker": r["ticker"], "name": company,
+                        "note": r["note"], "what": r["what"],
                         "entry": r["entry"], "alert": r["alert"], "sl": r["sl"], "sl_pct": round(r["sl_pct"], 2),
                         "t1": r["t1"], "t2": r["t2"], "t3": r["t3"], "score": r["score"],
                         "reason": ", ".join(r["reason"]), "flags": ", ".join(r["flags"]),
@@ -753,8 +763,9 @@ def write_csvs(result, daily: dict, out_dir: Path, fo: set[str] | None = None) -
                 continue
             status = ("quiet" if e.get("symbol") in eligible else e["status"] if e["status"] != "ok"
                       else "not scanned")
-            out.append({"rank": "", "stock": e["name"], "ticker": e.get("ticker", ""), "note": e.get("note", ""),
-                        "status": status})
+            out.append({"rank": "", "stock": e["name"], "ticker": e.get("ticker", ""),
+                        "name": e.get("company", ""), "note": e.get("note", ""), "status": status,
+                        "why": e.get("reason", "")})
         pd.DataFrame(out).to_csv(folder / CURATED_FILE, index=False, float_format="%.4f")
     if result.candidates.attrs.get("early"):                       # broke out (late): CSV only
         late = [r for r in early.rows(result.candidates) if r["stage"] == "BROKE OUT"]

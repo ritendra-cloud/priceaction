@@ -90,16 +90,23 @@ Your own list, `config.toml [curated] file` (default `universe/curated.csv`;
 `max_rows = 0` shows every row). The format is detected
 (`pa_scanner/curated.py`): one symbol per line, with or without a header (a
 second cell is a note); a CSV with a `Symbol` column (Note / Group / Theme /
-Tag / Comment / Sector columns become NOTE, a `Series` column marks SME / BE
-names); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
+Tag / Comment / Sector columns become NOTE, a `Name` column is the company
+name shown by `pa curated`, a `Series` column marks SM / ST / BE names; EQ,
+or a BSE group on a `.BO` row, is no hint); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
 lines become the note). `RELIANCE`, `RELIANCE.NS`, `ASMTEC.BO` and
 `EFFWA-SM.NS` are all accepted.
 
 Each stock's Yahoo ticker is found once per run: `NAME.NS`, then for an SME /
 BE name (a suffix, the Series column, or the latest stored NSE bhavcopy)
 `NAME-SM.NS` / `NAME-BE.NS`, then `NAME.BO`; the first with at least 60 bars is
-used. One step line sums it up:
-`Curated: 183 listed, 173 resolved (7 SME/BE, 8 via BSE), 10 not found: ...`.
+used. A stock listed on NSE recently (under 250 NSE bars) that traded on BSE
+before gets its BSE bars in front of the NSE ones (the `data/bse.py` splice,
+refused when the median close difference over the first 5 common days is
+above 1%): it is scanned on NSE data with the longer history, flagged "BSE
+history" (SPELS: 48 NSE bars + 2,366 BSE bars). One step line sums it up:
+`Curated: 183 listed, 179 resolved (7 SME/BE, 9 via BSE, 5 with BSE history), 1 too new, 4 not found: ...`.
+A stock not found anywhere stays listed with the reason: "no data source (new
+SME listing)" for a Series SM / ST row, else "not on Yahoo (NSE or BSE)".
 
 Curated stocks are always scanned, even outside the universe, without the
 price and turnover filters (60 bars are enough; under 250 bars the setup
@@ -372,6 +379,12 @@ stock), `--top N` (rows per side, default 20), `--no-color` (also off when
   stock is downloaded in full from Yahoo on the next run. The next Yahoo
   update replaces NSE rows with Yahoo's. Before the evening NSE has not
   posted the file: one line says so. What is left is "still missing".
+  `.BO` tickers (curated BSE-only stocks; Yahoo's BSE bars lag and its
+  latest row often has no close) are filled the same way from BSE's daily
+  equity bhavcopy (`data/bse_eod.py`, cached in `data/bse_eod/`), matched on
+  the scrip code (`544516.BO`) or the BSE symbol (`ASMTEC.BO`), with the same
+  2% previous-close check; source `bse_eod`, replaced by Yahoo later. The
+  step line says how many: `11 filled (9 from the BSE bhavcopy)`.
 - Symbols Yahoo had no data at all for are not asked again for 24 hours
   ("skipped"); a network or rate-limit failure never causes that. Failed,
   skipped and still-missing symbols with reasons go to
