@@ -40,7 +40,8 @@ import pandas as pd
 
 from pa_scanner import cards, curated, daily, early, journal, tables, themes, zones
 from pa_scanner.config import (
-    DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_settings,
+    DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_section,
+    load_settings, load_view,
 )
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
@@ -172,8 +173,11 @@ def cmd_scan(args) -> str:
     )
     if not args.no_journal:
         path = Path(args.out) / journal.JOURNAL_FILE.name
-        journal.update(store, path)                         # outcomes first, with today's bars
-        added = journal.record(candidates, store, path)
+        cfg = getattr(args, "config", None)
+        levels_cfg = load_section("levels", cfg)
+        journal.update(store, path, expiry_bars=load_section("journal", cfg)["expiry_bars"],
+                       levels_cfg=levels_cfg)               # outcomes first, with today's bars
+        added = journal.record(candidates, store, path, levels_cfg=levels_cfg)
         reporter.note(f"Journal: {added['signals']:,} new signals, {added['random']:,} random baseline, "
                       f"{added['duplicates']:,} already recorded ({path})")
         candidates.attrs["journal"] = journal.summary_line(path)
@@ -224,13 +228,15 @@ def cmd_daily(args) -> str:
     settings = _watchlist(_settings(args))
     d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
     d.update(show_shorts=args.shorts, risk_pct=args.risk_pct,
-             max_position_pct=args.max_position_pct, capital=args.capital or d["capital"])
+             max_position_pct=args.max_position_pct, capital=args.capital or d["capital"],
+             view=load_view(getattr(args, "config", None)))
     store = _store(settings)
     reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
     args.reporter = reporter
     out = Path(args.out)
     result = daily.run(settings, d, store, reporter, out, update=args.provider != "offline",
-                       patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh)
+                       patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh,
+                       journal_cfg=load_section("journal", getattr(args, "config", None)))
     c = result.candidates
     session = dt.date.fromisoformat(c.attrs["session"])
     reporter.blank()                     # the step lines stay; the report starts below them
@@ -295,10 +301,12 @@ def cmd_stock(args) -> str:
     store = _store(settings)
     symbol = args.symbol.upper()
     early_cfg = load_footprints(getattr(args, "config", None))
+    levels_cfg = load_section("levels", getattr(args, "config", None))
     rows, candidates = zones.collect(
         relaxed, symbols=[symbol], backtest=True, update=args.provider != "offline", store=store,
         capital=args.capital, risk_per_trade_pct=args.risk_pct, max_position_pct=args.max_position_pct,
-        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg, events_for=[symbol])
+        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg, events_for=[symbol],
+        levels_cfg=levels_cfg)
     note = None
     try:
         check = skip_check(store.load(symbol), settings,
@@ -320,7 +328,7 @@ def cmd_stock(args) -> str:
         pass
     text = daily.stock_report(symbol, rows, candidates, color=use_color(args),
                               max_position_pct=args.max_position_pct, skip_note=note, trend=trend,
-                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct)
+                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct, levels_cfg=levels_cfg)
     print(text, flush=True)
     return text
 
@@ -469,7 +477,9 @@ def cmd_chart(args) -> Path:
 def cmd_journal(args) -> str:
     path = Path(args.out) / journal.JOURNAL_FILE.name
     if args.action == "update":
-        counts = journal.update(_store(_settings(args)), path)
+        cfg = getattr(args, "config", None)
+        counts = journal.update(_store(_settings(args)), path, levels_cfg=load_section("levels", cfg),
+                                expiry_bars=load_section("journal", cfg)["expiry_bars"])
         text = ("Journal is empty: run a scan first." if not counts else
                 "Journal updated: " + ", ".join(f"{n:,} {s}" for s, n in sorted(counts.items())))
     elif args.action == "mark":

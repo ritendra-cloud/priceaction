@@ -321,7 +321,8 @@ def last_values(F: dict) -> dict:
 
 
 def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | None = None,
-            events_for: list[str] | None = None, **scan_kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
+            events_for: list[str] | None = None, levels_cfg: dict | None = None,
+            **scan_kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run the scan (no backtest) and build one zone row per eligible stock.
     Returns (zone rows, scan candidates). With ``early_cfg`` (config [footprints]) the
     early accumulation rows of every eligible stock with a stage go to
@@ -330,7 +331,8 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
     ``candidates.attrs["curated_events"]`` ({symbol: pa_scanner.curated.events}, with
     "levels": the provisional EVENT levels, pa_scanner/provisional.py); ``events_for``
     names other symbols for that (`pa stock`). Every zone row carries the provisional ZONE
-    levels as p_* columns."""
+    levels as p_* columns. ``levels_cfg``: config [levels] for the provisional levels' check
+    (pa_scanner/levels.py; defaults if None)."""
     from pa_scanner import curated as curated_mod
     from pa_scanner import provisional
     from pa_scanner.engine import band_cloud
@@ -365,13 +367,15 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
             try:
                 band = band_cloud.features(prepared, settings.band_ema_set, mtf=False)
                 ev = curated_mod.events(prepared, features[0], band)
-                ev["levels"] = provisional.event_levels(prepared, features[0], band, ev, settings.tick)
+                ev["levels"] = provisional.event_levels(prepared, features[0], band, ev, settings.tick,
+                                                       cfg=levels_cfg)
                 happened[symbol] = ev
             except Exception as exc:                # one bad stock must not stop the scan
                 LOGGER.debug("%s events failed: %s", symbol, exc)
         last = last_values(features[0])
         try:
-            last.update(provisional.flat(provisional.zone_levels(prepared, features[0], settings.tick)))
+            last.update(provisional.flat(provisional.zone_levels(prepared, features[0], settings.tick,
+                                                                 cfg=levels_cfg)))
         except Exception as exc:                    # one bad stock must not stop the scan
             LOGGER.debug("%s provisional zone levels failed: %s", symbol, exc)
         if swing_size != ratings.SWING_SIZE:           # same engine, another swing length

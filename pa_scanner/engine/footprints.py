@@ -67,7 +67,8 @@ LEVELS (WATCH and TRIGGER)
   entry  1 tick above the pivot (WATCH: an alert, not an order) or today's high (TRIGGER)
   stop   1 tick below the most recent of: the latest swing low that is higher than the
          one before it, and the latest spring low (the low of the shakeout bar); within
-         60 bars and below the entry. Outside the rules ("skip", rule_ok False: shown in
+         60 bars, below the entry and not undercut by any later bar (a broken low left
+         the stop above the close: KIRLOSENG close 1,678, stop 1,690). Outside the rules ("skip", rule_ok False: shown in
          `pa` with a flag, never traded in research) if none, or > [8%] below the entry.
          With none, the stop shown is 1 tick below the lowest low of the last 20 bars
          (stop_basis "20d low").
@@ -422,20 +423,27 @@ def compute(p: pd.DataFrame, F: dict | None = None, index_close: pd.Series | Non
 
 # ---- stages and levels ------------------------------------------------------------------
 
+def _intact(l: np.ndarray, bar: int, t: int, price: float) -> bool:
+    """No bar after ``bar`` (up to t) traded below ``price``: the low still holds. A low that
+    was undercut is no stop: the close can sit below it (the setup is already dead)."""
+    return bar >= t or float(l[bar + 1:t + 1].min()) > price
+
+
 def stop_for(fp: pd.DataFrame, lows: _Swings, l: np.ndarray, t: int, entry: float,
              tick: float) -> tuple[float, str] | None:
     """(stop, basis): 1 tick below the more recent of the latest higher swing low and the
-    latest spring low (within 60 bars, below the entry), else None."""
+    latest spring low (within 60 bars, below the entry, not undercut since), else None."""
     cands = []
     m = lows.known(t)
     for q in range(m - 1, 0, -1):
         if lows.bar[q] < t - STOP_LOOKBACK:
             break
-        if lows.price[q] > lows.price[q - 1] and lows.price[q] < entry:
+        if (lows.price[q] > lows.price[q - 1] and lows.price[q] < entry
+                and _intact(l, int(lows.bar[q]), t, float(lows.price[q]))):
             cands.append((int(lows.bar[q]), float(lows.price[q]), "higher low"))
             break
     j = int(fp["spring_bar"].iat[t])
-    if j >= 0 and j >= t - STOP_LOOKBACK and l[j] < entry:
+    if j >= 0 and j >= t - STOP_LOOKBACK and l[j] < entry and _intact(l, j, t, float(l[j])):
         cands.append((j, float(l[j]), "spring low"))
     if not cands:
         return None

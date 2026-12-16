@@ -11,7 +11,7 @@ import pytest
 
 import pa_scanner.cli as cli
 import pa_scanner.config as config
-from pa_scanner import daily, journal, zones
+from pa_scanner import daily, journal, tables, zones
 from pa_scanner.data.calendar import latest_completed_session
 from test_cards import candidate, frame
 from test_zones import last
@@ -128,7 +128,8 @@ def test_daily_sections_in_order():
                                       "1 hit T1, 0 hit T2, 1 stopped.")
     assert journal_part[1].endswith("Too early to judge (12 closed of ~100 needed).")
     assert lines[-1] == "Detail: pa stock SYMBOL | record: pa take/skip SYMBOL"
-    assert max(len(x) for x in lines) <= 130
+    assert lines[3].startswith("TODAY'S FOCUS - shortlist to check on the chart, not advice.")
+    assert max(len(x) for x in lines) <= tables.LINE_WIDTH
 
 
 def test_journal_changes_since_last_run():

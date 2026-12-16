@@ -277,7 +277,7 @@ def test_what_order_reason_and_blank_prices():
     lines = section0(text)
     head = next(i for i, x in enumerate(lines) if x.lstrip().startswith("#"))
     assert lines[head].split() == ["#", "STOCK", "CLOSE", "NOTE", "WHAT", "ENTRY", "TO", "ENT", "SL", "SL%", "T1",
-                                   "T2", "T3", "SCORE", "REASON", "FLAGS"]
+                                   "T2", "T3", "SCORE", "REASON", "FLAGS", "ALSO"]
     table = lines[head + 1:head + 7]
     assert [x.split()[1] for x in table] == ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
     assert " core " in table[0] and " 5,425 " in table[0] and "22/30" in table[0]
@@ -307,13 +307,15 @@ def test_header_lines_quiet_count_and_near():
     assert heads[:2] == ["0. MY CURATED STOCKS", "1. PRICE ACTION + SMC SETUPS"]
 
 
-def test_star_marks_curated_stocks_in_sections_1_to_4():
+def test_curated_stocks_only_in_section_0_with_also():
     text = tables.render(section0_result(), DAILY)
     s1 = text.split("1. PRICE ACTION + SMC SETUPS")[1].split("\n---- ")[0]
-    assert " AAA* " in s1 and " NOTMINE " in s1 and "NOTMINE*" not in s1
+    assert " NOTMINE " in s1 and "AAA" not in s1                      # AAA: section 0 only
     s4 = text.split("4. DISCOUNT ZONES")[1].split("\n---- ")[0]
-    assert " EEE* " in s4
-    assert text.splitlines()[-1].endswith("* = in your curated list (pa curated)")
+    assert "EEE" not in s4 and "AAA" not in s4
+    assert "* = in your curated list" not in text                    # no star shown anywhere
+    aaa = next(x for x in section0(text) if x.split()[:2] == ["1", "AAA"])
+    assert aaa.rstrip().endswith(" 4")                               # ALSO: its zone (WATCH hidden in 2)
     no_notes = section0_result()
     for e in no_notes.candidates.attrs["curated"]["entries"]:
         e["note"] = ""

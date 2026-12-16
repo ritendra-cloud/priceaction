@@ -13,6 +13,11 @@ The [curated] section (CURATED_TEMPLATE, appended the same way) names your
 curated list (pa_scanner/curated.py) and the row limit of section 0 of `pa`;
 ``load_curated`` reads it over CURATED_DEFAULTS.
 
+[levels] (the sanity check of every row with levels, pa_scanner/levels.py), [early]
+(section 2 view), [focus] (the TODAY'S FOCUS block, pa_scanner/focus.py) and [journal]
+(pa_scanner/journal.py) are appended the same way; ``load_section`` reads each over its
+defaults (SECTION_DEFAULTS).
+
 Other keys, all optional (missing keys keep the default):
 
     universe = "nifty500"
@@ -156,14 +161,55 @@ score_cap = 10              # ACCUM score: footprints true, at most 10
 
 
 CURATED_DEFAULTS: dict = {"file": "universe/curated.csv", "max_rows": 0,
-                          "theme_groups": "universe/theme_groups.csv"}
+                          "theme_groups": "universe/theme_groups.csv", "show_watch": True}
 CURATED_TEMPLATE = """\
 # Your curated stocks (pa_scanner/curated.py): section 0 of `pa`, always scanned.
 [curated]
 file = "universe/curated.csv"   # one symbol per line, a CSV with a Symbol column, or a TradingView export
 max_rows = 0                    # section 0 rows (0 = every curated stock with something today)
 theme_groups = "universe/theme_groups.csv"   # fine theme -> group table (pa_scanner/themes.py)
+show_watch = true               # section 0 also shows your stocks' early WATCH rows
 """
+
+# The sanity check of every row with levels (pa_scanner/levels.py), the section 2 view,
+# the TODAY'S FOCUS block (pa_scanner/focus.py) and the journal: defaults and templates.
+LEVELS_DEFAULTS: dict = {"max_sl_pct": 12.0, "wide_sl_pct": 8.0, "max_t3_r": 5.0, "max_to_entry_pct": 10.0}
+LEVELS_TEMPLATE = """\
+# Level sanity check (pa_scanner/levels.py): a row failing it is hidden from every table
+# (`pa stock SYMBOL` still shows it, with the reason) and is not logged in the journal.
+[levels]
+max_sl_pct = 12.0           # SL more than 12% from the entry: hidden ("SL too wide")
+wide_sl_pct = 8.0           # 8-12%: shown, flagged "wide SL"
+max_t3_r = 5.0              # T3 further than 5R: capped at 5R, flagged "T3 capped"
+max_to_entry_pct = 10.0     # entry more than 10% from the close: hidden ("entry too far")
+"""
+EARLY_DEFAULTS: dict = {"show_watch": False}
+EARLY_TEMPLATE = """\
+# Section 2 of `pa`, early accumulation (pa_scanner/early.py).
+[early]
+show_watch = false          # WATCH rows failed validation: hidden, counted in one line
+"""
+FOCUS_DEFAULTS: dict = {"max_rows": 5, "max_to_entry_pct": 1.5, "max_sl_pct": 5.0, "only": False}
+FOCUS_TEMPLATE = """\
+# TODAY'S FOCUS, the block at the top of `pa` (pa_scanner/focus.py): buy rows actionable
+# at the next session.
+[focus]
+max_rows = 5                # at most this many rows
+max_to_entry_pct = 1.5      # entry 0% to 1.5% above the close
+max_sl_pct = 5.0            # SL at most 5% below the entry (and no wide-SL flag)
+only = false                # true: print only the focus block, the summary and the journal line
+"""
+JOURNAL_DEFAULTS: dict = {"expiry_bars": 5}
+JOURNAL_TEMPLATE = """\
+# Paper journal (pa_scanner/journal.py).
+[journal]
+expiry_bars = 5             # a buy stop not filled after this many bars is expired (0R, not a loss);
+                            # a row's own shorter expiry (1 bar for most setups) still applies
+"""
+SECTION_DEFAULTS: dict = {"levels": LEVELS_DEFAULTS, "early": EARLY_DEFAULTS, "focus": FOCUS_DEFAULTS,
+                          "journal": JOURNAL_DEFAULTS}
+SECTION_TEMPLATES: dict = {"levels": LEVELS_TEMPLATE, "early": EARLY_TEMPLATE, "focus": FOCUS_TEMPLATE,
+                           "journal": JOURNAL_TEMPLATE}
 
 
 def _config_path(path: str | Path | None) -> Path:
@@ -171,17 +217,19 @@ def _config_path(path: str | Path | None) -> Path:
 
 
 def ensure_config(path: str | Path | None = None) -> str:
-    """Create config.toml with the [daily], [footprints] and [curated] defaults if it is
+    """Create config.toml with the [daily], [footprints], [curated], [levels], [early], [focus]
+    and [journal] defaults if it is
     missing ("created"), add any of these sections at the end if the file has none
     ("added"), else leave it ("ok")."""
     path = _config_path(path)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(DAILY_TEMPLATE + "\n" + FOOTPRINTS_TEMPLATE + "\n" + CURATED_TEMPLATE, encoding="utf-8")
+        path.write_text("\n".join([DAILY_TEMPLATE, FOOTPRINTS_TEMPLATE, CURATED_TEMPLATE,
+                                    *SECTION_TEMPLATES.values()]), encoding="utf-8")
         return "created"
     status = "ok"
     for section, template in (("daily", DAILY_TEMPLATE), ("footprints", FOOTPRINTS_TEMPLATE),
-                              ("curated", CURATED_TEMPLATE)):
+                              ("curated", CURATED_TEMPLATE), *SECTION_TEMPLATES.items()):
         text = path.read_text(encoding="utf-8")
         if section in tomllib.loads(text):
             continue
@@ -230,6 +278,36 @@ def load_curated(path: str | Path | None = None) -> dict:
                              f"got {value!r} in {path}")
         out[name] = value
     return out
+
+
+def load_section(name: str, path: str | Path | None = None) -> dict:
+    """The [``name``] section (levels, early, focus, journal) over its SECTION_DEFAULTS
+    (defaults if the file or section is missing); an int is accepted for a float."""
+    defaults = SECTION_DEFAULTS[name]
+    path = _config_path(path)
+    out = dict(defaults)
+    if not path.exists():
+        return out
+    with path.open("rb") as handle:
+        section = tomllib.load(handle).get(name) or {}
+    unknown = sorted(set(section) - set(defaults))
+    if unknown:
+        raise ValueError(f"Unknown settings in [{name}] of {path}: {unknown}")
+    for key, value in section.items():
+        default = defaults[key]
+        if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool):
+            value = float(value)
+        if type(value) is not type(default):
+            raise ValueError(f"[{name}] {key} must be {type(default).__name__}, got {value!r} in {path}")
+        out[key] = value
+    return out
+
+
+def load_view(path: str | Path | None = None) -> dict:
+    """Every display setting `pa` needs beyond [daily]: {"levels", "early", "focus",
+    "curated_show_watch"}."""
+    return {"levels": load_section("levels", path), "early": load_section("early", path),
+            "focus": load_section("focus", path), "curated_show_watch": load_curated(path)["show_watch"]}
 
 
 def load_daily(path: str | Path | None = None) -> dict | None:
@@ -321,9 +399,8 @@ class Settings:
             return cls()
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-        data.pop("daily", None)
-        data.pop("footprints", None)
-        data.pop("curated", None)
+        for section in ("daily", "footprints", "curated", *SECTION_DEFAULTS):
+            data.pop(section, None)
         known = {f.name: f for f in fields(cls) if f.name != "disabled_source"}
         unknown = sorted(set(data) - set(known))
         if unknown:

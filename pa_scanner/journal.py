@@ -38,9 +38,10 @@ buy stop one tick above its high, stop one tick below its low, 1 bar to
 trigger, T1/T2 = 1R/2R, T3 = 3R.
 
 Outcome rules (the backtest's, see engine/backtest.py):
-  Fill: the stop order works on the ``expiry`` bars after the signal bar; long
-    fills when high >= entry, at the open if it gaps above (shorts mirror).
-    Not filled in time -> "expired".
+  Fill: the stop order works on the ``expiry`` bars after the signal bar (the row's own,
+    at most config [journal] expiry_bars = 5); long fills when high >= entry, at the
+    open if it gaps above (shorts mirror). Not filled in time -> "expired": 0R, never a
+    loss, left out of every average.
   Exit, per part of the position:
     entry bar   : the stop counts if touched; a target only if the bar CLOSED
                   beyond it (a fill already beyond a target exits at the fill);
@@ -52,7 +53,15 @@ Outcome rules (the backtest's, see engine/backtest.py):
   r_t1 / r_t2 / r_t3: the whole position aimed at T1 / T2 / T3.
   r_scaled: 1/3 out at each of T1, T2, T3; after the bar on which T1 is hit
     the stop moves to breakeven (the fill) for the rest (Brooks scaling out).
-  Costs: 0.1% of the fill per round trip. r = (P&L - costs) / initial risk.
+  Costs: 0.1% of the fill per round trip, once. r = (exit - fill - costs) / (entry - SL),
+    the logged entry and SL: a gap fill above the entry costs R, it does not shrink it.
+
+Audit (``audit``, run once when the file has no "invalid" column; the file before it is
+kept as output/paper_journal_before_audit.csv): every row gets invalid = "true" when its
+logged levels fail pa_scanner/levels.check_levels (close below SL, SL too wide, ...) or it
+repeats an earlier row's stock + module + side + entry (the first one counts, later days
+update nothing), with the reason in invalid_why; then every row is resolved again with the
+rules above. No row is deleted. From then on such rows are not logged at all.
 """
 
 from __future__ import annotations
@@ -60,6 +69,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +81,7 @@ from pa_scanner.engine.targets import compute_targets
 from pa_scanner import PROJECT_ROOT
 
 JOURNAL_FILE = PROJECT_ROOT / "output" / "paper_journal.csv"
+BEFORE_AUDIT = "paper_journal_before_audit.csv"        # next to the journal: the file before ``audit``
 MAX_HOLD = 30
 COST_PCT = 0.1
 RANDOM_PER_DAY = 5
@@ -79,6 +90,10 @@ PROVISIONAL = "provisional"
 EARLY = "early"
 MIN_CLOSED = 100          # "too early" until this many closed signal trades ...
 MIN_DAYS = 90             # ... over at least this many calendar days
+EXPIRY_BARS = 5           # config [journal] expiry_bars: no buy stop works longer
+BAND_SETUPS = ("band_cloud_pullback_long", "band_cloud_pullback_short")
+MODULES = ("brooks setups", "smc_ob", "band+cloud", "early TRIGGER", "early WATCH", "zones", "provisional",
+           "random baseline")
 
 ENTRY_COLUMNS = [
     "added_on", "kind", "symbol", "setup", "signal_date", "side", "setups", "confluence",
@@ -91,7 +106,8 @@ DECISION_COLUMNS = ["my_take", "my_note"]
 OUTCOME_COLUMNS = [
     "status", "fill_date", "fill", "exit_date", "r_t1", "r_t2", "r_t3", "r_scaled", "updated_at",
 ]
-COLUMNS = ENTRY_COLUMNS + DECISION_COLUMNS + OUTCOME_COLUMNS
+AUDIT_COLUMNS = ["invalid", "invalid_why"]               # added by ``audit``; never cleared
+COLUMNS = ENTRY_COLUMNS + DECISION_COLUMNS + OUTCOME_COLUMNS + AUDIT_COLUMNS
 DONE = {"closed", "expired"}
 
 
@@ -141,6 +157,51 @@ def key(row: dict) -> tuple[str, str, str]:
 def bare(symbol: str) -> str:
     symbol = str(symbol).upper()
     return symbol[:-3] if symbol.endswith(".NS") else symbol
+
+
+def module(row: dict) -> str:
+    """The `pa journal` group of a row (MODULES)."""
+    kind, setup = row.get("kind", ""), str(row.get("setup", ""))
+    if kind == RANDOM:
+        return "random baseline"
+    if kind == PROVISIONAL:
+        return "zones" if setup == "zone" else "provisional"
+    if kind == EARLY:
+        return "early TRIGGER" if setup == "early_trigger" else "early WATCH"
+    if setup in BAND_SETUPS:
+        return "band+cloud"
+    if setup.startswith("smc_ob"):
+        return "smc_ob"
+    return "brooks setups"
+
+
+def dup_key(row: dict) -> tuple:
+    """Same stock + module + side + entry = the same trade (``audit``, ``record``)."""
+    try:
+        entry = f"{float(row['entry']):.2f}"
+    except (TypeError, ValueError):
+        entry = str(row.get("entry", ""))
+    return bare(row["symbol"]), module(row), row.get("side", ""), entry
+
+
+def level_problem(row: dict, cfg: dict | None = None) -> str:
+    """pa_scanner/levels.check_levels on a row's logged levels: "" or the reason."""
+    from pa_scanner.levels import check_levels
+    ok, reason = check_levels(row.get("side", "BUY"), _num(row.get("close")), _num(row.get("entry")),
+                              _num(row.get("stop")), _num(row.get("t1")), _num(row.get("t2")),
+                              _num(row.get("t3")), cfg)
+    return "" if ok else reason
+
+
+def _num(x) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def is_invalid(row: dict) -> bool:
+    return row.get("invalid") == "true"
 
 
 def _int(x) -> str:
@@ -235,10 +296,10 @@ def provisional_rows(zone_rows: pd.DataFrame | None, candidates: pd.DataFrame) -
         turning, _ = zones.select(zone_rows, "discount")
         for _, z in turning.iterrows():
             levels = provisional.unflat(z)
-            if levels:
+            if provisional.valid(levels):
                 found.append((z["symbol"], "zone", levels))
     for symbol, ev in (attrs.get("curated_events") or {}).items():
-        if (ev or {}).get("levels"):
+        if provisional.valid((ev or {}).get("levels")):
             found.append((symbol, "event", ev["levels"]))
     out = []
     for symbol, setup, lv in found:
@@ -257,30 +318,57 @@ def provisional_rows(zone_rows: pd.DataFrame | None, candidates: pd.DataFrame) -
     return out
 
 
+def _screen(rows: list[dict], seen: set, trades: set, cfg: dict | None, skipped: dict) -> list[dict]:
+    """The rows to log: not already logged (``seen``: symbol + setup + signal date), levels
+    passing check_levels (T3 capped first, as `pa` shows it) and not a repeat of a logged
+    trade (``trades``: dup_key). Updates ``seen`` / ``trades``; counts what was left out."""
+    from pa_scanner.levels import cap_t3
+    out = []
+    for r in rows:
+        if key(r) in seen:
+            continue
+        t3, capped = cap_t3(r["side"], _num(r["entry"]), _num(r["stop"]), _num(r["t3"]), cfg)
+        if capped:
+            r["t3"], r["t3_basis"] = _price(t3), f"{r['t3_basis']}, capped"
+        problem = level_problem(r, cfg)
+        if problem:
+            skipped[problem] = skipped.get(problem, 0) + 1
+            continue
+        if dup_key(r) in trades:
+            skipped["duplicate"] = skipped.get("duplicate", 0) + 1
+            continue
+        seen.add(key(r))
+        trades.add(dup_key(r))
+        r["invalid"], r["invalid_why"] = "false", ""
+        out.append(r)
+    return out
+
+
 def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
-           ctx: pd.DataFrame | None = None, provisional: list[dict] | None = None) -> dict:
+           ctx: pd.DataFrame | None = None, provisional: list[dict] | None = None,
+           levels_cfg: dict | None = None) -> dict:
     """Append the scan's new signals, (once per day) the random baseline and the
-    ``provisional`` rows (provisional_rows). Returns counts."""
+    ``provisional`` rows (provisional_rows). Rows whose levels fail the check (config
+    [levels], pa_scanner/levels.py) or that repeat a logged trade are not logged.
+    Returns counts ("skipped": {reason: n})."""
     path = Path(path)
     attrs = candidates.attrs
     session, provider = attrs["session"], attrs.get("provider") or ""
     existing = read(path)
     seen = {key(r) for r in existing}
+    trades = {dup_key(r) for r in existing if not is_invalid(r)}
+    skipped: dict[str, int] = {}
     from pa_scanner.early import journal_rows
-    new = [r for r in signal_rows(candidates, provider, session) if key(r) not in seen]
-    early_new = [r for r in journal_rows(candidates, provider, session) if key(r) not in seen]
+    new = _screen(signal_rows(candidates, provider, session), seen, trades, levels_cfg, skipped)
+    early_new = _screen(journal_rows(candidates, provider, session), seen, trades, levels_cfg, skipped)
     have_random = any(r["kind"] == RANDOM and r["signal_date"] == session for r in existing)
     baseline = []
     if not have_random:
         from pa_scanner.scanner import index_context
         ctx = index_context(store) if ctx is None else ctx
         liquid = [s for s in attrs.get("eligible", []) if s not in set(attrs.get("relaxed_only") or [])]
-        baseline = [r for r in random_rows(store, liquid, session, provider, ctx) if key(r) not in seen]
-    prov, keys = [], set(seen)
-    for r in provisional or []:
-        if key(r) not in keys:
-            keys.add(key(r))
-            prov.append(r)
+        baseline = _screen(random_rows(store, liquid, session, provider, ctx), seen, trades, levels_cfg, skipped)
+    prov = _screen(list(provisional or []), seen, trades, levels_cfg, skipped)
     mine = {bare(e["symbol"]): e.get("theme_group", "")
             for e in (attrs.get("curated") or {}).get("entries") or [] if e.get("symbol")}
     for r in new + early_new + baseline + prov:
@@ -289,7 +377,7 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
     if new or early_new or baseline or prov:
         _append(new + early_new + baseline + prov, path)
     return {"signals": len(new), "early": len(early_new), "random": len(baseline), "provisional": len(prov),
-            "duplicates": len(signal_rows(candidates, provider, session)) - len(new)}
+            "duplicates": len(signal_rows(candidates, provider, session)) - len(new), "skipped": skipped}
 
 
 # ---- outcomes ----------------------------------------------------------------------------------
@@ -349,15 +437,21 @@ def walk(direction: int, fill: float, stop: float, targets: list[float], o, h, l
     return None
 
 
-def r_multiple(direction: int, fill: float, stop: float, exits: list[float], cost_pct: float = COST_PCT) -> float:
+def r_multiple(direction: int, fill: float, stop: float, exits: list[float], cost_pct: float = COST_PCT,
+               entry: float | None = None) -> float:
+    """(average exit - fill - costs) / initial risk. The risk is the logged entry - SL
+    (``entry``; the fill if not given): a gap fill above the entry makes a stop-out worse
+    than -1R instead of hiding the slippage in a bigger denominator. Costs once."""
     d = 1 if direction > 0 else -1
-    risk = (fill - stop) * d
+    risk = ((fill if entry is None else entry) - stop) * d
     gross = float(np.mean([(e - fill) * d for e in exits]))
     return (gross - cost_pct / 100 * fill) / risk
 
 
-def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: float = COST_PCT) -> dict:
-    """Outcome cells for one journal row from the stock's daily bars ``df``."""
+def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: float = COST_PCT,
+            expiry_bars: int = EXPIRY_BARS) -> dict:
+    """Outcome cells for one journal row from the stock's daily bars ``df``. The stop order
+    works for the row's own expiry, at most ``expiry_bars`` (blank: ``expiry_bars``)."""
     d = 1 if row["side"] == "BUY" else -1
     entry, stop = float(row["entry"]), float(row["stop"])
     t1, t2, t3 = float(row["t1"]), float(row["t2"]), float(row["t3"])
@@ -365,7 +459,7 @@ def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: flo
     dates = df.index
     signal = pd.Timestamp(row["signal_date"])
     b = int(dates.searchsorted(signal, side="right")) - 1        # the signal bar (or the last before it)
-    expiry = int(row["expiry"] or 1)
+    expiry = min(int(row["expiry"] or expiry_bars), int(expiry_bars))
     out = {"status": "pending"}
     fill_bar = None
     for j in range(b + 1, min(b + expiry, len(df) - 1) + 1):
@@ -386,16 +480,62 @@ def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: flo
     }
     for name, result in runs.items():
         if result is not None:
-            out[name] = _r(r_multiple(d, fill, stop, result[0], cost_pct))
+            out[name] = _r(r_multiple(d, fill, stop, result[0], cost_pct, entry=entry))
     if all(result is not None for result in runs.values()):
         out["status"] = "closed"
         out["exit_date"] = str(dates[max(result[1] for result in runs.values())].date())
     return out
 
 
-def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = None) -> dict:
-    """Resolve every row that is not closed or expired. Returns counts by status."""
+def mark_invalid(rows: list[dict], cfg: dict | None = None) -> dict:
+    """invalid / invalid_why on every row, in file order: the logged levels fail
+    check_levels, or the row repeats an earlier valid row's dup_key. Returns counts."""
+    first: dict[tuple, dict] = {}
+    counts: dict[str, int] = {}
+    for row in rows:
+        problem = level_problem(row, cfg)
+        if not problem:
+            k = dup_key(row)
+            if k in first:
+                problem = f"duplicate of {first[k]['added_on']} {first[k]['setup']}"
+            else:
+                first[k] = row
+        row["invalid"], row["invalid_why"] = ("true", problem) if problem else ("false", "")
+        label = "duplicate" if problem.startswith("duplicate") else problem
+        if problem:
+            counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
+def needs_audit(path: str | Path = JOURNAL_FILE) -> bool:
     path = Path(path)
+    return path.exists() and "invalid" not in _header(path)
+
+
+def audit(store, path: str | Path = JOURNAL_FILE, levels_cfg: dict | None = None,
+          expiry_bars: int = EXPIRY_BARS, now: dt.datetime | None = None) -> dict:
+    """Once: keep the file as it was (BEFORE_AUDIT), mark invalid rows (mark_invalid) and
+    resolve EVERY row again (closed and expired ones too) with the current rules.
+    Returns the invalid counts."""
+    path = Path(path)
+    before = path.with_name(BEFORE_AUDIT)
+    if not before.exists():
+        shutil.copy2(path, before)
+    rows = read(path)
+    counts = mark_invalid(rows, levels_cfg)
+    _rewrite(rows, path)
+    update(store, path, now=now, expiry_bars=expiry_bars, force=True)
+    return counts
+
+
+def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = None,
+           expiry_bars: int = EXPIRY_BARS, levels_cfg: dict | None = None, force: bool = False) -> dict:
+    """Resolve every row that is not closed or expired (``force``: every row; a stock whose
+    bars cannot be loaded keeps its cells). A file without the "invalid" column is audited
+    first (``audit``). Returns counts by status."""
+    path = Path(path)
+    if needs_audit(path):
+        audit(store, path, levels_cfg, expiry_bars, now)
     rows = read(path)
     if not rows:
         return {}
@@ -403,7 +543,7 @@ def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = Non
     frames: dict[str, pd.DataFrame | None] = {}
     changed = False
     for row in rows:
-        if row["status"] in DONE:
+        if row["status"] in DONE and not force:
             continue
         symbol = row["symbol"]
         if symbol not in frames:
@@ -414,7 +554,7 @@ def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = Non
         df = frames[symbol]
         if df is None or df.empty:
             continue
-        result = resolve(row, df)
+        result = resolve(row, df, expiry_bars=expiry_bars)
         new = {c: result.get(c, "") for c in OUTCOME_COLUMNS if c != "updated_at"}
         if any(row[c] != new[c] for c in new):
             row.update(new, updated_at=stamp)
@@ -488,9 +628,10 @@ def summary_line(path: str | Path = JOURNAL_FILE) -> str | None:
     df = frame(path)
     if df.empty:
         return None
+    df = df[df.invalid != "true"]
     sig, rnd = df[(df.kind == "signal") & df.ok], df[df.kind == RANDOM]
-    closed = sig[sig.status == "closed"]
-    rnd_closed = rnd[rnd.status == "closed"]
+    closed = sig[sig.r_scaled.notna()]
+    rnd_closed = rnd[rnd.r_scaled.notna()]
 
     def avg(x):
         return f"{x.r_scaled.mean():+.2f}" if len(x) else "-"
@@ -498,10 +639,72 @@ def summary_line(path: str | Path = JOURNAL_FILE) -> str | None:
             f"avg R {avg(closed)} (random {avg(rnd_closed)})")
 
 
+def closed_r(rows: pd.DataFrame, old: bool = False) -> pd.Series:
+    """R of the closed trades: r_scaled where it is resolved (the whole scaled position is out),
+    ``old``: only rows with status "closed" (every run done, the rule before the audit)."""
+    if old:
+        return rows.loc[rows.status == "closed", "r_scaled"].dropna()
+    return rows["r_scaled"].dropna()
+
+
+def module_rows(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    """(GROUP, rows) in the order of the `pa journal` table."""
+    mod = df.apply(lambda r: module(r.to_dict()), axis=1) if len(df) else pd.Series(dtype=str)
+    out = [(name, df[mod == name]) for name in MODULES if name != "random baseline"]
+    out.append(("curated", df[(df.curated == "true") & (mod != "random baseline")]))
+    out.append(("random baseline", df[mod == "random baseline"]))
+    out.append(("all but random", df[mod != "random baseline"]))
+    return out
+
+
+def module_table(df: pd.DataFrame, old: bool = False) -> list[str]:
+    """GROUP | LOGGED | FILLED | CLOSED | WIN% | AVG R | PF (R = r_scaled, see closed_r)."""
+    table = [["GROUP", "LOGGED", "FILLED", "CLOSED", "WIN%", "AVG R", "PF"]]
+    for name, g in module_rows(df):
+        r = closed_r(g, old)
+        wins, losses = r[r > 0].sum(), -r[r < 0].sum()
+        pf = "-" if not len(r) else f"{wins / losses:.2f}" if losses > 0 else "inf"
+        table.append([name, f"{len(g):,}", f"{(g.fill_date != '').sum():,}", f"{len(r):,}",
+                      _pct((r > 0).mean()) if len(r) else "-", _signed(r.mean()) if len(r) else "-", pf])
+    widths = [max(len(x[i]) for x in table) for i in range(len(table[0]))]
+    out = []
+    for n, x in enumerate(table):
+        out.append("  ".join(c.ljust(widths[i]) if i == 0 else c.rjust(widths[i]) for i, c in enumerate(x)).rstrip())
+        if n == 0:
+            out.append("  ".join("-" * w for w in widths))
+    return out
+
+
 def report(path: str | Path = JOURNAL_FILE) -> str:
+    path = Path(path)
     df = frame(path)
     if df.empty:
         return f"Paper journal: no rows yet ({path}). Every scan adds its signals."
+    bad = df[df.invalid == "true"]
+    valid = df[df.invalid != "true"]
+    from pa_scanner.levels import summary
+    why = summary(list(bad.invalid_why.str.replace(r"^duplicate.*", "duplicate", regex=True)))
+    head = [f"PAPER JOURNAL  ({path})",
+            f"{len(df):,} rows logged, {len(bad):,} invalid (kept, not counted: {why or 'none'})", ""]
+    head += ["AFTER the audit: valid rows; CLOSED = scaled position fully out; "
+             "R = (exit - fill - 0.1% cost) / (entry - SL)"]
+    head += module_table(valid)
+    nonrandom = valid[valid.kind != RANDOM]
+    still = nonrandom[(nonrandom.status == "open") & nonrandom.r_scaled.isna()]
+    past_t1 = int((still.r_t1 > 0).sum())
+    head.append(f"Still running: {len(still):,} filled trades not closed yet, {past_t1:,} of them already past "
+                "T1. Losers close fast and winners run to T3, so AVG R over a few weeks leans negative.")
+    before = path.with_name(BEFORE_AUDIT)
+    if before.exists():
+        old = frame(before)
+        head += ["", f"BEFORE the audit ({before.name}): every row, CLOSED = status closed (every run done), "
+                     "R over the fill - SL"]
+        head += module_table(old, old=True)
+    head += ["", "DETAIL (valid rows)"]
+    return "\n".join(head + _detail(valid, path).split("\n")[1:])
+
+
+def _detail(df: pd.DataFrame, path: Path) -> str:
     sig = df[(df.kind == "signal") & df.ok]
     rnd = df[df.kind == RANDOM]
     early = df[(df.kind == EARLY) & df.ok]

@@ -18,6 +18,7 @@ from test_cards import candidate, frame
 from test_zones import last
 
 DAILY = dict(DAILY_DEFAULTS)
+WATCH = dict(DAILY, view={"early": {"show_watch": True}})       # section 2 with its WATCH rows
 INFO = dict(open=0, waiting=0, filled=0, t1=0, t2=0, stopped=0, closed=0, summary=None)
 
 
@@ -107,10 +108,11 @@ def test_also_column_lists_the_other_sections():
     text = tables.render(result(rows, early, zone_symbols=("JKCEMENT", "XYZ")), DAILY)
     s1 = table_lines(text, "1. PRICE ACTION + SMC SETUPS")
     assert s1[0].rstrip().endswith("ALSO")
+    # JKCEMENT is in sections 1 and 2: one row, in section 1 (SL 4.5% < 5.0%), ALSO names section 2
     assert next(x for x in s1 if " JKCEMENT " in x).rstrip().endswith("2,4")
     assert not re.search(r"\d,\d$", next(x for x in s1 if " ABB " in x).rstrip())
     s2 = table_lines(text, "2. EARLY ACCUMULATION")
-    assert next(x for x in s2 if " JKCEMENT " in x).rstrip().endswith("1,4")
+    assert not any(" JKCEMENT " in x for x in s2)
     assert next(x for x in s2 if " XYZ " in x).rstrip().endswith("4")
     s4 = table_lines(text, "4. DISCOUNT ZONES")
     assert " 1,2 " in next(x for x in s4 if " JKCEMENT " in x)                # ALSO, then the levels
@@ -119,7 +121,11 @@ def test_also_column_lists_the_other_sections():
 def test_watch_rows_show_the_alert_marker_and_trigger_first():
     early = [early_row("WAT", "WATCH", 9, expiry=10), early_row("TRG", "TRIGGER", 3),
              early_row("TR2", "TRIGGER", 8)]
-    text = tables.render(result([candidate()], early), DAILY)
+    hidden = tables.render(result([candidate()], early), DAILY)          # default: WATCH hidden
+    s2 = table_lines(hidden, "2. EARLY ACCUMULATION")
+    assert [x.split()[1] for x in s2[1:3]] == ["TR2", "TRG"]
+    assert s2[-1] == "+ 1 WATCH row hidden (config: early.show_watch = true)"
+    text = tables.render(result([candidate()], early), WATCH)
     s2 = table_lines(text, "2. EARLY ACCUMULATION")
     assert [x.split()[1] for x in s2[1:]] == ["TR2", "TRG", "WAT"]
     watch = s2[3]
@@ -135,11 +141,12 @@ def test_wide_stop_rows_are_shown_flagged_and_last():
              early_row("OK", "WATCH", 2, expiry=10)]
     band = [band_row(symbol="BWIDE", rule_ok=False, stop_loss=4794.0, risk_pct=11.6),
             band_row(symbol="BOK", total=10)]
-    text = tables.render(result([candidate()] + band, early), DAILY)
+    text = tables.render(result([candidate()] + band, early), WATCH)
     s2 = table_lines(text, "2. EARLY ACCUMULATION")
-    assert [x.split()[1] for x in s2[1:]] == ["OK", "WIDE", "LOW20"]
-    assert "wide SL" in s2[2] and "15.9" in s2[2]
-    assert "SL=20d low" in s2[3]
+    # WIDE (SL 15.9% > 12%) is hidden by the level check; LOW20 (4.9%) stays, flagged, last
+    assert [x.split()[1] for x in s2[1:3]] == ["OK", "LOW20"]
+    assert "SL=20d low" in s2[2]
+    assert s2[3] == "hidden 1 invalid row (SL too wide 1) - pa stock SYMBOL for detail"
     s3 = table_lines(text, "3. BAND + CLOUD PULLBACKS")
     assert [x.split()[1] for x in s3[1:]] == ["BOK", "BWIDE"] and "wide SL" in s3[2]
 
@@ -255,7 +262,7 @@ def test_cloud_colour_uses_the_spans_of_26_bars_ago_and_ahead_uses_todays():
 
 def test_zero_rows_means_every_row_and_no_more_line():
     rows = [candidate(), candidate(symbol="ABB", total=15)]
-    early = [early_row("TRG"), early_row("WAT", "WATCH", 4, expiry=10)]
+    early = [early_row("TRG"), early_row("TR2", "TRIGGER", 4)]
     r = result(rows, early)
     every = tables.render(r, DAILY)                              # defaults: sections 1 and 2 in full
     assert DAILY["rows_setups"] == 0 and DAILY["rows_early"] == 0

@@ -35,7 +35,7 @@ SIGNAL_BAR = (99, 99.5, 97, 99)
 def test_gap_fill_at_open_and_all_targets():
     df = bars([SIGNAL_BAR, (102, 104, 101, 103), (103, 120, 101, 118)])
     out = journal.resolve(entry_row(), df)
-    risk, cost = 102 - 95, 0.1 / 100 * 102
+    risk, cost = 100 - 95, 0.1 / 100 * 102           # R over the logged entry - SL; P&L from the fill
     assert out["status"] == "closed" and out["fill"] == "102.00" and out["fill_date"] == "2026-12-07"
     assert float(out["r_t1"]) == pytest.approx((3 - cost) / risk, abs=1e-4)
     assert float(out["r_t3"]) == pytest.approx((13 - cost) / risk, abs=1e-4)
@@ -81,7 +81,7 @@ def test_short_mirror():
     df = bars([(101, 103, 100.5, 101), (99, 100.5, 98, 99), (99, 99.5, 89, 90)])
     out = journal.resolve(row, df)
     assert out["fill"] == "99.00"                                    # gapped below the entry
-    assert float(out["r_t2"]) == pytest.approx((9 - 0.099) / 6, abs=1e-4)
+    assert float(out["r_t2"]) == pytest.approx((9 - 0.099) / 5, abs=1e-4)      # risk = SL - entry
     assert "r_t3" not in out                                         # T3 still open
     assert out["status"] == "open"
 
@@ -136,11 +136,15 @@ def store():
 def test_record_appends_once(tmp_path, store):
     path = tmp_path / "paper_journal.csv"
     first = journal.record(candidates(), store, path)
-    assert first == {"signals": 3, "early": 0, "random": 5, "duplicates": 0, "provisional": 0}
+    # S1 h2_bull and db_bull_flag: one trade (same stock, module and entry), logged once
+    assert first == {"signals": 2, "early": 0, "random": 5, "duplicates": 1, "provisional": 0,
+                     "skipped": {"duplicate": 1}}
     second = journal.record(candidates(), store, path)
-    assert second == {"signals": 0, "early": 0, "random": 0, "duplicates": 3, "provisional": 0}
+    assert {k: second[k] for k in ("signals", "early", "random", "provisional")} == \
+        {"signals": 0, "early": 0, "random": 0, "provisional": 0}
     rows = journal.read(path)
-    assert len(rows) == 8 and len({journal.key(r) for r in rows}) == 8
+    assert len(rows) == 7 and len({journal.key(r) for r in rows}) == 7
+    assert all(r["invalid"] == "false" for r in rows)
     s1 = [r for r in rows if r["symbol"] == "S1" and r["kind"] == "signal"]
     assert s1[0]["setups"] == "High 2 buy + Double bottom flag" and s1[0]["confluence"] == "2"
     assert s1[0]["qty"] == "322" and s1[0]["filters"] == "F1 F4" and s1[0]["my_take"] == ""
@@ -165,14 +169,14 @@ def test_update_only_touches_outcome_columns(tmp_path, store):
     for b, a in zip(before, after):
         assert {c: b[c] for c in journal.ENTRY_COLUMNS} == {c: a[c] for c in journal.ENTRY_COLUMNS}
     s1_rows = [r for r in after if r["symbol"] == "S1" and r["kind"] == "signal"]
-    assert all(r["status"] == "open" and r["fill"] == "101.05" for r in s1_rows)
-    assert counts["open"] >= 2
+    assert len(s1_rows) == 1 and all(r["status"] == "open" and r["fill"] == "101.05" for r in s1_rows)
+    assert counts["open"] >= 1
 
 
 def test_mark_take_and_skip(tmp_path, store):
     path = tmp_path / "paper_journal.csv"
     journal.record(candidates(), store, path)
-    assert journal.mark("s1.ns", "take", "clean H2", day=SESSION, path=path) == 2
+    assert journal.mark("s1.ns", "take", "clean H2", day=SESSION, path=path) == 1
     assert journal.mark("S2", "skip", day=SESSION, path=path) == 1
     rows = {(r["symbol"], r["setup"]): r for r in journal.read(path) if r["kind"] == "signal"}
     assert rows[("S1", "h2_bull")]["my_take"] == "take" and rows[("S1", "h2_bull")]["my_note"] == "clean H2"

@@ -59,7 +59,9 @@ def test_choch_up_uses_the_break_bar_high_and_its_pivot_low():
     c = candidate("CHoCH up today", {"kind": "structure", "structure": "internal", "bar": 9},
                   internal_low_level=np.r_[lows[:9], 97.0])
     assert c["entry"] == 110.05 and "today's high" in c["how"][0]
-    assert candidate("CHoCH up today", {"kind": "structure", "structure": "swing", "bar": 9}) is None
+    # swing: no internal swing low known -> the 10-bar low 97 (below the close 108)
+    c = candidate("CHoCH up today", {"kind": "structure", "structure": "swing", "bar": 9})
+    assert (c["entry"], c["sl"]) == (110.05, 96.95) and "10-bar low 97.00" in c["how"][1]
 
 
 def test_band_green_takes_the_lower_of_band_bottom_and_5_bar_low():
@@ -82,8 +84,10 @@ def test_cloud_breakout():
 
 def test_eql_swept_uses_the_sweep_bar():
     c = candidate("EQL swept", {"kind": "sweep", "bar": 8, "level": 101.0})
-    assert (c["entry"], c["sl"]) == (108.05, 101.95)
-    assert c["how"] == ["ENTRY 108.05 = sweep bar high 108.00 (1 bar ago) + tick", "SL 101.95 = sweep low 102.00 - tick"]
+    # the sweep bar's high 108 is below today's high 110: the entry is today's high + tick
+    assert (c["entry"], c["sl"]) == (110.05, 101.95)
+    assert c["how"] == ["ENTRY 110.05 = today's high 110.00 + tick (the rule gave 108.05, below it)",
+                        "SL 101.95 = sweep low 102.00 - tick"]
 
 
 def test_tightest_valid_sl_wins_and_the_rest_go_to_reason():
@@ -93,16 +97,16 @@ def test_tightest_valid_sl_wins_and_the_rest_go_to_reason():
                             "cloud breakout": {"kind": "cloud", "bar": 9, "cloud_top": 106.0},
                             "EQL swept": {"kind": "sweep", "bar": 8}}}
     lv = provisional.event_levels(p, feats(p), None, happened, TICK)
-    # SL%: OB (110.05-94.95)/110.05 = 13.7; cloud 5.5; sweep (108.05-101.95)/108.05 = 5.6
+    # SL%: OB (110.05-94.95)/110.05 = 13.7 (too wide); cloud 5.5; sweep (110.05-101.95)/110.05 = 7.4
     assert lv["event"] == "cloud breakout" and lv["others"] == ["tapped bull OB", "EQL swept"]
     assert lv["how"][0] == "from cloud breakout" and lv["flags"] == ["provisional"]
-    assert lv["what"] == "EVENT" and lv["close"] == 108.0
-    happened["details"]["tapped bull OB"]["ob_bottom"] = 111.0           # SL above the entry: not valid
+    assert lv["what"] == "EVENT" and lv["close"] == 108.0 and lv["invalid"] == ""
+    happened["details"]["tapped bull OB"]["ob_bottom"] = 111.0           # SL above the entry: no levels
     happened["events"] = ["tapped bull OB", "EQL swept"]
     lv = provisional.event_levels(p, feats(p), None, happened, TICK)
     assert lv["event"] == "EQL swept" and lv["others"] == ["tapped bull OB"]
-    assert provisional.event_levels(p, feats(p), None, {"events": ["CHoCH up today"], "details": {
-        "CHoCH up today": {"kind": "structure", "structure": "swing", "bar": 9}}}, TICK) is None
+    assert provisional.event_levels(p, feats(p), None, {"events": ["tapped bull OB"], "details": {
+        "tapped bull OB": {"kind": "ob", "bar": 9, "ob_bottom": 111.0}}}, TICK) is None
 
 
 # ---- ZONE ------------------------------------------------------------------------------------------
@@ -158,7 +162,7 @@ def provisional_result():
     ev["levels"] = levels(others=["CHoCH up today"])
     zl = levels("ZONE", entry=103.05, sl=96.95, close=104.0, score=9, event="discount zone turning up")
     zrows = pd.DataFrame([zones.zone_row(s, {**last(close=104.0, swing=1, in_event="BOS_UP", in_bars=3),
-                                             **provisional.flat(zl)}) for s in ("EEE", "AAA")])
+                                             **provisional.flat(zl)}) for s in ("EEE", "AAA", "ZZZ")])
     return daily.DailyResult(c, zrows, result.journal)
 
 
@@ -183,11 +187,11 @@ def test_section_4_shows_the_levels_with_p():
     s4 = text.split("4. DISCOUNT ZONES")[1].split("\n---- ")[0].splitlines()
     head = next(x for x in s4 if x.lstrip().startswith("#"))
     assert head.split()[-6:] == ["ENTRY", "SL", "SL%", "T1", "T2", "T3"]
-    eee = next(x for x in s4 if " EEE" in x)
-    assert "103.05p" in eee and " 96.95 " in eee and " 5.9 " in eee
+    assert not any(" EEE" in x for x in s4)                              # curated: section 0 only
+    zzz = next(x for x in s4 if " ZZZ" in x)                              # not curated: shown here
+    assert "103.05p" in zzz and " 96.95 " in zzz and " 5.9 " in zzz
     s4 = tables.render(section0_result(), DAILY).split("4. DISCOUNT ZONES")[1].split("\n---- ")[0]
-    eee = next(x for x in s4.splitlines() if " EEE" in x)                # no levels: a dash under ENTRY
-    assert eee.endswith(" -") and "p" not in eee.split("BOS up 3d")[1]
+    assert "AAA" not in s4 and "None today." in s4                       # both zone stocks are curated
 
 
 def test_close_and_to_ent_columns_in_sections_1_to_3():
@@ -196,6 +200,8 @@ def test_close_and_to_ent_columns_in_sections_1_to_3():
         if title not in text:
             continue
         part = text.split(title)[1].split("\n---- ")[0].splitlines()
+        if "None today." in part:
+            continue
         head = next(x for x in part if x.lstrip().startswith("#")).split()
         assert head[:5] == ["#", "STOCK", "CLOSE", "ENTRY", "TO"] and head[5] == "ENT"
     assert tables.price(1234.6) == "1,235" and tables.price(999.5) == "999.50"
@@ -230,7 +236,7 @@ def test_record_adds_provisional_rows_once(tmp_path):
     path = tmp_path / "j.csv"
     prov = [dict(journal.provisional_rows(None, _with_events())[0])]
     first = journal.record(candidates(), store, path, provisional=prov)
-    assert first["provisional"] == 1 and first["signals"] == 3
+    assert first["provisional"] == 1 and first["signals"] == 2              # S1's two setups: one trade
     assert journal.record(candidates(), store, path, provisional=prov)["provisional"] == 0
     kinds = [r["kind"] for r in journal.read(path)]
     assert kinds.count("provisional") == 1
