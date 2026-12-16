@@ -913,6 +913,42 @@ class DailyStore:
             result["patched"].append(ticker)
         return dict(result)
 
+    def add_bhavcopy_history(self, ticker: str, rows: pd.DataFrame, tolerance: float = 0.01) -> tuple[int, str]:
+        """Add the bhavcopy bars ``rows`` (pa_scanner/data/nse_history.py) on the dates the stored
+        file lacks; (rows added, what happened). Refused (0 added) when the closes on the dates
+        both have differ by more than ``tolerance`` (median): the stored history is adjusted
+        differently. The added dates are NSE patches (Yahoo rows replace them when it has
+        them) and the meta says Yahoo has nothing earlier (``full_history_from``), so no
+        full Yahoo download replaces the file."""
+        ticker = self.ticker(ticker)
+        rows, _ = validate(rows)
+        if rows is None or rows.empty:
+            return 0, "no bhavcopy rows"
+        old = self._read_raw(ticker)
+        if old is not None and not old.empty:
+            common = old.index.intersection(rows.index)
+            if len(common):
+                diff = float((rows.loc[common, "Close"] / old.loc[common, "Close"] - 1).abs().median())
+                if diff > tolerance:
+                    return 0, (f"not added: median close difference {diff:.1%} with the stored bars on "
+                               f"{len(common)} common days (limit {tolerance:.0%})")
+            new = rows.loc[~rows.index.isin(old.index)]
+        else:
+            new = rows
+        if new.empty:
+            return 0, "nothing missing"
+        merged, _ = validate(new if old is None or old.empty else pd.concat([old, new]))
+        merged = self._save(ticker, merged)
+        added = len(merged) - (0 if old is None else len(old))
+        meta, patches = self.load_meta(), self._load_patches()
+        kept = {d.date().isoformat() for d in merged.index}
+        patches[ticker] = sorted((set(patches.get(ticker, [])) | {d.date().isoformat() for d in new.index}) & kept)
+        self._record(meta, ticker, _patch_source(ticker), merged, added, full_from=self.history_start)
+        self._save_patches(patches)
+        self._save_meta(meta)
+        span = f"{new.index.min().date()} to {new.index.max().date()}" if added > 1 else f"on {new.index.min().date()}"
+        return added, f"{added:,} NSE bhavcopy bar{'s' if added != 1 else ''} added ({span})"
+
     def patch_latest_from_nse_eod(self, symbols: Iterable[str]) -> dict:
         """fill_from_nse_eod for the latest completed session, on its own (update() already
         does this for every symbol it could not bring up to date)."""

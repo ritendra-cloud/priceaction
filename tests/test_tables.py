@@ -18,6 +18,7 @@ from test_cards import candidate, frame
 from test_zones import last
 
 DAILY = dict(DAILY_DEFAULTS)
+WATCH = dict(DAILY, view={"early": {"show_watch": True}})       # section 2 with its WATCH rows
 INFO = dict(open=0, waiting=0, filled=0, t1=0, t2=0, stopped=0, closed=0, summary=None)
 
 
@@ -57,11 +58,12 @@ def test_join_tags_drops_whole_tags_to_fit():
 
 
 def test_prices_and_targets():
-    assert tables.price(1745.0) == "1,745.00" and tables.price(float("nan")) == "-"
+    assert tables.price(1745.0) == "1,745" and tables.price(float("nan")) == "-"     # no decimals from 1,000
+    assert tables.price(999.5) == "999.50" and tables.price(31970.05) == "31,970"
     assert (tables.target(18.354), tables.target(153.45), tables.target(31970.2)) == ("18.35", "153.4", "31,970")
 
 
-def test_rows_fit_130_characters_and_long_text_is_cut():
+def test_rows_fit_140_characters_and_long_text_is_cut():
     long_tags = ("Brooks setup | confluence 3 | internal CHoCH up 12 bars ago | swing BOS up | discount band | "
                  "low swept | room to T2 | in fresh bull OB (LuxAlgo internal, from break) | premium | "
                  "bear OB before T1")
@@ -70,12 +72,12 @@ def test_rows_fit_130_characters_and_long_text_is_cut():
     text = tables.render(result(rows), DAILY)
     line = table_lines(text, "1. PRICE ACTION + SMC SETUPS")[1]
     assert len(line) <= tables.LINE_WIDTH
-    for cell in ("BAJAJHLDNG", "31,970.05", "29,950.95", " 6.3 ", "22/30"):
-        assert cell in line
+    for cell in ("BAJAJHLDNG", " 31,000 ", " 31,970 ", " +3.1% ", "29,951", " 6.3 ", "22/30"):
+        assert cell in line                                # CLOSE, ENTRY, TO ENT, SL
     reason = line.split("22/30")[1].split("wide SL")[0].strip()
     flags = "wide SL" + line.split("wide SL")[1].rstrip()
-    assert len(reason) <= 40 and reason.startswith("MA gap, CHoCH up 12d")
-    assert len(flags) <= 30 and flags.startswith("wide SL, premium, bear OB<T1")
+    assert len(reason) <= 26 and reason.startswith("MA gap, CHoCH up 12d")
+    assert len(flags) <= 22 and flags.startswith("wide SL, premium")
     assert max(len(x) for x in text.splitlines()) <= tables.LINE_WIDTH
 
 
@@ -87,7 +89,7 @@ def test_section_order_and_band_setup_only_in_section_3():
                      "4. DISCOUNT ZONES, TURNING UP", "5. JOURNAL"]
     assert "SYRMA" not in "\n".join(table_lines(text, "1. PRICE ACTION"))
     band = table_lines(text, "3. BAND + CLOUD PULLBACKS")
-    assert "SYRMA" in band[1] and "band+cloud break 6d, H2, TL break" in band[1]
+    assert "SYRMA" in band[1] and "band+cloud break 6d, H2" in band[1]       # REASON cut at 26
     assert "17/20" in band[1]                              # 5 band + 5 above cloud + 18/25 MTF x 10 = 7.2
     assert text.split("2. EARLY ACCUMULATION (0)")[1].splitlines()[1] == "None today."
     extra = tables.render(result(rows), dict(DAILY, show_shorts=True, show_falling=True))
@@ -106,24 +108,29 @@ def test_also_column_lists_the_other_sections():
     text = tables.render(result(rows, early, zone_symbols=("JKCEMENT", "XYZ")), DAILY)
     s1 = table_lines(text, "1. PRICE ACTION + SMC SETUPS")
     assert s1[0].rstrip().endswith("ALSO")
+    # JKCEMENT is in sections 1 and 2: one row, in section 1 (SL 4.5% < 5.0%), ALSO names section 2
     assert next(x for x in s1 if " JKCEMENT " in x).rstrip().endswith("2,4")
     assert not re.search(r"\d,\d$", next(x for x in s1 if " ABB " in x).rstrip())
     s2 = table_lines(text, "2. EARLY ACCUMULATION")
-    assert next(x for x in s2 if " JKCEMENT " in x).rstrip().endswith("1,4")
+    assert not any(" JKCEMENT " in x for x in s2)
     assert next(x for x in s2 if " XYZ " in x).rstrip().endswith("4")
     s4 = table_lines(text, "4. DISCOUNT ZONES")
-    assert next(x for x in s4 if " JKCEMENT " in x).rstrip().endswith("1,2")
+    assert " 1,2 " in next(x for x in s4 if " JKCEMENT " in x)                # ALSO, then the levels
 
 
 def test_watch_rows_show_the_alert_marker_and_trigger_first():
     early = [early_row("WAT", "WATCH", 9, expiry=10), early_row("TRG", "TRIGGER", 3),
              early_row("TR2", "TRIGGER", 8)]
-    text = tables.render(result([candidate()], early), DAILY)
+    hidden = tables.render(result([candidate()], early), DAILY)          # default: WATCH hidden
+    s2 = table_lines(hidden, "2. EARLY ACCUMULATION")
+    assert [x.split()[1] for x in s2[1:3]] == ["TR2", "TRG"]
+    assert s2[-1] == "+ 1 WATCH row hidden (config: early.show_watch = true)"
+    text = tables.render(result([candidate()], early), WATCH)
     s2 = table_lines(text, "2. EARLY ACCUMULATION")
     assert [x.split()[1] for x in s2[1:]] == ["TR2", "TRG", "WAT"]
     watch = s2[3]
     assert "104.05a" in watch and "watch: base 36d" in watch and " W9 " in watch
-    assert " T8 " in s2[1] and "base 36d, pocket pivot, vol dry-up" in s2[1] and "101.05a" not in s2[2]
+    assert " T8 " in s2[1] and "base 36d, pocket pivot" in s2[1] and "101.05a" not in s2[2]
 
 
 def test_wide_stop_rows_are_shown_flagged_and_last():
@@ -134,11 +141,12 @@ def test_wide_stop_rows_are_shown_flagged_and_last():
              early_row("OK", "WATCH", 2, expiry=10)]
     band = [band_row(symbol="BWIDE", rule_ok=False, stop_loss=4794.0, risk_pct=11.6),
             band_row(symbol="BOK", total=10)]
-    text = tables.render(result([candidate()] + band, early), DAILY)
+    text = tables.render(result([candidate()] + band, early), WATCH)
     s2 = table_lines(text, "2. EARLY ACCUMULATION")
-    assert [x.split()[1] for x in s2[1:]] == ["OK", "WIDE", "LOW20"]
-    assert "wide SL" in s2[2] and "15.9" in s2[2]
-    assert "SL=20d low" in s2[3]
+    # WIDE (SL 15.9% > 12%) is hidden by the level check; LOW20 (4.9%) stays, flagged, last
+    assert [x.split()[1] for x in s2[1:3]] == ["OK", "LOW20"]
+    assert "SL=20d low" in s2[2]
+    assert s2[3] == "hidden 1 invalid row (SL too wide 1) - pa stock SYMBOL for detail"
     s3 = table_lines(text, "3. BAND + CLOUD PULLBACKS")
     assert [x.split()[1] for x in s3[1:]] == ["BOK", "BWIDE"] and "wide SL" in s3[2]
 
@@ -254,7 +262,7 @@ def test_cloud_colour_uses_the_spans_of_26_bars_ago_and_ahead_uses_todays():
 
 def test_zero_rows_means_every_row_and_no_more_line():
     rows = [candidate(), candidate(symbol="ABB", total=15)]
-    early = [early_row("TRG"), early_row("WAT", "WATCH", 4, expiry=10)]
+    early = [early_row("TRG"), early_row("TR2", "TRIGGER", 4)]
     r = result(rows, early)
     every = tables.render(r, DAILY)                              # defaults: sections 1 and 2 in full
     assert DAILY["rows_setups"] == 0 and DAILY["rows_early"] == 0

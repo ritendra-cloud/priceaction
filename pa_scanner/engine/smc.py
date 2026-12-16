@@ -281,6 +281,9 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
             "last_internal_event": last_event["internal"],
             "bars_since_internal_event": i - last_event_bar["internal"] if last_event_bar["internal"] >= 0 else np.nan,
             "trailing_top": top, "trailing_bottom": bottom,
+            # the latest confirmed pivot levels (ours: for provisional stops and targets)
+            "swing_high_level": swing.high.current, "swing_low_level": swing.low.current,
+            "internal_high_level": internal.high.current, "internal_low_level": internal.low.current,
             "top_strength": "" if np.isnan(top) else ("strong" if trend["swing"] == BEARISH else "weak"),
             "bottom_strength": "" if np.isnan(bottom) else ("strong" if trend["swing"] == BULLISH else "weak"),
             "smc_event": " ".join(alerts),

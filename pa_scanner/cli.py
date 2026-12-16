@@ -4,7 +4,7 @@
     pa take RELIANCE "clean H2"   /   pa skip RELIANCE
     pa stock RELIANCE                             # one stock: every detail (cards, zone, OBs, MTF, footprints)
     pa journal                                    # the journal report
-    pa curated [add SYMBOL [note] | remove SYMBOL]   # your curated list (section 0 of pa)
+    pa curated [add SYMBOL [theme] [style] | remove SYMBOL]   # your curated list (section 0 of pa)
     pa help                                       # cheat sheet
 
 Power use (every default comes from config.toml [daily]; a flag overrides it):
@@ -38,9 +38,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, curated, daily, early, journal, tables, zones
+from pa_scanner import cards, curated, daily, early, journal, tables, themes, zones
 from pa_scanner.config import (
-    DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_settings,
+    DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_section,
+    load_settings, load_view,
 )
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
@@ -172,8 +173,11 @@ def cmd_scan(args) -> str:
     )
     if not args.no_journal:
         path = Path(args.out) / journal.JOURNAL_FILE.name
-        journal.update(store, path)                         # outcomes first, with today's bars
-        added = journal.record(candidates, store, path)
+        cfg = getattr(args, "config", None)
+        levels_cfg = load_section("levels", cfg)
+        journal.update(store, path, expiry_bars=load_section("journal", cfg)["expiry_bars"],
+                       levels_cfg=levels_cfg)               # outcomes first, with today's bars
+        added = journal.record(candidates, store, path, levels_cfg=levels_cfg)
         reporter.note(f"Journal: {added['signals']:,} new signals, {added['random']:,} random baseline, "
                       f"{added['duplicates']:,} already recorded ({path})")
         candidates.attrs["journal"] = journal.summary_line(path)
@@ -224,13 +228,15 @@ def cmd_daily(args) -> str:
     settings = _watchlist(_settings(args))
     d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
     d.update(show_shorts=args.shorts, risk_pct=args.risk_pct,
-             max_position_pct=args.max_position_pct, capital=args.capital or d["capital"])
+             max_position_pct=args.max_position_pct, capital=args.capital or d["capital"],
+             view=load_view(getattr(args, "config", None)))
     store = _store(settings)
     reporter = Reporter(stream=sys.stderr, quiet=args.quiet, out_dir=args.out, compact=not args.verbose)
     args.reporter = reporter
     out = Path(args.out)
     result = daily.run(settings, d, store, reporter, out, update=args.provider != "offline",
-                       patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh)
+                       patch_nse=args.provider == "nse", refresh=args.refresh, fresh=args.fresh,
+                       journal_cfg=load_section("journal", getattr(args, "config", None)))
     c = result.candidates
     session = dt.date.fromisoformat(c.attrs["session"])
     reporter.blank()                     # the step lines stay; the report starts below them
@@ -295,10 +301,12 @@ def cmd_stock(args) -> str:
     store = _store(settings)
     symbol = args.symbol.upper()
     early_cfg = load_footprints(getattr(args, "config", None))
+    levels_cfg = load_section("levels", getattr(args, "config", None))
     rows, candidates = zones.collect(
         relaxed, symbols=[symbol], backtest=True, update=args.provider != "offline", store=store,
         capital=args.capital, risk_per_trade_pct=args.risk_pct, max_position_pct=args.max_position_pct,
-        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg)
+        patch_nse=args.provider == "nse", include_disabled=False, early_cfg=early_cfg, events_for=[symbol],
+        levels_cfg=levels_cfg)
     note = None
     try:
         check = skip_check(store.load(symbol), settings,
@@ -320,7 +328,7 @@ def cmd_stock(args) -> str:
         pass
     text = daily.stock_report(symbol, rows, candidates, color=use_color(args),
                               max_position_pct=args.max_position_pct, skip_note=note, trend=trend,
-                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct)
+                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct, levels_cfg=levels_cfg)
     print(text, flush=True)
     return text
 
@@ -332,19 +340,20 @@ def cmd_curated(args) -> str:
     if args.action in ("add", "remove"):
         if not args.symbol:
             raise ValueError(f"pa curated {args.action} needs a SYMBOL")
-        text = (curated.add(path, args.symbol, args.note or "") if args.action == "add"
-                else curated.remove(path, args.symbol))
+        text = (curated.add(path, args.symbol, args.note or "", args.theme or "", args.style or "")
+                if args.action == "add" else curated.remove(path, args.symbol))
         print(text)
         return text
     if not path.exists():
-        text = f"No curated list at {path}: pa curated add SYMBOL [note] starts one."
+        text = f"No curated list at {path}: pa curated add SYMBOL [theme] [style] starts one."
         print(text)
         return text
     store = _store(_settings(args))
     entries = curated.read_list(path)
     hints = curated.store_series(store, [e.name for e in entries])
     resolved = curated.resolve(entries, store, download=False, series=hints)
-    text = curated.show(resolved, path, latest_completed_session(store.clock()))
+    rules = themes.load_rules(themes.groups_path(cfg))
+    text = curated.show(resolved, path, latest_completed_session(store.clock()), rules)
     print(text)
     return text
 
@@ -468,7 +477,9 @@ def cmd_chart(args) -> Path:
 def cmd_journal(args) -> str:
     path = Path(args.out) / journal.JOURNAL_FILE.name
     if args.action == "update":
-        counts = journal.update(_store(_settings(args)), path)
+        cfg = getattr(args, "config", None)
+        counts = journal.update(_store(_settings(args)), path, levels_cfg=load_section("levels", cfg),
+                                expiry_bars=load_section("journal", cfg)["expiry_bars"])
         text = ("Journal is empty: run a scan first." if not counts else
                 "Journal updated: " + ", ".join(f"{n:,} {s}" for s, n in sorted(counts.items())))
     elif args.action == "mark":
@@ -594,10 +605,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     p.set_defaults(func=cmd_stock)
 
-    p = sub.add_parser("curated", parents=[common], help="your curated list: show, add SYMBOL [note], remove SYMBOL")
+    p = sub.add_parser("curated", parents=[common],
+                       help="your curated list: show, add SYMBOL [theme] [style], remove SYMBOL")
     p.add_argument("action", nargs="?", choices=("add", "remove"), help="omit to show the list")
     p.add_argument("symbol", nargs="?")
-    p.add_argument("note", nargs="?", default="")
+    p.add_argument("theme", nargs="?", default="", help="a fine theme, e.g. defence_electronics")
+    p.add_argument("style", nargs="?", default="", help="e.g. high_momentum_growth, sme_high_risk")
+    p.add_argument("--note", default="", help="a note (NOTE column)")
     p.set_defaults(func=cmd_curated)
 
     p = sub.add_parser("help", help="a short cheat sheet")

@@ -20,39 +20,103 @@ hides those setups.
 
     scripts/pa            # or double-click daily.command in Finder, or `pa` inside the venv
 
-updates the data and the journal, then prints a SHORTLIST: a 2-line header and
-one compact table per module (`pa_scanner/tables.py`):
+updates the data and the journal, then prints a SHORTLIST: a 2-line header,
+TODAY'S FOCUS, and one compact table per module (`pa_scanner/tables.py`):
 
+- TODAY'S FOCUS: at most 5 buy rows to check first (below)
 0. MY CURATED STOCKS: your own list, every stock with anything today (below)
 1. PRICE ACTION + SMC SETUPS: Brooks setups and smc_ob, by TOTAL
-2. EARLY ACCUMULATION: TRIGGER rows first, then WATCH, by ACCUM
+2. EARLY ACCUMULATION: TRIGGER rows, by ACCUM (WATCH rows hidden, see below)
 3. BAND + CLOUD PULLBACKS: by TREND
 4. DISCOUNT ZONES, TURNING UP: deepest first
 5. JOURNAL: 2 lines
 
-Sections 1-3 have one line per stock: `# STOCK ENTRY SL SL% T1 T2 T3 SCORE
-REASON FLAGS ALSO`.
+Sections 1-3 have one line per stock: `# STOCK CLOSE ENTRY TO ENT SL SL% T1 T2
+T3 SCORE REASON FLAGS ALSO`, at most 140 characters wide. Prices from 1,000
+are shown without decimals and those below 1,000 with 2; the CSVs keep every
+digit.
+- **CLOSE** is the last close.
+- **TO ENT** is the % from the close up to the entry. A negative value means
+  the close is already above the buy stop, and the row is flagged "above entry".
 - **ENTRY** is the buy-stop price. A WATCH row shows its alert level with a
-  trailing `a`, and its REASON starts with `watch:`.
+  trailing `a`, and its REASON starts with `watch:`. A provisional level
+  (below) has a trailing `p`.
 - **SCORE** depends on the section:
   - section 1: TOTAL/30;
   - section 2: T8 / W6, the stage letter plus ACCUM;
   - section 3: TREND/20, display only. It is band EMAs up (0-5), plus the
     cloud (above 5, inside 2, below 0), plus the MTF EMAs up scaled to 0-10.
-- **REASON** (max 40 characters) and **FLAGS** (max 30: wide SL, SL=20d low,
-  premium, bear OB<T1/T2, below/in cloud, few trades, gap>3%) are short tags.
+- **REASON** (max 26 characters) and **FLAGS** (max 22: wide SL, SL=20d low,
+  premium, bear OB<T1/T2, below/in cloud, few trades, gap>3%, above entry) are
+  short tags, cut whole from the end.
 - **ALSO** lists the other sections the stock is in.
 
-Section 4 has `# STOCK CLOSE POS% RANGE TO BOTTOM TO EQ STRUCTURE BULL OB ALSO`.
-A stock from your curated list has a `*` after its name in sections 1-4.
+Section 4 has `# STOCK CLOSE POS% RANGE TO BOTTOM TO EQ STRUCTURE BULL OB ALSO
+ENTRY SL SL% T1 T2 T3`. The last six columns are provisional levels, so ENTRY
+has a trailing `p`.
 
-Rows whose stop breaks their setup's rule are SHOWN, flagged and sorted last:
+### Level check (every row with levels)
+
+`pa_scanner/levels.py` checks every row before it is shown or logged, with the
+thresholds in `config.toml [levels]`. For a buy (shorts mirror it):
+- **levels out of order**: needs SL < entry < T1 < T2 <= T3, all above 0;
+- **close below SL**: the setup is already dead;
+- **ran past entry**: the close is above the buy stop by more than 1R (within
+  1R the row stays, flagged "above entry");
+- **SL too wide**: SL% above `max_sl_pct` (12). Between `wide_sl_pct` (8) and
+  12 the row stays, flagged "wide SL";
+- **entry too far**: TO ENT above `max_to_entry_pct` (10%).
+
+T3 further than `max_t3_r` (5R) from the entry is capped there and flagged "T3
+capped"; that is not a reject. A failing row is hidden from every table, and
+the section ends with one dim line, e.g. `hidden 23 invalid rows (close below
+SL 17, SL too wide 4, entry too far 2) - pa stock SYMBOL for detail`.
+`pa stock SYMBOL` still shows the card, with a `Not in pa: <reason>` line. A
+provisional row (section 0 ZONE / EVENT, section 4) that fails keeps its row,
+with empty levels and FLAGS "no valid levels". Failing rows are not logged in
+the journal.
+
+The rows with close below SL all came from early accumulation. Its stop was
+the latest higher swing low below the *entry*, even after a later bar had
+traded below that low. KIRLOSENG, for example, had a stop of 1,690 under the
+1 Dec low, but the low on 16 Dec was 1,550 and the close 1,678.
+`engine/footprints.stop_for` now uses only a swing or spring low that no later
+bar has undercut.
+
+Section 2 hides WATCH rows (they failed validation) and ends with `+ 91 WATCH
+rows hidden (config: early.show_watch = true)`. Section 0 still shows your own
+stocks' WATCH rows (`[curated] show_watch = false` hides them), if they pass
+the check.
+
+One row per stock: a stock in both sections 1 and 2 is shown once, in the
+section whose SL% is smaller; its ALSO names the other. Curated stocks are
+shown only in section 0, which has its own ALSO column, and not again in
+sections 1-4.
+
+Rows whose stop breaks their setup's own rule but pass the check are SHOWN,
+flagged and sorted last:
 - a band + cloud or early accumulation stop more than 8% away is flagged "wide SL";
 - an early accumulation row with no swing low gets the 20-day low as its stop,
   flagged "SL=20d low".
 
 The journal records these rows with `rule_ok = false` and reports them apart.
 Research results don't change.
+
+### TODAY'S FOCUS
+
+Right under the header, `pa_scanner/focus.py` picks at most `[focus] max_rows`
+(5) buy rows that are actionable at the next session:
+- shown in sections 0-3, so they passed the level check;
+- not WATCH, not ZONE, and not a provisional row without levels;
+- TO ENT from 0% to `max_to_entry_pct` (1.5%);
+- SL% at most `max_sl_pct` (5%), with no "wide SL" flag, inside the setup's rule.
+
+Rank: curated +2 and +1 for each other module in ALSO; ties go to the module
+score (setup TOTAL/30, band TREND/20, early ACCUM/10; provisional lowest),
+then the smaller SL%. Columns: `# STOCK CLOSE ENTRY TO ENT SL SL% T1 T2 T3
+WHY`. WHY is at most 30 characters, e.g. `curated, H2 pullback, ACCUM 7`. With
+none: `No clean setups today.` Set `[focus] only = true` to print only the
+header line, this block and the journal line.
 
 The text is saved to `output/daily_<date>.txt`, and every row of every section
 to `output/<date>/1_setups.csv` ... `4_zones.csv` (overwritten daily). Late
@@ -68,38 +132,58 @@ rescan.
     pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
     pa journal                          # the journal report
     pa curated                          # your curated list and each stock's data
-    pa curated add TITAN "near high"    # pa curated remove TITAN
+    pa curated add TITAN consumer_jewellery quality_growth   # [theme] [style]; pa curated remove TITAN
     pa help                             # cheat sheet
 
 `pa scan`, `pa zones` and `pa band` (the older card and table views) still
 work, but `pa help` doesn't list them.
 
-Settings are in `config.toml` `[daily]`, created with comments on first run and
-never overwritten: universe, capital, risk_pct, max_position_pct, rows_setups,
+Settings are in `config.toml`, created with comments on first run and never
+overwritten; a missing section is added at the end on the next run. `[daily]`: universe, capital, risk_pct, max_position_pct, rows_setups,
 rows_early, rows_band, rows_zones (table rows; 0 = every row, the default for
 sections 1 and 2; 15 for 3 and 4), top_buys and
 top_zones (pa scan / pa zones), show_shorts, show_falling, min_price,
 min_turnover_cr, min_bars.
 Every command reads its defaults from there; a flag still overrides them
 (`pa scan --universe nifty500`). `pip install -e .` puts `pa` in the venv.
-The early accumulation thresholds are in `[footprints]` (added on the next run).
+The early accumulation thresholds are in `[footprints]`. The other sections are
+`[levels]` (the level check), `[early]` (show_watch), `[focus]` (the focus
+block) and `[journal]` (expiry_bars).
 
 ### My curated stocks (section 0)
 
 Your own list, `config.toml [curated] file` (default `universe/curated.csv`;
 `max_rows = 0` shows every row). The format is detected
 (`pa_scanner/curated.py`): one symbol per line, with or without a header (a
-second cell is a note); a CSV with a `Symbol` column (Note / Group / Theme /
-Tag / Comment / Sector columns become NOTE, a `Name` column is the company
-name shown by `pa curated`, a `Series` column marks SM / ST / BE names; EQ,
-or a BSE group on a `.BO` row, is no hint); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
+second cell is a note); a CSV with a `Symbol` column (Note / Group / Tag /
+Comment / Sector columns become NOTE, a `Name` column is the company name
+shown by `pa curated`, a `Series` column marks SM / ST / BE names (EQ, or a
+BSE group on a `.BO` row, is no hint), `Theme` is a fine theme such as
+`defence_electronics` and `Style` one such as `sme_high_risk`); or a TradingView watchlist export (`NSE:RELIANCE,NSE:TCS`, `###Section`
 lines become the note). `RELIANCE`, `RELIANCE.NS`, `ASMTEC.BO` and
 `EFFWA-SM.NS` are all accepted.
 
 Each stock's Yahoo ticker is found once per run: `NAME.NS`, then for an SME /
 BE name (a suffix, the Series column, or the latest stored NSE bhavcopy)
 `NAME-SM.NS` / `NAME-BE.NS`, then `NAME.BO`; the first with at least 60 bars is
-used. A stock listed on NSE recently (under 250 NSE bars) that traded on BSE
+used.
+
+Yahoo keeps almost no history for SME tickers (`NAMOEWASTE-SM.NS` answers with one
+bar). So, before choosing a ticker, every curated stock in the latest NSE bhavcopy
+whose NSE file has under 250 bars gets the missing days from NSE's own daily
+bhavcopies (`pa_scanner/data/nse_history.py`):
+- It looks back over the last 300 sessions. Each session's file is downloaded once
+  (about 30 seconds for all 300) and cached in `data/nse_eod/`.
+- The prices are raw, not adjusted for splits or bonuses. Only dates the stored file
+  lacks are added, and nothing is added if the closes on shared days differ by more
+  than 1%.
+- The added days are marked as NSE patches, so Yahoo bars replace them when Yahoo has
+  them, and no full Yahoo download wipes them.
+
+Example: NAMOEWASTE went from 3 bars ("too new") to 300. The step line counts these
+stocks: `..., 3 with NSE bhavcopy history`.
+
+A stock listed on NSE recently (under 250 NSE bars) that traded on BSE
 before gets its BSE bars in front of the NSE ones (the `data/bse.py` splice,
 refused when the median close difference over the first 5 common days is
 above 1%): it is scanned on NSE data with the longer history, flagged "BSE
@@ -114,18 +198,79 @@ statistics come from the whole universe and the row is flagged "new
 listing"). Fewer than 60 bars: listed as "too new". No bar for the session:
 listed above the table, not dropped.
 
+Themes: `universe/theme_groups.csv` (yours to edit; config `[curated]
+theme_groups`) maps the ~130 fine themes to 15 groups with glob patterns,
+first match wins (`*defence*,Defence & aerospace,Defence/aero`); a theme no
+row matches is shown as it is. `pa curated` lists the stocks grouped by theme
+group. Theme and Style were imported once from AI Chart Scanner's list with
+`python -m pa_scanner.curated_import` (parsed with ast, not run; `--write`
+saves); since then only curated.csv is read.
+
 Section 0 has one row per curated stock with a buy setup (section 1), an
 accumulation TRIGGER or WATCH (2), a band + cloud pullback (3), a discount
 zone turning up (4), or a NEW event on the last bar (CHoCH / BOS up, band
 turned green, cloud breakout, equal lows swept, tapped a bullish order block):
-`# STOCK NOTE WHAT ENTRY SL SL% T1 T2 T3 SCORE REASON FLAGS`. WHAT is the
+`# STOCK THEME CLOSE NOTE WHAT ENTRY TO ENT SL SL% T1 T2 T3 SCORE REASON FLAGS ALSO` (THEME: the
+group's short name; FLAGS adds "SME" for Style sme_high_risk and "new listing"
+for recent_listing). Above the table: `Themes active today: Defence & aerospace
+7 of 26, ...` (stocks with a row of the group's listed stocks, top 6 by share).
+WHAT is the
 strongest signal (SETUP > TRIGGER > PULLBACK > WATCH > ZONE > EVENT); the
-prices come from it (blank for ZONE / EVENT). REASON lists the stock's other
+prices come from it (provisional for ZONE / EVENT, below). REASON lists the stock's other
 signals as `+` tags (`+watch W6`, `+discount 4%`, `+CHoCH up today`). Rows are
 sorted by WHAT, then score. Below the table: `Quiet today: N of M curated`
 and up to 3 `Near:` lines (closest below a watch level or the cloud top).
 Every listed stock, quiet ones too, goes to `output/<date>/curated.csv`;
-journal rows of curated stocks get `curated = true`.
+journal rows of curated stocks get `curated = true` and their `theme_group`.
+
+### Provisional levels (ZONE and EVENT rows)
+
+A ZONE or EVENT row has no setup of its own. To let you shortlist it like any
+other row, it gets provisional levels from `pa_scanner/provisional.py`. **They
+are not validated setups.** They are marked three ways:
+- ENTRY has a trailing `p` (`1,235p`).
+- SCORE is the PA + SMC + OB rating for that entry and SL, shown as `14p`.
+- "provisional" is the first item in FLAGS.
+
+All the levels are for the long side. They are computed from the last completed
+bar and rounded to the tick: entries up, stops down.
+
+| Row | ENTRY | SL |
+|---|---|---|
+| tapped bull OB | today's high + tick | OB bottom - tick |
+| CHoCH / BOS up (internal) | max(break bar high, today's high) + tick | the internal pivot low the break started from - tick |
+| swing CHoCH / BOS up | max(break bar high, today's high) + tick | the higher, below the close, of the latest internal swing low and the 10-bar low - tick |
+| band green | today's high + tick | min(band bottom, 5-bar low) - tick |
+| cloud breakout | max(breakout bar high, today's high) + tick | min(cloud top, breakout bar low) - tick |
+| EQL / low swept | sweep bar high + tick | sweep low - tick |
+| ZONE | 3-bar high + tick | max(range bottom, 10-bar low) - tick, the higher one that is below the entry |
+
+Every entry is at least today's high + tick: an old bar's high (a sweep days
+ago) is never the entry. The levels then go through the level check (above);
+levels that fail are shown empty with FLAGS "no valid levels" (nothing else is
+tried).
+
+When a stock has several events on the bar:
+- the event with the tightest SL among those that pass the check sets the levels;
+- the other events go to REASON.
+
+Targets and flags:
+- T1 = 1R and T2 = 2R.
+- T3 is the nearest level beyond T2 among these:
+  - the range equilibrium (ZONE rows below it);
+  - the nearest unmitigated bearish OB bottom above the entry;
+  - the last swing high.
+  If none of them is beyond T2, T3 = 3R.
+- T3 beyond 5R is capped at 5R ("T3 capped").
+- Flags: "wide SL" (SL% over 8) and "gap>3%" (entry more than 3% above the close).
+
+`pa stock SYMBOL` shows how each level was derived, e.g.
+`SL 2,251.40 = OB bottom 2,251.45 - tick`, and the T3 basis.
+
+The journal logs these rows (every section 4 zone with valid levels, and every
+curated EVENT with valid levels) as kind `provisional`, with setup `zone` or `event`. They are
+resolved like the other rows but kept out of every other statistic. `pa
+journal` reports them in their own groups (ZONE, EVENT, score >= 15).
 
 ## Ratings (PA + SMC + OB, 0-30)
 
@@ -153,24 +298,43 @@ Every scan first resolves open journal rows from the updated bars, then
 appends each new signal once (key: symbol + setup + signal date) to
 `output/paper_journal.csv`, plus, once a day, 5 random liquid stocks with a
 long "random" signal (buy stop above the last bar, stop below it) as a
-baseline. Past rows are never rewritten except the outcome columns and your
-decision. `--no-journal` skips all of it.
+baseline. Rows that fail the level check (above) are not logged, and neither
+is a repeat of a logged trade (same stock + module + side + entry: the first
+one counts). Past rows are never rewritten except the outcome columns, your
+decision and the audit columns. `--no-journal` skips all of it.
 
     python -m pa_scanner journal update                        # resolve open rows (scan does this too)
     python -m pa_scanner journal mark RELIANCE take "clean H2"  # or skip; today's rows of that stock
     python -m pa_scanner journal report                        # results by group
 
-Outcomes use the backtest rules: the order triggers or expires; a gap fills
-at the open; then whichever of stop / T1 / T2 / T3 comes first (the stop wins
-on a bar touching both); whatever is left exits at the close 30 bars after
-entry. Each row gets `r_t1`, `r_t2`, `r_t3` (the whole position aimed at that
-target) and `r_scaled` (1/3 out at each target, stop to breakeven after T1),
-after 0.1% costs. The report groups all signals, your takes, your skips,
-the random baseline, each setup and each filter count, with a t-stat on
-daily averages. It says "Too early" until there are ~100 closed trades over
+Outcomes use the backtest rules. The order triggers within its own expiry,
+at most `[journal] expiry_bars` (5); otherwise it expires, which counts as 0R
+and is never a loss. A gap fills at the open. Then whichever of stop / T1 / T2
+/ T3 comes first wins (the stop wins on a bar touching both; an open beyond
+the stop exits at that open). Whatever is left exits at the close 30 bars
+after entry. Each row gets `r_t1`, `r_t2`, `r_t3` (the whole position aimed at
+that target) and `r_scaled` (1/3 out at each target, stop to breakeven after
+T1). R = (exit - fill - 0.1% cost) / (logged entry - SL), so a gap fill costs
+R instead of hiding in a bigger denominator.
+
+The first run of this version audits the file once. The old file is kept as
+`output/paper_journal_before_audit.csv`. Every row gets `invalid` (`true` when
+its logged levels fail the check or it repeats an earlier trade, with the
+reason in `invalid_why`), and every row is resolved again with the rules
+above. No row is deleted.
+
+`pa journal` starts with one table, `GROUP | LOGGED | FILLED | CLOSED | WIN% |
+AVG R | PF`, for brooks setups, smc_ob, band+cloud, early TRIGGER, early WATCH,
+zones, provisional, curated and random baseline (valid rows; CLOSED = the
+scaled position is fully out). The same table follows for the file BEFORE the
+audit. Losers close fast and winners run to T3, so over a few weeks AVG R
+leans negative; the line under the table counts the trades still running
+past T1. The detail below groups your takes, your skips, each setup and each
+filter count, with a t-stat on daily averages. It says "Too early" until there are ~100 closed trades over
 ~3 months. Early accumulation cards are journalled as kind `early` (every
 TRIGGER, and a WATCH on its first day or when its base high moves) and get
-their own report groups. The scan header shows one line, e.g.
+their own report groups; provisional ZONE / EVENT levels are kind
+`provisional`, also apart (see section 0). The scan header shows one line, e.g.
 `Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)`.
 
 ## Discount zones (`zones`)

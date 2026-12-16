@@ -5,7 +5,8 @@
     a) data update        (the scan's own update: pa_scanner.scanner.scan; the curated
                           stocks are always scanned, without the price / turnover filters)
     b) journal update     (outcomes of earlier signals; today's signals recorded, rows of
-                          curated stocks with curated = true)
+                          curated stocks with curated = true; ZONE / EVENT provisional levels
+                          as kind "provisional")
     c) one compact table per module (pa_scanner/tables.py): 0 my curated stocks,
        1 price action + SMC setups, 2 early accumulation, 3 band + cloud pullbacks,
        4 discount zones turning up, 5 journal (2 lines); each section also as CSV in
@@ -39,8 +40,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, tables, zones
-from pa_scanner.config import load_curated, load_footprints
+from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, provisional, tables, themes, zones
+from pa_scanner.config import load_curated, load_footprints, load_section, load_view
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.terminal import (
@@ -49,7 +50,7 @@ from pa_scanner.terminal import (
 
 WIDTH = 78
 HELP = """\
-pa                      the daily shortlist: one table per module, also as CSV in output/<date>/
+pa                      the daily shortlist: TODAY'S FOCUS, then one table per module (CSV in output/<date>/)
 pa --fresh              the same, rescanning even if today's results could be reused
 pa stock SYMBOL         every detail of one stock: entry, stop, targets, quantity, why,
                         watch out, trend, zone, order blocks, MTF grid, footprints
@@ -57,9 +58,10 @@ pa take SYMBOL [note]   record that you took today's trade in SYMBOL
 pa skip SYMBOL [note]   record that you passed on it
 pa journal              how the paper trades have done so far
 pa curated              your curated list (config.toml [curated] file) and each stock's data
-pa curated add SYMBOL [note]   /   pa curated remove SYMBOL
+pa curated add SYMBOL [theme] [style]   /   pa curated remove SYMBOL
 pa help                 this sheet
-Settings (rows per section, capital, universe, ...) live in config.toml in the project folder."""
+Settings (rows per section, capital, universe, level check, focus block, ...) live in config.toml
+in the project folder: [daily], [levels], [early], [focus], [journal], [curated], [footprints]."""
 
 
 @dataclasses.dataclass
@@ -90,12 +92,13 @@ def universe_hash(name: str) -> str:
 
 
 def cache_key(settings, daily: dict, session: dt.date, early_cfg: dict | None = None,
-              always: list[str] | None = None, splice: list[str] | None = None) -> dict:
+              always: list[str] | None = None, splice: list[str] | None = None,
+              levels_cfg: dict | None = None) -> dict:
     fields = {k: v for k, v in dataclasses.asdict(settings).items() if k != "disabled_source"}
     fields["disabled_setups"] = sorted(fields["disabled_setups"] or [])
     return json.loads(json.dumps({
         "session": session.isoformat(), "settings": fields,
-        "daily": {k: daily[k] for k in COMPUTE_KEYS}, "footprints": early_cfg,
+        "daily": {k: daily[k] for k in COMPUTE_KEYS}, "footprints": early_cfg, "levels": levels_cfg,
         "universe": universe_hash(settings.universe), "curated": sorted(always or []),
         "spliced": sorted(splice or []), "code": code_version(),
     }, default=str))
@@ -113,7 +116,8 @@ def resolve_curated(store, reporter, cfg: dict, download: bool) -> tuple[list, d
         hints = curated.store_series(store, [e.name for e in entries])
         resolved = curated.resolve(entries, store, download=download, series=hints)
         info["summary"] = curated.summary(resolved)
-        info["entries"] = [r.as_dict() for r in resolved]
+        rules = themes.load_rules(themes.groups_path(cfg))
+        info["entries"] = curated.with_groups([r.as_dict() for r in resolved], rules)
         step.ok(info["summary"])
     return resolved, info
 
@@ -158,11 +162,11 @@ def journal_changes(before: list[dict], after: list[dict]) -> dict:
     old = {journal.key(r): r for r in before}
     out = dict(open=0, waiting=0, filled=0, t1=0, t2=0, stopped=0, closed=0)
     for r in after:
-        if r["kind"] != "signal":
+        if r["kind"] != "signal" or journal.is_invalid(r):
             continue
         out["open"] += r["status"] == "open"
         out["waiting"] += r["status"] in ("", "pending")
-        out["closed"] += r["status"] == "closed"
+        out["closed"] += bool(r["r_scaled"])
         prev = old.get(journal.key(r), {})
         if r["fill_date"] and not prev.get("fill_date"):
             out["filled"] += 1
@@ -178,18 +182,23 @@ def journal_changes(before: list[dict], after: list[dict]) -> dict:
 
 def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = True, patch_nse: bool = False,
         refresh: bool = False, journal_path: Path | None = None, record: bool = True,
-        fresh: bool = False, early_cfg: dict | None = None, curated_cfg: dict | None = None) -> DailyResult:
+        fresh: bool = False, early_cfg: dict | None = None, curated_cfg: dict | None = None,
+        journal_cfg: dict | None = None) -> DailyResult:
     """0) the curated list, a) + c) + d) in one scan (or the cache), then b) the journal.
     ``fresh``: ignore the cache; ``refresh``: also download every symbol again. ``early_cfg``:
-    config [footprints], ``curated_cfg``: config [curated] (each read from config.toml if None)."""
+    config [footprints], ``curated_cfg``: config [curated], ``journal_cfg``: config [journal],
+    ``daily["view"]``: config.load_view() (each read from config.toml if None)."""
     out_dir = Path(out_dir)
     session = latest_completed_session(store.clock())
     early_cfg = load_footprints() if early_cfg is None else early_cfg
     curated_cfg = load_curated() if curated_cfg is None else curated_cfg
+    journal_cfg = load_section("journal") if journal_cfg is None else journal_cfg
+    view = daily.get("view") or load_view()
+    levels_cfg = view["levels"]
     resolved, curated_info = resolve_curated(store, reporter, curated_cfg, download=update)
     always = [r.symbol for r in resolved if r.status == "ok"]
     splice = [r.symbol for r in resolved if r.status == "ok" and r.bse_rows]
-    key = cache_key(settings, daily, session, early_cfg, always, splice)
+    key = cache_key(settings, daily, session, early_cfg, always, splice, levels_cfg)
     path = cache_path(out_dir, session)
     started = reporter.clock()
     cached = None if (refresh or fresh) else load_cache(path, key)
@@ -205,7 +214,7 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
                 risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
                 patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh,
                 early_cfg=early_cfg, scan_step=False, always=always,
-                splice=splice)
+                splice=splice, levels_cfg=levels_cfg)
         except Exception as exc:
             if reporter.failures_shown == failures_before:     # not already a ✗ line (update steps)
                 reporter.failed("Scan", f"{type(exc).__name__}: {exc}")
@@ -218,15 +227,24 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     journal_path = Path(journal_path or out_dir / journal.JOURNAL_FILE.name)
     before = journal.read(journal_path)
     with reporter.step("Journal updated") as step:
-        journal.update(store, journal_path)
+        audited = journal.needs_audit(journal_path)
+        journal.update(store, journal_path, expiry_bars=journal_cfg["expiry_bars"], levels_cfg=levels_cfg)
+        if audited:
+            before = journal.read(journal_path)          # the re-scored rows: "since the last run" stays honest
+        added = {}
         if record:
-            journal.record(candidates, store, journal_path)
+            added = journal.record(candidates, store, journal_path, levels_cfg=levels_cfg,
+                                   provisional=journal.provisional_rows(rows, candidates))
         after = journal.read(journal_path)
         new_rows = len(after) - len(before)
-        step.ok(f"{new_rows:,} new row{'s' if new_rows != 1 else ''}")
+        left_out = sum((added.get("skipped") or {}).values())
+        step.ok(f"{new_rows:,} new row{'s' if new_rows != 1 else ''}"
+                + (f", {left_out:,} not logged (invalid levels or already logged)" if left_out else "")
+                + (", audited: invalid rows marked, every row re-scored (pa journal)" if audited else ""))
     info = journal_changes(before, after)
-    signals = [r for r in after if r["kind"] == "signal" and r.get("rule_ok") != "false"]
-    closed = [float(r["r_scaled"]) for r in signals if r["status"] == "closed" and r["r_scaled"]]
+    signals = [r for r in after if r["kind"] == "signal" and r.get("rule_ok") != "false"
+               and not journal.is_invalid(r)]
+    closed = [float(r["r_scaled"]) for r in signals if r["r_scaled"]]
     days = len({r["added_on"] for r in signals})
     info["summary"] = (f"So far: {len(signals):,} signals over {days} scan day{'s' if days != 1 else ''}, "
                        f"{len(closed):,} closed" + (f", avg R {sum(closed) / len(closed):+.2f} per trade"
@@ -327,7 +345,7 @@ def trend_lines(prepared: pd.DataFrame, ema_set: str = "20-60") -> list[str]:
 def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, color: bool = False,
                  max_position_pct: float | None = 20, skip_note: str | None = None,
                  trend: list[str] | None = None, footprints: list[str] | None = None,
-                 capital: float | None = None, risk_pct: float = 1.0) -> str:
+                 capital: float | None = None, risk_pct: float = 1.0, levels_cfg: dict | None = None) -> str:
     """The one place for detail: zone, structure, order blocks, liquidity, trend (band,
     cloud, trendlines, MTF grid), footprints, and the full card of every module that
     fires today (price action / SMC, band + cloud, early accumulation)."""
@@ -379,6 +397,13 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             body = textwrap.wrap(text, cards.TEXT_WIDTH - 14) if label == "In short" else [text]
             out.append(f"  {label.ljust(12)}{body[0]}")
             out += [" " * 14 + x for x in body[1:]]
+    zone_levels = None
+    if not match.empty:
+        z = match.iloc[0]
+        if z["zone"] in ("Discount", "Lower half") and zones.turning(z, True):   # a section 4 row
+            zone_levels = provisional.unflat(z)
+    happened = next((v for k, v in (candidates.attrs.get("curated_events") or {}).items() if stock(k) == name), {})
+    out += provisional.report_lines(zone_levels, (happened or {}).get("levels"))
     if trend:
         out += trend
     if footprints:
@@ -393,10 +418,22 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             and not pd.isna(r.get("stop", float("nan")))]
     if not setups and not mine:
         out.append("No setup fires today.")
+    from pa_scanner.levels import cap_t3, check_levels
+
+    def verdict(side, close, entry, sl, t1, t2, t3) -> list[str]:
+        """'Not in pa: close below SL' under a card whose levels fail the check (config [levels])."""
+        t3, _ = cap_t3(side, entry, sl, t3, levels_cfg)
+        ok, reason = check_levels(side, close, entry, sl, t1, t2, t3, levels_cfg)
+        return [] if ok else [_paint(f"{' ' * cards.INDENT}Not in pa: {reason} (config [levels]; "
+                                     "pa_scanner/levels.py)", YELLOW, color)]
+
     for n, row in enumerate(setups, 1):
-        out += cards.card(n, row, session, color, max_position_pct) + [""]
+        out += cards.card(n, row, session, color, max_position_pct)
+        out += verdict(row["side"], row["close"], row["entry_stop"], row["stop_loss"], row["t1"], row["t2"],
+                       row["t3"]) + [""]
     for n, r in enumerate(mine, len(setups) + 1):
-        out += early.card(n, r, session, color, capital, risk_pct, max_position_pct) + [""]
+        out += early.card(n, r, session, color, capital, risk_pct, max_position_pct)
+        out += verdict("BUY", r["close"], r["entry"], r["stop"], r["t1"], r["t2"], r["t3"]) + [""]
     if out[-1] == "":
         out.pop()
     return "\n".join(out)

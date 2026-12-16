@@ -50,9 +50,10 @@ def test_csv_with_symbol_column_keeps_notes_and_series(tmp_path):
                     "RELIANCE.NS,Reliance,,core,\n"
                     "ASMTEC.BO,ASM Tech,,,\n")
     assert curated.detect_format(path.read_text()) == "csv"
-    assert names(curated.read_list(path)) == [("EFFWA", "NSE", "SM", "sme pick / water"),
+    assert names(curated.read_list(path)) == [("EFFWA", "NSE", "SM", "sme pick"),       # Theme: not a note
                                               ("QPOWER", "NSE", "BE", ""), ("RELIANCE", "NSE", None, "core"),
                                               ("ASMTEC", "BSE", None, "")]
+    assert [e.theme for e in curated.read_list(path)] == ["water", "", "", ""]
 
 
 def test_tradingview_export_sections_become_the_note(tmp_path):
@@ -162,13 +163,15 @@ def test_add_and_remove_in_each_format(tmp_path):
 
     tv = tmp_path / "tv.txt"
     tv.write_text("###Defence,NSE:HAL,NSE:BEL\n")
-    assert curated.add(tv, "BAJAJ-AUTO", "x").endswith("(TradingView lists have no notes)")
+    assert curated.add(tv, "BAJAJ-AUTO", "x").endswith("(TradingView lists have no notes or themes)")
     curated.remove(tv, "BEL")
     assert names(curated.read_list(tv)) == [("HAL", "NSE", None, "Defence"), ("BAJAJ-AUTO", "NSE", None, "Defence")]
 
     new = tmp_path / "new.csv"
     curated.add(new, "RELIANCE", "core")
     assert new.read_text() == "Symbol,Note\nRELIANCE,core\n"
+    curated.add(new, "HAL", theme="defence_aerospace", style="psu_growth")      # columns added as needed
+    assert new.read_text() == ("Symbol,Note,Theme,Style\nRELIANCE,core,,\nHAL,,defence_aerospace,psu_growth\n")
 
 
 def test_pa_curated_command(tmp_path, monkeypatch):
@@ -177,14 +180,16 @@ def test_pa_curated_command(tmp_path, monkeypatch):
     cfg = tmp_path / "pa.toml"
     cfg.write_text(f'[curated]\nfile = "{path}"\n')
     opt = ["--config", str(cfg)]
-    assert cli.main(["curated", "add", "HAL", "defence", *opt]) == "Added HAL to mine.csv"
-    cli.main(["curated", "add", "GHOSTCO", *opt])
+    assert cli.main(["curated", "add", "HAL", "defence_aerospace", "psu_growth", *opt]) == "Added HAL to mine.csv"
+    cli.main(["curated", "add", "GHOSTCO", "--note", "a tip", *opt])
     monkeypatch.setattr(cli, "_store", lambda s: ListStore({"HAL.NS": bars(300)}))
     text = cli.main(["curated", *opt])
-    assert "HAL" in text and "defence" in text and "HAL.NS" in text
+    assert "\nDefence & aerospace (1)\n" in text and "\n(no theme) (1)\n" in text      # grouped by theme
+    assert "psu_growth" in text and "HAL.NS" in text and "a tip" in text
+    assert "\nNot found, not on Yahoo (NSE or BSE): GHOSTCO.\n" in text
     assert "Curated: 2 listed, 1 resolved (0 SME/BE, 0 via BSE), 1 not found: GHOSTCO" in text
     assert cli.main(["curated", "remove", "GHOSTCO", *opt]) == "Removed GHOSTCO from mine.csv"
-    assert path.read_text() == "Symbol,Note\nHAL,defence\n"
+    assert path.read_text() == "Symbol,Theme,Style,Note\nHAL,defence_aerospace,psu_growth,\n"
 
 
 # ---- scan: always scanned, filters bypassed -----------------------------------------------------------
@@ -271,16 +276,16 @@ def test_what_order_reason_and_blank_prices():
     text = tables.render(result, DAILY)
     lines = section0(text)
     head = next(i for i, x in enumerate(lines) if x.lstrip().startswith("#"))
-    assert lines[head].split() == ["#", "STOCK", "NOTE", "WHAT", "ENTRY", "SL", "SL%", "T1", "T2", "T3", "SCORE",
-                                   "REASON", "FLAGS"]
+    assert lines[head].split() == ["#", "STOCK", "CLOSE", "NOTE", "WHAT", "ENTRY", "TO", "ENT", "SL", "SL%", "T1",
+                                   "T2", "T3", "SCORE", "REASON", "FLAGS", "ALSO"]
     table = lines[head + 1:head + 7]
     assert [x.split()[1] for x in table] == ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
-    assert " core " in table[0] and "5,425.05" in table[0] and "22/30" in table[0]
+    assert " core " in table[0] and " 5,425 " in table[0] and "22/30" in table[0]
     assert "104.05a" in table[3] and " W5 " in table[3]
-    for row in table[4:]:                                         # ZONE / EVENT: no prices
-        assert not any(ch.isdigit() for ch in row.split(None, 3)[3].split("-")[0]) or "discount" in row
-        assert row.split()[3] == "-"                              # SCORE right after WHAT: prices blank
-    assert "+CHoCH up today" not in table[5] and "CHoCH up today, cloud breakout" in table[5]
+    for row in table[4:]:                                         # ZONE / EVENT without levels: no prices
+        assert row.split()[4] == "-"                              # SCORE right after WHAT: prices blank
+    assert "+CHoCH up today" not in table[5] and "CHoCH up today" in table[5]
+    assert rows[5]["reason"] == ["CHoCH up today", "cloud breakout"]           # the full list (CSV)
     assert max(len(x) for x in text.splitlines()) <= tables.LINE_WIDTH
 
 
@@ -302,18 +307,20 @@ def test_header_lines_quiet_count_and_near():
     assert heads[:2] == ["0. MY CURATED STOCKS", "1. PRICE ACTION + SMC SETUPS"]
 
 
-def test_star_marks_curated_stocks_in_sections_1_to_4():
+def test_curated_stocks_only_in_section_0_with_also():
     text = tables.render(section0_result(), DAILY)
     s1 = text.split("1. PRICE ACTION + SMC SETUPS")[1].split("\n---- ")[0]
-    assert " AAA* " in s1 and " NOTMINE " in s1 and "NOTMINE*" not in s1
+    assert " NOTMINE " in s1 and "AAA" not in s1                      # AAA: section 0 only
     s4 = text.split("4. DISCOUNT ZONES")[1].split("\n---- ")[0]
-    assert " EEE* " in s4
-    assert text.splitlines()[-1].endswith("* = in your curated list (pa curated)")
+    assert "EEE" not in s4 and "AAA" not in s4
+    assert "* = in your curated list" not in text                    # no star shown anywhere
+    aaa = next(x for x in section0(text) if x.split()[:2] == ["1", "AAA"])
+    assert aaa.rstrip().endswith(" 4")                               # ALSO: its zone (WATCH hidden in 2)
     no_notes = section0_result()
     for e in no_notes.candidates.attrs["curated"]["entries"]:
         e["note"] = ""
     head = next(x for x in section0(tables.render(no_notes, DAILY)) if x.lstrip().startswith("#"))
-    assert head.split()[:4] == ["#", "STOCK", "WHAT", "ENTRY"]                 # no NOTE column without notes
+    assert head.split()[:5] == ["#", "STOCK", "CLOSE", "WHAT", "ENTRY"]        # no NOTE column without notes
     plain = tables.render(daily.DailyResult(frame([candidate()]), pd.DataFrame(), dict(INFO)), DAILY)
     assert "0. MY CURATED STOCKS" not in plain and "*" not in plain
 

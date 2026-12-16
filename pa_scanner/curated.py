@@ -5,8 +5,10 @@ these formats, detected from the text:
 
     lines        one symbol per line (.txt or .csv), with or without a header;
                  a second cell on the line is a note ("RELIANCE,core")
-    csv          a CSV with a Symbol column; Note / Group / Theme / Tag /
-                 Comment / Sector / Category columns are shown as NOTE, a
+    csv          a CSV with a Symbol column; Note / Group / Tag / Comment /
+                 Sector / Category columns are shown as NOTE; Theme (a fine
+                 theme, grouped by pa_scanner/themes.py) and Style
+                 (sme_high_risk, recent_listing, ...) columns are kept; a
                  Series column (SM / ST / BE / BZ, blank or EQ for EQ) is a series
                  hint (a .BO row may carry its BSE group there: ignored), a
                  Name / Company column is the company name (pa curated, curated.csv)
@@ -42,6 +44,13 @@ the NSE data alone has fewer than MIN_BARS bars. The daily run always scans the
 resolved stocks, even outside the configured universe, without the price and
 turnover filters (only MIN_BARS bars and the latest session's bar).
 
+NSE bhavcopy history (``nse_history``, before the BSE splice): a stock in the latest NSE
+bhavcopy whose NSE file has fewer than FULL_BARS bars (SME stocks: Yahoo keeps almost no
+history for NAME-SM.NS) gets the bars of the last 300 sessions' bhavcopies on the dates
+its file lacks (pa_scanner/data/nse_history.py; raw prices, refused when the stored closes
+differ by more than 1%), then is resolved again. The bhavcopies are downloaded once and
+cached in data/nse_eod/.
+
 ``events``: what happened on a stock's last bar (CHoCH / BOS up, band turned
 green, cloud breakout, equal lows swept, tapped a bullish order block), for the
 EVENT rows of section 0 (pa_scanner/tables.py).
@@ -61,6 +70,7 @@ import pandas as pd
 
 from pa_scanner import DATA_DIR, PROJECT_ROOT
 from pa_scanner.data.bse import splice_bse
+from pa_scanner.engine.smc import SWEEP_BARS
 from pa_scanner.data.symbols import canonical_symbol, normalize_market_symbol, resolve_symbol_identity
 
 LOGGER = logging.getLogger(__name__)
@@ -69,8 +79,11 @@ MIN_BARS = 60                 # curated stocks are scanned from 60 bars (the oth
 FULL_BARS = 250               # below this: "new listing" (stats come from the whole universe)
 SERIES = ("SM", "ST", "BE", "BZ")
 SYMBOL_COLUMNS = ("symbol", "symbols", "ticker", "tradingsymbol", "scrip", "stock")
-NOTE_COLUMNS = ("note", "notes", "group", "theme", "tag", "tags", "comment", "comments", "sector", "category",
+NOTE_COLUMNS = ("note", "notes", "group", "tag", "tags", "comment", "comments", "sector", "category",
                 "list", "watchlist", "section")
+THEME_COLUMNS = ("theme",)
+STYLE_COLUMNS = ("style",)
+STYLE_FLAGS = {"sme_high_risk": "SME", "recent_listing": "new listing"}   # section 0 FLAGS
 SERIES_COLUMNS = ("series",)
 NAME_COLUMNS = ("name", "company", "company name", "company_name")
 NO_SOURCE = "no data source (new SME listing)"
@@ -89,6 +102,8 @@ class Entry:
     note: str = ""
     given: str = ""               # the symbol as written in the file
     company: str = ""             # Name column of a CSV list
+    theme: str = ""               # Theme column: a fine theme (defence_electronics)
+    style: str = ""               # Style column (sme_high_risk, recent_listing, ...)
 
 
 def parse_symbol(text: str, series: str | None = None) -> Entry | None:
@@ -159,11 +174,15 @@ def parse(text: str) -> list[Entry]:
         notes = [fields[c] for c in NOTE_COLUMNS if c in fields]
         series = next((fields[c] for c in SERIES_COLUMNS if c in fields), None)
         company = next((fields[c] for c in NAME_COLUMNS if c in fields), None)
+        theme = next((fields[c] for c in THEME_COLUMNS if c in fields), None)
+        style = next((fields[c] for c in STYLE_COLUMNS if c in fields), None)
         for row in reader:
             entry = parse_symbol(row.get(sym) or "", (row.get(series) or "") if series else None)
             if entry:
                 entry.note = " / ".join(str(row.get(c) or "").strip() for c in notes if str(row.get(c) or "").strip())
                 entry.company = str(row.get(company) or "").strip() if company else ""
+                entry.theme = str(row.get(theme) or "").strip() if theme else ""
+                entry.style = str(row.get(style) or "").strip() if style else ""
                 out.append(entry)
     else:
         for n, line in enumerate(text.splitlines()):
@@ -213,8 +232,9 @@ def _written(entry: Entry, ns: bool) -> str:
     return f"{base}.NS" if ns else base
 
 
-def add(path: str | Path, symbol: str, note: str = "") -> str:
-    """Append ``symbol`` (and ``note``) in the file's own format. Returns a one-line message."""
+def add(path: str | Path, symbol: str, note: str = "", theme: str = "", style: str = "") -> str:
+    """Append ``symbol`` (and ``note``, ``theme``, ``style``) in the file's own format; a CSV
+    gets a Note / Theme / Style column if it needs one. Returns a one-line message."""
     path = Path(path)
     entry = parse_symbol(symbol)
     if entry is None:
@@ -223,6 +243,10 @@ def add(path: str | Path, symbol: str, note: str = "") -> str:
     if any(e.name == entry.name for e in parse(text)):
         return f"{entry.name} is already in {path.name}"
     kind = detect_format(text) if text.strip() else "csv"
+    if kind == "lines" and (theme or style) and not note:
+        first_cell = (_cells(next((x for x in text.splitlines() if x.strip()), "")) or [""])[0]
+        if first_cell.strip().lower() not in SYMBOL_COLUMNS and text.strip():
+            note = " ".join(x for x in (theme, style) if x)           # a plain list keeps them as its note
     first = next((x for x in text.splitlines() if x.strip()), "")
     if kind == "lines" and first and (_cells(first) or [""])[0].strip().lower() in SYMBOL_COLUMNS:
         kind = "csv"                                    # a one-column CSV with a Symbol header
@@ -230,21 +254,29 @@ def add(path: str | Path, symbol: str, note: str = "") -> str:
     if kind == "tradingview":
         token = f"{'BSE' if entry.exchange == 'BSE' else 'NSE'}:{entry.name.replace('-', '_')}"
         path.write_text(text.rstrip("\n") + ("," if text.strip() else "") + token + "\n", encoding="utf-8")
-        extra = " (TradingView lists have no notes)" if note else ""
+        extra = " (TradingView lists have no notes or themes)" if note or theme or style else ""
     elif kind == "csv" or not text.strip():
-        rows = list(csv.reader(io.StringIO(text))) if text.strip() else [["Symbol", "Note"]]
+        rows = list(csv.reader(io.StringIO(text))) if text.strip() else [["Symbol"]]
         header = rows[0]
         lower = [h.strip().lower() for h in header]
         sym = next(i for i, h in enumerate(lower) if h in SYMBOL_COLUMNS)
-        note_at = next((i for i, h in enumerate(lower) if h in NOTE_COLUMNS), None)
-        if note and note_at is None:                     # a Note column is added for it
-            header.append("Note")
-            note_at = len(header) - 1
-            rows = [header] + [r + [""] * (len(header) - len(r)) for r in rows[1:]]
+
+        def column(names: tuple, title: str, value: str) -> int | None:
+            at = next((i for i, h in enumerate(lower) if h in names), None)
+            if value and at is None:                     # a column is added for it
+                header.append(title)
+                lower.append(title.lower())
+                at = len(header) - 1
+            return at
+
+        at = {"note": column(NOTE_COLUMNS, "Note", note), "theme": column(THEME_COLUMNS, "Theme", theme),
+              "style": column(STYLE_COLUMNS, "Style", style)}
+        rows = [header] + [r + [""] * (len(header) - len(r)) for r in rows[1:]]
         new = [""] * len(header)
         new[sym] = _written(entry, _style_ns(text))
-        if note_at is not None:
-            new[note_at] = note
+        for key, value in (("note", note), ("theme", theme), ("style", style)):
+            if at[key] is not None:
+                new[at[key]] = value
         series_at = next((i for i, h in enumerate(lower) if h in SERIES_COLUMNS), None)
         if series_at is not None and entry.series:
             new[series_at] = entry.series
@@ -307,6 +339,8 @@ class Resolved:
     last: str | None = None               # last bar date (ISO)
     tried: list[str] = field(default_factory=list)
     bse_rows: int = 0                     # BSE bars spliced in front of the NSE ones (0: none)
+    nse_rows: int = 0                     # bars from NSE bhavcopies in the stored file (0: none)
+    history: str = ""                     # what the NSE bhavcopy backfill did, or why not
     splice: str = ""                      # what the splice did, or why it was refused
 
     @property
@@ -336,9 +370,10 @@ class Resolved:
     def as_dict(self) -> dict:
         e = asdict(self.entry)
         return dict(name=e["name"], exchange=e["exchange"], series=e["series"] or "", note=e["note"],
-                    given=e["given"], company=e["company"], ticker=self.ticker or "", symbol=self.symbol or "",
+                    given=e["given"], company=e["company"], theme=e["theme"], style=e["style"], ticker=self.ticker or "", symbol=self.symbol or "",
                     bars=self.bars, last=self.last or "", status=self.status, via_bse=self.via_bse,
-                    bse_rows=self.bse_rows, splice=self.splice, reason=self.reason)
+                    bse_rows=self.bse_rows, splice=self.splice, nse_rows=self.nse_rows, history=self.history,
+                    reason=self.reason)
 
 
 def tickers(entry: Entry) -> list[str]:
@@ -442,8 +477,80 @@ def resolve(entries: list[Entry], store, download: bool = True, series: dict[str
             LOGGER.warning("Curated list: download of %d tickers failed: %s", len(want), exc)
         downloaded.update(want)
     out = [done[e.name] for e in entries if e.name in done]
+    nse_history(out, store, plans, download=download)
     splice(out, store, download=download, downloaded=downloaded)
     return out
+
+
+def _pick(res: Resolved, store, plan: list[str]) -> None:
+    """Choose again from the stored files (no download): the first ticker with MIN_BARS bars,
+    else the longest; ``res`` changes only if that is better."""
+    best = (0, None, None)
+    for ticker in plan:
+        bars, last = _bars(store, ticker)
+        if bars >= MIN_BARS:
+            best = (bars, ticker, last)
+            break
+        if bars > best[0]:
+            best = (bars, ticker, last)
+    bars, ticker, last = best
+    if ticker and (bars >= MIN_BARS > res.bars or (res.bars < MIN_BARS and bars > res.bars) or ticker == res.ticker):
+        res.ticker, res.bars, res.last = ticker, bars, last
+
+
+def nse_history(resolved: list[Resolved], store, plans: dict[str, list[str]], download: bool = True) -> None:
+    """NSE bhavcopy history (pa_scanner/data/nse_history.py) for stocks whose NSE file has fewer
+    than FULL_BARS bars and that are in the latest bhavcopy (SME stocks Yahoo hardly covers),
+    in place: bars go into the stored NSE file (NAME-SM.NS for an SM stock without one), then
+    the stock is resolved again. No-op for stores without a bhavcopy cache (tests, offline)."""
+    from pa_scanner.data import nse_history as hist
+
+    provider = getattr(store, "nse_provider", None) if hasattr(store, "add_bhavcopy_history") else None
+    if provider is None or hist.cache_dir(provider) is None:
+        return
+    listed = hist.latest_symbols(provider)
+    todo: list[tuple[Resolved, str]] = []
+    for res in resolved:
+        entry = res.entry
+        if (entry.exchange == "BSE" and entry.name.isdigit()) or entry.name not in listed:
+            continue
+        nse = [t for t in plans.get(entry.name, []) if t.endswith(".NS")]
+        if not nse:
+            continue
+        stored = {t: _bars(store, t)[0] for t in nse}
+        target = max(nse, key=lambda t: (stored[t], -nse.index(t)))
+        if stored[target] == 0:
+            target = nse[-1] if entry.series else nse[0]          # NAME-SM.NS for an SM stock
+        if stored[target] < FULL_BARS:
+            todo.append((res, target))
+    if todo:
+        _backfill(todo, store, provider, plans, download)
+    patches = store._load_patches()
+    for res in resolved:                       # bhavcopy bars in the file, this run or earlier
+        if res.ticker and res.ticker.endswith(".NS"):
+            res.nse_rows = len(patches.get(store.ticker(res.ticker), []))
+
+
+def _backfill(todo: list[tuple[Resolved, str]], store, provider, plans: dict, download: bool) -> None:
+    from pa_scanner.data import nse_history as hist
+
+    days = hist.recent_sessions(store)
+    found, counts = hist.bars(provider, [res.entry.name for res, _ in todo], days, download=download)
+    if counts["downloaded"] or counts["failed"]:
+        LOGGER.info("NSE bhavcopies: %d downloaded, %d cached, %d not available",
+                    counts["downloaded"], counts["cached"], counts["failed"])
+    for res, target in todo:
+        rows = found.get(res.entry.name)
+        if rows is None:
+            res.history = "not in the cached NSE bhavcopies"
+            continue
+        try:
+            added, res.history = store.add_bhavcopy_history(target, rows, tolerance=hist.TOLERANCE)
+        except Exception as exc:                   # a bad file must not stop the run
+            LOGGER.warning("%s: NSE bhavcopy history not added: %s", target, exc)
+            res.history = f"not added: {exc}"
+            continue
+        _pick(res, store, plans[res.entry.name])
 
 
 def _nse_ticker(res: Resolved, store) -> str | None:
@@ -502,9 +609,11 @@ def summary(resolved: list[Resolved]) -> str:
     sme = sum(1 for r in found if r.entry.series)
     bse = sum(1 for r in found if r.via_bse)
     spliced = sum(1 for r in found if r.bse_rows)
+    nse = sum(1 for r in found if r.nse_rows >= MIN_BARS // 2 and r.ticker and r.ticker.endswith(".NS"))
     new = [r for r in found if r.status == "too new"]
     text = (f"{len(resolved):,} listed, {len(found):,} resolved ({sme} SME/BE, {bse} via BSE"
-            + (f", {spliced} with BSE history" if spliced else "") + ")")
+            + (f", {spliced} with BSE history" if spliced else "")
+            + (f", {nse} with NSE bhavcopy history" if nse else "") + ")")
     if new:
         text += f", {len(new)} too new"
     if missing:
@@ -526,23 +635,27 @@ def _num(a, i) -> float:
 
 
 def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) -> dict:
-    """{"events": [tags of what happened on the last bar], "close", "cloud_top"}.
+    """{"events": [tags of what happened on the last bar], "close", "cloud_top", "details"}.
 
     CHoCH up / BOS up today (swing or internal), band turned green (every EMA up today, not
     yesterday), cloud breakout (close above the cloud top today, not yesterday), EQL swept
     (low below yesterday's equal lows, close back above; "low swept" for a new sweep of the
     swing low), tapped bull OB (low into a bullish order block that yesterday's low did not
-    reach, close not below it)."""
+    reach, close not below it). ``details[tag]``: what pa_scanner/provisional.py needs for
+    the tag's levels (the bar, the structure, the order block, the swept level)."""
     i = len(prepared) - 1
     out: list[str] = []
+    details: dict[str, dict] = {}
     if i < 1:
-        return {"events": out, "close": float("nan"), "cloud_top": float("nan")}
+        return {"events": out, "close": float("nan"), "cloud_top": float("nan"), "details": details}
     for name in ("swing", "internal"):
         column = F.get(f"{name}_event")
         ev = "" if column is None or len(column) <= i else str(column[i] or "")
         if ev.endswith("_UP"):
             text = ev.replace("CHOCH", "CHoCH").replace("_UP", " up today")
-            out.append(text if name == "internal" else f"swing {text}")
+            tag = text if name == "internal" else f"swing {text}"
+            out.append(tag)
+            details[tag] = {"kind": "structure", "structure": name, "bar": i}
     low, close = prepared["low"].to_numpy(float), prepared["close"].to_numpy(float)
     cloud_top = float("nan")
     if band is not None and len(band) == len(prepared):
@@ -550,16 +663,21 @@ def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) ->
         up = band["up_count"].to_numpy(float)
         if n and up[i] >= n and up[i - 1] < n:
             out.append("band green")
+            details["band green"] = {"kind": "band", "bar": i}
         top = band["cloud_top"].to_numpy(float)
         cloud_top = float(top[i])
         if not math.isnan(top[i]) and not math.isnan(top[i - 1]) and close[i] > top[i] and close[i - 1] <= top[i - 1]:
             out.append("cloud breakout")
+            details["cloud breakout"] = {"kind": "cloud", "bar": i, "cloud_top": float(top[i])}
     eql = _num(F.get("eql", []), i - 1)
     sweep = F.get("liquidity_sweep_low")
     if not math.isnan(eql) and low[i] < eql < close[i]:
         out.append("EQL swept")
+        details["EQL swept"] = {"kind": "sweep", "bar": i, "level": eql}
     elif sweep is not None and bool(sweep[i]) and not bool(sweep[i - 1]):
         out.append("low swept")
+        first = max(0, i - SWEEP_BARS + 1)
+        details["low swept"] = {"kind": "sweep", "bar": first + int(low[first:i + 1].argmin())}
     for p in OB_SOURCES:
         top, bottom = _num(F.get(p + "top", []), i), _num(F.get(p + "bottom", []), i)
         prev_top = _num(F.get(p + "top", []), i - 1)
@@ -567,16 +685,31 @@ def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) ->
             continue
         if low[i] <= top and close[i] >= bottom and (math.isnan(prev_top) or low[i - 1] > prev_top):
             out.append("tapped bull OB")
+            details["tapped bull OB"] = {"kind": "ob", "bar": i, "ob_top": top, "ob_bottom": bottom,
+                                         "ob_source": p.rstrip("_")}
             break
-    return {"events": out, "close": float(close[i]), "cloud_top": cloud_top}
+    return {"events": out, "close": float(close[i]), "cloud_top": cloud_top, "details": details}
 
 
 # ---- pa curated --------------------------------------------------------------------------------------
 
-def show(resolved: list[Resolved], path: Path, session) -> str:
-    """`pa curated`: the list, each stock's data (stored files only), and the summary line."""
+NO_THEME = "(no theme)"
+
+
+def with_groups(entries: list[dict], rules) -> list[dict]:
+    """Each entry dict (Resolved.as_dict) gets theme_group and theme_short (pa_scanner/themes.py)."""
+    from pa_scanner.themes import group_of
+    for e in entries:
+        e["theme_group"], e["theme_short"] = group_of(e.get("theme", ""), rules)
+    return entries
+
+
+def show(resolved: list[Resolved], path: Path, session, rules=None) -> str:
+    """`pa curated`: the list grouped by theme group (largest group first, "(no theme)" last),
+    each stock's data (stored files only), and the summary line."""
     import datetime as dt
-    rows = []
+    from pa_scanner.themes import group_of
+    rows, groups = [], {}
     for n, r in enumerate(resolved, 1):
         last = dt.date.fromisoformat(r.last) if r.last else None
         status = r.status
@@ -588,12 +721,13 @@ def show(resolved: list[Resolved], path: Path, session) -> str:
             status += f" ({r.entry.series})"
         if r.bse_rows:
             status += f", +{r.bse_rows:,} BSE bars"
-        if status == "not found":
-            status += f": {r.reason}"
-        rows.append([str(n), r.entry.name, r.entry.company[:26], r.entry.note[:24], r.ticker or "-",
-                     f"{r.bars:,}" if r.ticker else "-", f"{last:%a} {last.day} {last:%b}" if last else "-", status])
-    header = ["#", "STOCK", "NAME", "NOTE", "DATA", "BARS", "LAST BAR", "STATUS"]
-    for k in (3, 2):                                   # no empty NAME / NOTE column
+        group = group_of(r.entry.theme, rules or [])[0] or NO_THEME
+        groups.setdefault(group, []).append(len(rows))
+        rows.append([str(n), r.entry.name, r.entry.company[:26], r.entry.style[:22], r.entry.note[:24],
+                     r.ticker or "-", f"{r.bars:,}" if r.ticker else "-",
+                     f"{last:%a} {last.day} {last:%b}" if last else "-", status])
+    header = ["#", "STOCK", "NAME", "STYLE", "NOTE", "DATA", "BARS", "LAST BAR", "STATUS"]
+    for k in (4, 3, 2):                                # no empty NAME / STYLE / NOTE column
         if not any(x[k] for x in rows):
             header.pop(k)
             rows = [x[:k] + x[k + 1:] for x in rows]
@@ -603,8 +737,16 @@ def show(resolved: list[Resolved], path: Path, session) -> str:
     def line(cells):
         return "  ".join(c.rjust(w) if k in right else c.ljust(w) for k, (c, w) in enumerate(zip(cells, widths))).rstrip()
 
-    out = [f"MY CURATED STOCKS | {path} | {len(resolved):,} stocks", line(header)] + [line(x) for x in rows]
-    out += ["", f"Curated: {summary(resolved)}",
+    out = [f"MY CURATED STOCKS | {path} | {len(resolved):,} stocks", line(header)]
+    order = sorted(groups, key=lambda g: (g == NO_THEME, -len(groups[g]), g))
+    for group in order:
+        out += ["", f"{group} ({len(groups[group])})"] + [line(rows[k]) for k in groups[group]]
+    lost: dict[str, list[str]] = {}
+    for r in resolved:
+        if not r.ticker:
+            lost.setdefault(r.reason, []).append(r.entry.name)
+    out += [""] + [f"Not found, {reason}: {', '.join(names)}." for reason, names in lost.items()]
+    out += [f"Curated: {summary(resolved)}",
             "Data: stored files only (`pa` downloads what is missing). "
-            "Edit: pa curated add SYMBOL [note] | pa curated remove SYMBOL"]
+            "Edit: pa curated add SYMBOL [theme] [style] | pa curated remove SYMBOL"]
     return "\n".join(out)

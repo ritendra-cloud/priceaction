@@ -11,7 +11,7 @@ import pytest
 
 import pa_scanner.cli as cli
 import pa_scanner.config as config
-from pa_scanner import daily, journal, zones
+from pa_scanner import daily, journal, tables, zones
 from pa_scanner.data.calendar import latest_completed_session
 from test_cards import candidate, frame
 from test_zones import last
@@ -121,14 +121,15 @@ def test_daily_sections_in_order():
         "4. DISCOUNT ZONES, TURNING UP", "5. JOURNAL"]
     assert "1. PRICE ACTION + SMC SETUPS (2)" in text and "TURNING UP (2)" in text
     jk = next(x for x in lines if re.match(r"\s*\d+\s+JKCEMENT ", x) and "%" in x and "/30" not in x)   # zone row
-    assert jk.rstrip().endswith("1")                                    # ALSO: in section 1 too
+    assert re.search(r"\s1\s+-$", jk.rstrip())                         # ALSO: in section 1 too; no levels
     journal_part = text.split("5. JOURNAL")[1].split("Detail:")[0].strip().splitlines()[1:]
     assert len(journal_part) == 2
     assert journal_part[0].startswith("Open paper trades: 2 (1 waiting); since the last run 1 filled, "
                                       "1 hit T1, 0 hit T2, 1 stopped.")
     assert journal_part[1].endswith("Too early to judge (12 closed of ~100 needed).")
     assert lines[-1] == "Detail: pa stock SYMBOL | record: pa take/skip SYMBOL"
-    assert max(len(x) for x in lines) <= 130
+    assert lines[3].startswith("TODAY'S FOCUS - shortlist to check on the chart, not advice.")
+    assert max(len(x) for x in lines) <= tables.LINE_WIDTH
 
 
 def test_journal_changes_since_last_run():
