@@ -319,15 +319,22 @@ def scan(
         named = symbols is None
         symbols = load_universe(settings.universe) if named else symbols
         always = list(dict.fromkeys(always or []))
+        before = len(symbols)
         if always:
-            symbols, extra = merge_symbols(symbols, always)
+            symbols, _ = merge_symbols(symbols, always)
         try:
             listing = listing_dates()
         except Exception as exc:                 # listing dates only refine the completeness check
             LOGGER.debug("No listing dates: %s", exc)
             listing = {}
+        # "2,447 stocks in all_nse (180 curated: 162 already in all_nse, 18 added)": the added
+        # ones are what the total grew by (a curated SPELS.BO replacing the universe's SPELS is
+        # already in, under another ticker)
+        where = settings.universe if named else "the list"
+        added = max(len(symbols) - before, 0)
         step.ok(f"{len(symbols):,} stocks" + (f" in {settings.universe}" if named else "")
-                + (f" + {extra:,} curated" if always and extra else ""))
+                + (f" ({len(always):,} curated: {len(always) - added:,} already in {where}, {added:,} added)"
+                   if always else ""))
     relaxed = dataclasses.replace(settings, min_price=0.0, min_avg_turnover_cr=0.0,
                                   min_bars=CURATED_MIN_BARS, disabled_source=settings.disabled_source)
     always_set = set(always)

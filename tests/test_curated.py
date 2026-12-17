@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
+import re
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from pa_scanner import config, curated, daily, journal, tables, zones
+from pa_scanner import config, curated, daily, journal, scanner, tables, zones
 from pa_scanner.config import DAILY_DEFAULTS
+from pa_scanner.progress import Reporter
 from pa_scanner.scanner import merge_symbols, scan
 from test_band_cloud import band_row
 from test_cards import candidate, frame
@@ -210,6 +213,26 @@ def test_curated_stocks_bypass_price_turnover_and_min_bars(store):  # noqa: F811
     assert mine.attrs["skipped"] == {"too_few_bars": 1, "stale": 1}      # under 60 bars; no session bar
     assert merge_symbols(["HAL", "SPELS", "EFFWA"], ["SPELS.BO", "EFFWA-SM", "NEW"]) == (
         ["HAL", "SPELS.BO", "EFFWA-SM", "NEW"], 3)
+
+
+def test_universe_line_counts_every_curated_stock(store, monkeypatch):  # noqa: F811
+    """The line adds up: universe + the curated stocks not in it = the total; the curated
+    stocks already in the universe (S1, S2, and SHORT.BO for SHORT) are counted too."""
+    daily_store, _frames = store
+    monkeypatch.setattr(scanner, "load_universe", lambda name: ["S0", "S1", "S2", "SHORT"])
+
+    def line(**kw):
+        stream = io.StringIO()
+        scan(settings(universe="all_nse"), update=False, store=daily_store, backtest=False,
+             reporter=Reporter(stream=stream, compact=True), **kw)
+        return re.sub(r" \(\d+(\.\d)?s\)$", "", stream.getvalue().splitlines()[0])
+
+    assert line(always=["S1", "S2", "SHORT.BO", "PENNY", "OLD"]) == (
+        "✓ Universe loaded: 6 stocks in all_nse (5 curated: 3 already in all_nse, 2 added)")
+    assert line(always=["S1"]) == "✓ Universe loaded: 4 stocks in all_nse (1 curated: 1 already in all_nse, 0 added)"
+    assert line() == "✓ Universe loaded: 4 stocks in all_nse"
+    assert line(symbols=["S0", "S1"], always=["S1", "PENNY"]) == (
+        "✓ Universe loaded: 3 stocks (2 curated: 1 already in the list, 1 added)")
 
 
 # ---- today's events -------------------------------------------------------------------------------------------
