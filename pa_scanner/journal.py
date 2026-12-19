@@ -30,6 +30,9 @@ curated: "true" for rows of a stock in your curated list (pa_scanner/curated.py)
 "false"; the same rows and dedupe as without the list. Older rows have it blank.
 theme_group: the curated stock's theme group (pa_scanner/themes.py, e.g. "Defence &
 aerospace"), blank for other stocks and older rows: which themes' signals worked.
+list: the other watch lists the stock is in (config [[lists]], pa_scanner/lists.py; the
+curated list has its own column), " | " between two, e.g. "Video picks"; blank for other
+stocks and older rows. `pa journal` shows one group per list name.
 
 Baseline: each scan day also adds 5 random liquid stocks (they passed the
 same skip checks as the scan; curated stocks scanned only thanks to their
@@ -99,7 +102,7 @@ ENTRY_COLUMNS = [
     "added_on", "kind", "symbol", "setup", "signal_date", "side", "setups", "confluence",
     "close", "entry", "stop", "t1", "t2", "t3", "t3_basis", "expiry", "qty", "risk_pct",
     "filters", "n_filters", "pa", "smc", "ob", "total", "tags", "provider", "data_date", "rule_ok", "curated",
-    "theme_group",
+    "theme_group", "list",
 ]
 RATING_COLUMNS = ["pa", "smc", "ob", "total", "tags"]      # added later: older rows keep blanks
 DECISION_COLUMNS = ["my_take", "my_note"]
@@ -243,7 +246,7 @@ def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[d
             "n_filters": str(int(c.get("n_filters", 0) or 0)),
             **{k: _int(c.get(k)) for k in ("pa", "smc", "ob", "total")},
             "tags": "" if pd.isna(c.get("tags", "")) else str(c.get("tags", "")), "provider": provider,
-            "data_date": session, "rule_ok": _flag(c.get("rule_ok", True)), "curated": "false", "theme_group": "",
+            "data_date": session, "rule_ok": _flag(c.get("rule_ok", True)), "curated": "false", "theme_group": "", "list": "",
             "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
@@ -280,7 +283,7 @@ def random_rows(store, eligible: list[str], session: str, provider: str, ctx: pd
             "risk_pct": f"{(entry - stop) / entry * 100:.2f}", "filters": " ".join(passed),
             "n_filters": str(len(passed)), **{k: str(score[k]) for k in ("pa", "smc", "ob", "total")},
             "tags": score["tags"], "provider": provider, "data_date": session, "rule_ok": "true",
-            "curated": "false", "theme_group": "", "my_take": "", "my_note": "", "status": "pending",
+            "curated": "false", "theme_group": "", "list": "", "my_take": "", "my_note": "", "status": "pending",
         })
     return rows
 
@@ -312,7 +315,7 @@ def provisional_rows(zone_rows: pd.DataFrame | None, candidates: pd.DataFrame) -
             "expiry": str(provisional.EXPIRY), "qty": "", "risk_pct": f"{lv['sl_pct']:.2f}", "filters": "",
             "n_filters": "0", "pa": "", "smc": "", "ob": "", "total": "" if lv["score"] is None else str(lv["score"]),
             "tags": " | ".join([*lv["flags"], *lv["how"]]), "provider": provider, "data_date": session,
-            "rule_ok": "true", "curated": "false", "theme_group": "", "my_take": "", "my_note": "",
+            "rule_ok": "true", "curated": "false", "theme_group": "", "list": "", "my_take": "", "my_note": "",
             "status": "pending",
         })
     return out
@@ -371,9 +374,20 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
     prov = _screen(list(provisional or []), seen, trades, levels_cfg, skipped)
     mine = {bare(e["symbol"]): e.get("theme_group", "")
             for e in (attrs.get("curated") or {}).get("entries") or [] if e.get("symbol")}
+    member: dict[str, list[str]] = {}
+    themes: dict[str, str] = {}
+    for info in attrs.get("lists") or []:
+        for e in info.get("entries") or []:
+            if not e.get("symbol"):
+                continue
+            themes.setdefault(bare(e["symbol"]), e.get("theme_group", "") or "")
+            if not info.get("curated") and info.get("name") not in member.get(bare(e["symbol"]), []):
+                member.setdefault(bare(e["symbol"]), []).append(info["name"])
     for r in new + early_new + baseline + prov:
-        r["curated"] = "true" if bare(r["symbol"]) in mine else "false"
-        r["theme_group"] = mine.get(bare(r["symbol"]), "")
+        name = bare(r["symbol"])
+        r["curated"] = "true" if name in mine else "false"
+        r["theme_group"] = mine.get(name, "") or themes.get(name, "")
+        r["list"] = " | ".join(member.get(name, []))
     if new or early_new or baseline or prov:
         _append(new + early_new + baseline + prov, path)
     return {"signals": len(new), "early": len(early_new), "random": len(baseline), "provisional": len(prov),
@@ -647,20 +661,26 @@ def closed_r(rows: pd.DataFrame, old: bool = False) -> pd.Series:
     return rows["r_scaled"].dropna()
 
 
-def module_rows(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
-    """(GROUP, rows) in the order of the `pa journal` table."""
+def module_rows(df: pd.DataFrame, watch: tuple[str, ...] | list[str] = ()) -> list[tuple[str, pd.DataFrame]]:
+    """(GROUP, rows) in the order of the `pa journal` table. ``watch``: the configured watch
+    lists other than the curated one, each a group even before it has a row."""
     mod = df.apply(lambda r: module(r.to_dict()), axis=1) if len(df) else pd.Series(dtype=str)
     out = [(name, df[mod == name]) for name in MODULES if name != "random baseline"]
     out.append(("curated", df[(df.curated == "true") & (mod != "random baseline")]))
+    cells = df["list"].fillna("") if "list" in df else pd.Series("", index=df.index)
+    names = list(dict.fromkeys([*watch, *(n.strip() for cell in cells for n in str(cell).split("|") if n.strip())]))
+    for name in names:                                      # one group per watch list
+        inside = cells.map(lambda c, n=name: n in [x.strip() for x in str(c).split("|")]).astype(bool)
+        out.append((name, df[inside & (mod != "random baseline")]))
     out.append(("random baseline", df[mod == "random baseline"]))
     out.append(("all but random", df[mod != "random baseline"]))
     return out
 
 
-def module_table(df: pd.DataFrame, old: bool = False) -> list[str]:
+def module_table(df: pd.DataFrame, old: bool = False, watch: tuple[str, ...] | list[str] = ()) -> list[str]:
     """GROUP | LOGGED | FILLED | CLOSED | WIN% | AVG R | PF (R = r_scaled, see closed_r)."""
     table = [["GROUP", "LOGGED", "FILLED", "CLOSED", "WIN%", "AVG R", "PF"]]
-    for name, g in module_rows(df):
+    for name, g in module_rows(df, watch):
         r = closed_r(g, old)
         wins, losses = r[r > 0].sum(), -r[r < 0].sum()
         pf = "-" if not len(r) else f"{wins / losses:.2f}" if losses > 0 else "inf"
@@ -675,7 +695,8 @@ def module_table(df: pd.DataFrame, old: bool = False) -> list[str]:
     return out
 
 
-def report(path: str | Path = JOURNAL_FILE) -> str:
+def report(path: str | Path = JOURNAL_FILE, watch: tuple[str, ...] | list[str] = ()) -> str:
+    """The `pa journal` text. ``watch``: the watch lists other than the curated one (a group each)."""
     path = Path(path)
     df = frame(path)
     if df.empty:
@@ -688,7 +709,7 @@ def report(path: str | Path = JOURNAL_FILE) -> str:
             f"{len(df):,} rows logged, {len(bad):,} invalid (kept, not counted: {why or 'none'})", ""]
     head += ["AFTER the audit: valid rows; CLOSED = scaled position fully out; "
              "R = (exit - fill - 0.1% cost) / (entry - SL)"]
-    head += module_table(valid)
+    head += module_table(valid, watch=watch)
     nonrandom = valid[valid.kind != RANDOM]
     still = nonrandom[(nonrandom.status == "open") & nonrandom.r_scaled.isna()]
     past_t1 = int((still.r_t1 > 0).sum())

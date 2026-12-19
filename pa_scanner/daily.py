@@ -1,14 +1,15 @@
 """`pa`: the whole daily routine in one command, settings from config.toml [daily].
 
-    0) curated list       (pa_scanner/curated.py: config [curated] file, each stock's
-                          ticker found; one "Curated" step line)
+    0) watch lists        (pa_scanner/lists.py: config [[lists]], [curated] first; each
+                          stock's ticker found, by company name when its symbol has no
+                          data; one step line per list: "Curated", "Video picks")
     a) data update        (the scan's own update: pa_scanner.scanner.scan; the curated
                           stocks are always scanned, without the price / turnover filters)
     b) journal update     (outcomes of earlier signals; today's signals recorded, rows of
                           curated stocks with curated = true; ZONE / EVENT provisional levels
                           as kind "provisional")
-    c) one compact table per module (pa_scanner/tables.py): 0 my curated stocks,
-       1 price action + SMC setups, 2 early accumulation, 3 band + cloud pullbacks,
+    c) one compact table per module (pa_scanner/tables.py): 0 my curated stocks (and
+       0b, 0c, ... one section per other watch list), 1 price action + SMC setups, 2 early accumulation, 3 band + cloud pullbacks,
        4 discount zones turning up, 5 journal (2 lines); each section also as CSV in
        output/<date>/
 
@@ -40,8 +41,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, provisional, tables, themes, zones
+from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, lists, provisional, tables, themes, zones
 from pa_scanner.config import load_curated, load_footprints, load_section, load_view
+from pa_scanner.data.bse import bse_ticker
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.terminal import (
@@ -59,9 +61,12 @@ pa skip SYMBOL [note]   record that you passed on it
 pa journal              how the paper trades have done so far
 pa curated              your curated list (config.toml [curated] file) and each stock's data
 pa curated add SYMBOL [theme] [style]   /   pa curated remove SYMBOL
+pa list                 every watch list (config.toml [[lists]]) and its counts
+pa list "Video picks"   one list and each stock's data
+pa list "Video picks" add SYMBOL [call]   /   pa list "Video picks" remove SYMBOL
 pa help                 this sheet
 Settings (rows per section, capital, universe, level check, focus block, ...) live in config.toml
-in the project folder: [daily], [levels], [early], [focus], [journal], [curated], [footprints]."""
+in the project folder: [daily], [levels], [early], [focus], [journal], [curated], [[lists]], [footprints]."""
 
 
 @dataclasses.dataclass
@@ -102,6 +107,47 @@ def cache_key(settings, daily: dict, session: dt.date, early_cfg: dict | None = 
         "universe": universe_hash(settings.universe), "curated": sorted(always or []),
         "spliced": sorted(splice or []), "code": code_version(),
     }, default=str))
+
+
+def resolve_lists(store, reporter, watch: list, download: bool) -> tuple[list, dict, list[dict]]:
+    """(resolved stocks of every list, the curated list's info, one info per list) for the
+    watch lists ``watch`` (lists.load): one step line per list with a file ("Curated" for
+    the curated list, else its name). A stock's theme comes from any list that has one."""
+    directory = None
+    infos, resolved_all = [], []
+    for wl in watch:
+        path = wl.path
+        info = {"file": str(path), "entries": [], "summary": "", "max_rows": wl.max_rows, "name": wl.name,
+                "show": wl.show, "show_watch": wl.show_watch, "about": wl.about, "points": wl.points,
+                "why": wl.why, "curated": wl.curated, "label": wl.label, "key": wl.key}
+        infos.append(info)
+        if not path.exists():
+            continue
+        with reporter.step("Curated" if wl.curated else wl.name) as step:
+            entries = curated.read_list(path)
+            if directory is None and any(e.company for e in entries):
+                directory = lists.make_directory(download)
+            resolved, written = lists.resolve_list(wl, store, download=download, directory=directory)
+            info["resolved"] = resolved
+            info["summary"] = lists.summary(resolved, curated_style=wl.curated, written=written)
+            resolved_all += resolved
+            step.ok(info["summary"])
+    themes_by = {}
+    for info in infos:
+        for r in info.get("resolved") or []:
+            if r.symbol and r.entry.theme:
+                themes_by.setdefault(r.symbol, r.entry.theme)
+    rules = None
+    for wl, info in zip(watch, infos):
+        resolved = info.pop("resolved", None) or []
+        if rules is None:
+            rules = themes.load_rules(themes.groups_path({"theme_groups": wl.theme_groups}))
+        for r in resolved:
+            if not r.entry.theme and r.symbol in themes_by:
+                r.entry.theme = themes_by[r.symbol]
+        info["entries"] = curated.with_groups([r.as_dict() for r in resolved], rules)
+    cur = next((i for i in infos if i["curated"]), None)
+    return resolved_all, cur or {"file": "", "entries": [], "summary": "", "max_rows": 0}, infos
 
 
 def resolve_curated(store, reporter, cfg: dict, download: bool) -> tuple[list, dict]:
@@ -183,22 +229,26 @@ def journal_changes(before: list[dict], after: list[dict]) -> dict:
 def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = True, patch_nse: bool = False,
         refresh: bool = False, journal_path: Path | None = None, record: bool = True,
         fresh: bool = False, early_cfg: dict | None = None, curated_cfg: dict | None = None,
-        journal_cfg: dict | None = None) -> DailyResult:
-    """0) the curated list, a) + c) + d) in one scan (or the cache), then b) the journal.
+        journal_cfg: dict | None = None, lists_cfg: list | None = None) -> DailyResult:
+    """0) the watch lists, a) + c) + d) in one scan (or the cache), then b) the journal.
     ``fresh``: ignore the cache; ``refresh``: also download every symbol again. ``early_cfg``:
-    config [footprints], ``curated_cfg``: config [curated], ``journal_cfg``: config [journal],
-    ``daily["view"]``: config.load_view() (each read from config.toml if None)."""
+    config [footprints], ``curated_cfg``: config [curated], ``lists_cfg``: the watch lists
+    (lists.load; from config.toml with ``curated_cfg`` as [curated] if None), ``journal_cfg``:
+    config [journal], ``daily["view"]``: config.load_view() (each read from config.toml if None)."""
     out_dir = Path(out_dir)
     session = latest_completed_session(store.clock())
     early_cfg = load_footprints() if early_cfg is None else early_cfg
     curated_cfg = load_curated() if curated_cfg is None else curated_cfg
+    watch = lists.load(curated_cfg=curated_cfg) if lists_cfg is None else lists_cfg
     journal_cfg = load_section("journal") if journal_cfg is None else journal_cfg
     view = daily.get("view") or load_view()
     levels_cfg = view["levels"]
-    resolved, curated_info = resolve_curated(store, reporter, curated_cfg, download=update)
-    always = [r.symbol for r in resolved if r.status == "ok"]
-    splice = [r.symbol for r in resolved if r.status == "ok" and r.bse_rows]
-    key = cache_key(settings, daily, session, early_cfg, always, splice, levels_cfg)
+    resolved, curated_info, list_infos = resolve_lists(store, reporter, watch, download=update)
+    always = list(dict.fromkeys(r.symbol for r in resolved if r.status == "ok"))
+    splice = {r.symbol: (r.former or bse_ticker(r.symbol)) for r in resolved
+              if r.status == "ok" and (r.bse_rows or r.former_rows)}
+    key = cache_key(settings, daily, session, early_cfg, always,
+                    [s if v == bse_ticker(s) else f"{s}<{v}" for s, v in splice.items()], levels_cfg)
     path = cache_path(out_dir, session)
     started = reporter.clock()
     cached = None if (refresh or fresh) else load_cache(path, key)
@@ -206,6 +256,7 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     if cached is not None:
         candidates, rows, saved_at = cached
         candidates.attrs["curated"] = curated_info
+        candidates.attrs["lists"] = list_infos
     else:
         failures_before = reporter.failures_shown
         try:
@@ -214,12 +265,14 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
                 risk_per_trade_pct=daily["risk_pct"], max_position_pct=daily["max_position_pct"],
                 patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh,
                 early_cfg=early_cfg, scan_step=False, always=always,
-                splice=splice, levels_cfg=levels_cfg)
+                splice=splice if any(v != bse_ticker(k) for k, v in splice.items()) else list(splice),
+                levels_cfg=levels_cfg)
         except Exception as exc:
             if reporter.failures_shown == failures_before:     # not already a ✗ line (update steps)
                 reporter.failed("Scan", f"{type(exc).__name__}: {exc}")
             raise
         candidates.attrs["curated"] = curated_info
+        candidates.attrs["lists"] = list_infos
         save_cache(path, key, candidates, rows)
         started = candidates.attrs.get("scan_started", started)
     reporter.done("Scan", scan_text(DailyResult(candidates, rows, {}), daily, saved_at if cached else None),
@@ -257,8 +310,17 @@ def scan_text(result: DailyResult, daily: dict, reused_from: str | None = None) 
     counts = {k: len(v[2]) for k, v in tables.sections(result, daily).items() if isinstance(k, int)}
     text = (f"{result.candidates.attrs.get('scanned', 0):,} stocks, {counts.get(1, 0):,} setups, "
             f"{counts.get(2, 0):,} early, {counts.get(3, 0):,} band, {counts.get(4, 0):,} zones")
-    if (result.candidates.attrs.get("curated") or {}).get("entries"):
-        text += f", {len(tables.curated_rows(result, daily)):,} curated"
+    attrs = result.candidates.attrs
+    if tables.list_infos(attrs):
+        for lv in tables.list_views(result, daily, tables.sections(result, daily)):
+            info = lv["info"]
+            if not info.get("entries"):
+                continue
+            if info.get("curated"):
+                text += f", {len(lv['rows']):,} curated"
+            else:
+                firing = sum(1 for r in lv["all"] if r["what"] != tables.QUIET)
+                text += f", {info['name']} {firing} of {len(info['entries'])} with a signal"
     if reused_from is not None:
         return f"reused the results saved at {reused_from} (same data and settings), {text}; pa --fresh to rescan"
     return text
@@ -345,10 +407,12 @@ def trend_lines(prepared: pd.DataFrame, ema_set: str = "20-60") -> list[str]:
 def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, color: bool = False,
                  max_position_pct: float | None = 20, skip_note: str | None = None,
                  trend: list[str] | None = None, footprints: list[str] | None = None,
-                 capital: float | None = None, risk_pct: float = 1.0, levels_cfg: dict | None = None) -> str:
-    """The one place for detail: zone, structure, order blocks, liquidity, trend (band,
-    cloud, trendlines, MTF grid), footprints, and the full card of every module that
-    fires today (price action / SMC, band + cloud, early accumulation)."""
+                 capital: float | None = None, risk_pct: float = 1.0, levels_cfg: dict | None = None,
+                 list_lines: list[str] | None = None) -> str:
+    """The one place for detail: the watch lists it is in (``list_lines``: Call, When, Note;
+    lists.stock_lines), zone, structure, order blocks, liquidity, trend (band, cloud,
+    trendlines, MTF grid), footprints, and the full card of every module that fires today
+    (price action / SMC, band + cloud, early accumulation)."""
     name = stock(symbol.upper())
     session = dt.date.fromisoformat(candidates.attrs["session"])
     match = rows[rows["symbol"] == name] if not rows.empty else rows
@@ -360,11 +424,13 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             out.append(f"{name}: {skip_note}; the daily run skips this stock.")
         out.append(f"{name}: no zone data" + (f" ({reason})." if reason else
                                                " (no confirmed LuxAlgo swing range in the bars available)."))
+        out += list_lines or []
     else:
         r = match.iloc[0]
         out.append(_paint(f"{name}  |  {cards.long_day(session)}  |  close {fmt_inr(r['close'])}", BOLD, color))
         if skip_note:
             out.append(_paint(f"Note: {skip_note}; the daily run skips this stock.", YELLOW, color))
+        out += list_lines or []
 
         def ob(side: str) -> str:
             if not r[f"{side}_ob_source"]:

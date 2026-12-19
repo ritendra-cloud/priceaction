@@ -69,7 +69,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, curated, early, focus, journal, levels, provisional, zones
+from pa_scanner import cards, curated, early, focus, journal, levels, lists, provisional, zones
 from pa_scanner.config import EARLY_DEFAULTS, FOCUS_DEFAULTS, LEVELS_DEFAULTS
 from pa_scanner.data.calendar import next_nse_session
 from pa_scanner.engine import band_cloud
@@ -88,6 +88,7 @@ ZONE_COLUMNS = ["#", "STOCK", "CLOSE", "POS%", "RANGE", "TO BOTTOM", "TO EQ", "S
 NOT_PROVEN = "Not proven to make money: shortlist only, check the chart."
 FOOTER = "Detail: pa stock SYMBOL | record: pa take/skip SYMBOL"
 CURATED_FOOTER = " | * = in your curated list (pa curated)"
+LISTS_FOOTER = " | * = in one of your watch lists (pa list)"
 CURATED_TITLE = "MY CURATED STOCKS"
 CURATED_FILE = "curated.csv"
 CURATED_COLUMNS = ["#", "STOCK", "THEME", "CLOSE", "NOTE", "WHAT", "ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3",
@@ -537,10 +538,12 @@ def _reason(r: dict, limit: int) -> str:
 
 def _cell(n: int, r: dict, column: str, key, groups: dict, marks: set[str] | None,
           reason_limit: int, flags_limit: int) -> str:
-    if r.get("what") in NO_TRADE and column in PRICE_COLUMNS and not r.get("provisional"):
+    if r.get("what") in (*NO_TRADE, QUIET) and column in PRICE_COLUMNS and not r.get("provisional"):
         return ""
     if column == "#":
         return str(n)
+    if column == "CALL":
+        return str(r.get("call") or "")[:5]
     if column == "STOCK":
         return r["symbol"] + ("*" if marks and r["symbol"] in marks else "")
     if column == "NOTE":
@@ -600,7 +603,7 @@ def trade_table(rows: list[dict], key, groups: dict, color: bool = False, marks:
     for cs, r in zip(body, rows):
         text = _line(cs, widths, right, gaps)
         if color:
-            if r["style"] == "watch":
+            if r["style"] == "watch" or r.get("dim"):
                 text = _paint(text, DIM, True)
             else:
                 start = widths[0] + gaps[1]
@@ -653,7 +656,30 @@ def zone_table(rows: pd.DataFrame, key, groups: dict, color: bool = False,
     return out
 
 
-# ---- section 0: my curated stocks -----------------------------------------------------------------
+# ---- section 0: your watch lists (my curated stocks, video picks, ...) -------------------------------
+
+LIST_COLUMNS = ["#", "STOCK", "CALL", "CLOSE", "WHAT", "ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3", "REASON",
+                "FLAGS", "ALSO"]                 # a show = "all" list
+QUIET = "-"                                      # WHAT of a show = "all" row with no signal today
+LIST_DEFAULT = {"name": "My curated stocks", "show": "firing", "max_rows": 0, "show_watch": True, "about": "",
+                "points": 2, "why": "curated", "curated": True, "label": "0", "key": "curated"}
+
+
+def list_infos(attrs: dict) -> list[dict]:
+    """attrs["lists"]: one dict per watch list in display order (pa_scanner/daily.py
+    resolve_lists), or the curated list alone (attrs["curated"]) for older results."""
+    infos = attrs.get("lists")
+    if infos:
+        return list(infos)
+    cur = attrs.get("curated")
+    if cur and cur.get("entries"):
+        return [{**LIST_DEFAULT, **cur, "curated": True}]
+    return []
+
+
+def curated_info(attrs: dict) -> dict | None:
+    return next((x for x in list_infos(attrs) if x.get("curated")), None)
+
 
 def curated_entries(attrs: dict) -> list[dict]:
     """attrs["curated"]["entries"]: one dict per listed stock (curated.Resolved.as_dict)."""
@@ -661,8 +687,8 @@ def curated_entries(attrs: dict) -> list[dict]:
 
 
 def curated_marks(attrs: dict) -> set[str]:
-    """The curated stocks as sections 1-4 name them (RELIANCE, ASMTEC.BO, EFFWA-SM)."""
-    return {stock(e["symbol"]) for e in curated_entries(attrs) if e.get("symbol")}
+    """The stocks of every watch list as sections 1-4 name them (RELIANCE, ASMTEC.BO, EFFWA-SM)."""
+    return {stock(e["symbol"]) for info in list_infos(attrs) for e in info.get("entries") or [] if e.get("symbol")}
 
 
 def _score_key(what: str, row) -> float:
@@ -694,15 +720,82 @@ def _main_tags(what: str, row) -> list[str]:
     return list(row["reason"])
 
 
-def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
-    """Section 0: one row per curated stock with a signal (sections 1-4) or a new event today,
-    in WHAT_ORDER, rows inside their rule first, then by score (see the module docstring)."""
+def state_tag(zone, ev: dict | None) -> str:
+    """REASON of a watch-list stock with no signal today: one short tag from what the scan
+    computed (the zone row: structure, zone, order blocks; the 20 EMA: curated.events).
+    In this order: downtrend (swing structure down), below 20 EMA, in discount, no turn yet
+    (discount / lower half without the turn of section 4), in bull OB, no trigger, above OB,
+    no setup, in premium, no setup, no setup."""
+    ev = ev or {}
+    state = ev.get("state") or {}
+    close = ev.get("close", float("nan"))
+    if zone is not None and (close is None or pd.isna(close)):
+        close = zone.get("close", float("nan"))
+    if zone is not None and int(zone.get("swing_bias") or 0) == -1:
+        return "downtrend"
+    ema = state.get("ema", float("nan"))
+    if ema is not None and not pd.isna(ema) and not pd.isna(close) and close < ema:
+        return "below 20 EMA"
+    if zone is None:
+        return "no setup"
+    if zone.get("zone") in ("Discount", "Lower half"):
+        return "in discount, no turn yet"
+    if zone.get("bull_ob_source"):
+        return "in bull OB, no trigger" if bool(zone.get("bull_ob_inside")) else "above OB, no setup"
+    if zone.get("zone") == "Premium":
+        return "in premium, no setup"
+    return "no setup"
+
+
+def _zone_by_stock(result) -> dict:
+    z = getattr(result, "zone_rows", None)
+    if z is None or not len(z) or "symbol" not in z:
+        return {}
+    return {stock(r["symbol"]): r for r in z.to_dict("records")}
+
+
+def _quiet_row(e: dict, name: str, reason: str, close, flags: list[str] | None = None) -> dict:
+    """A show = "all" row with no signal: blank prices, WHAT "-", REASON the state."""
+    close = float("nan") if close is None else float(close)
+    return dict(symbol=name, entry=float("nan"), sl=float("nan"), sl_pct=float("nan"), t1=float("nan"),
+                t2=float("nan"), t3=float("nan"), score="-", reason=[reason], flags=list(flags or []), alert=False,
+                rule_ok=True, style="setup", csv={"state": reason}, close=close, invalid="", hidden="")
+
+
+def _not_scanned(e: dict, attrs: dict, session: dt.date) -> str:
+    """Why a listed stock has no row today ("" when it was scanned)."""
+    if e.get("status") == "not found":
+        check = e.get("name_check") or ""
+        return check if check.startswith("name") else "not found"
+    if e.get("status") == "too new":
+        return f"too new: {e.get('bars', 0)} bars"
+    skipped = next((r for r in attrs.get("skipped_rows") or [] if r["symbol"] == e.get("symbol")), None)
+    if skipped is not None:
+        return (f"no bar for {cards.short_day(session)}" if skipped["reason"] == "stale"
+                else f"not scanned: {skipped['detail']}")
+    if e.get("symbol") not in set(attrs.get("eligible") or []):
+        return "not scanned"
+    return ""
+
+
+def list_rows(result, daily: dict, secs: dict | None = None, info: dict | None = None) -> list[dict]:
+    """The rows of one watch list (default: the curated list). show = "firing": one row per
+    stock with a signal (sections 1-4) or a new event today, in WHAT_ORDER, rows inside their
+    rule first, then by score. show = "all": a row for every listed stock, those with a valid
+    entry first (by TO ENT: 0% and up, closest first, then the ones already above it), then
+    the rest in list order with WHAT "-" and REASON from state_tag (or why it was not scanned)."""
     attrs = result.candidates.attrs
-    entries = [e for e in curated_entries(attrs) if e.get("symbol")]
+    info = info if info is not None else curated_info(attrs)
+    if not info:
+        return []
+    every = list(info.get("entries") or [])
+    show_all = info.get("show") == "all"
+    entries = every if show_all else [e for e in every if e.get("symbol")]
     if not entries:
         return []
     secs = secs if isinstance(secs, Sections) else sections(result, daily)
-    show_watch = view(daily)["curated_show_watch"]
+    show_watch = (view(daily)["curated_show_watch"] if info.get("curated")
+                  else bool(info.get("show_watch", True)))
     found: dict[str, list[tuple[str, object]]] = {}
     for r in secs.all[1]:
         if not r["invalid"]:
@@ -717,52 +810,123 @@ def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
     for _, z in (zone.iterrows() if len(zone) else []):
         found.setdefault(z["symbol"], []).append(("ZONE", z))
     happened = attrs.get("curated_events") or {}
+    zones_ = _zone_by_stock(result) if show_all else {}
+    session = dt.date.fromisoformat(attrs["session"]) if attrs.get("session") else None
     out = []
-    for e in entries:
-        name = stock(e["symbol"])
-        signals = sorted(found.get(name, []), key=lambda x: WHAT_ORDER.index(x[0]))
-        events = list((happened.get(e["symbol"]) or {}).get("events") or [])
+    for n, e in enumerate(entries):
+        name = stock(e["symbol"]) if e.get("symbol") else e["name"]
+        signals = sorted(found.get(name, []), key=lambda x: WHAT_ORDER.index(x[0])) if e.get("symbol") else []
+        events = list((happened.get(e.get("symbol")) or {}).get("events") or [])
         if not signals and not events:
-            continue
-        what, main = signals[0] if signals else ("EVENT", None)
-        others = [_other_tag(w, r) for w, r in signals[1:]] + ["+" + t for t in events]
-        if what == "EVENT":
-            ev = happened.get(e["symbol"]) or {}
-            levels = ev.get("levels")
-            reason = [levels["event"]] + levels["others"] if levels else list(events)
-            row = _provisional_row(name, levels, reason, ev.get("close"), {})
-        elif what == "ZONE":
-            tags = [t for t in _main_tags(what, main) if t]
-            lv = provisional.unflat(main)
-            if lv is not None and main.get("p_invalid"):
-                lv["invalid"] = lv.get("invalid") or main["p_invalid"]
-            row = _provisional_row(name, lv, tags[:1] + others + tags[1:], main["close"], {"pos": main["pos"]})
+            if not show_all:
+                continue
+            why = _not_scanned(e, attrs, session) if session else ""
+            bad = [r["invalid"] for k in (1, 2, 3) for r in secs.all.get(k, []) if r["symbol"] == name and r["invalid"]]
+            ev = happened.get(e.get("symbol")) or {}
+            zrow = zones_.get(name)
+            reason = why or (f"levels failed: {bad[0]}" if bad else state_tag(zrow, ev))
+            close = ev.get("close", zrow.get("close") if zrow is not None else None)
+            row = _quiet_row(e, name if e.get("symbol") else e["name"], reason, close,
+                             [NO_VALID] if bad and not why else [])
+            what, main = QUIET, None
         else:
-            tags = _main_tags(what, main)
-            row = dict(main, reason=tags[:1] + others + tags[1:], flags=list(main["flags"]))
+            what, main = signals[0] if signals else ("EVENT", None)
+            others = [_other_tag(w, r) for w, r in signals[1:]] + ["+" + t for t in events]
+            if what == "EVENT":
+                ev = happened.get(e["symbol"]) or {}
+                levels = ev.get("levels")
+                reason = [levels["event"]] + levels["others"] if levels else list(events)
+                row = _provisional_row(name, levels, reason, ev.get("close"), {})
+            elif what == "ZONE":
+                tags = [t for t in _main_tags(what, main) if t]
+                lv = provisional.unflat(main)
+                if lv is not None and main.get("p_invalid"):
+                    lv["invalid"] = lv.get("invalid") or main["p_invalid"]
+                row = _provisional_row(name, lv, tags[:1] + others + tags[1:], main["close"], {"pos": main["pos"]})
+            else:
+                tags = _main_tags(what, main)
+                row = dict(main, reason=tags[:1] + others + tags[1:], flags=list(main["flags"]))
         if e.get("via_bse"):
             row["flags"].append("BSE")
         if e.get("bse_rows"):
             row["flags"].append("BSE history")
+        if e.get("former_rows"):
+            row["flags"].append(f"{stock(str(e.get('former') or '')).removesuffix('.BO')} history")
         style = curated.STYLE_FLAGS.get(e.get("style") or "")
         if style:
             row["flags"].insert(0, style)
+        if e.get("series") in ("SM", "ST") and "SME" not in row["flags"]:
+            row["flags"].insert(0, "SME")
         if 0 < int(e.get("bars") or 0) < curated.FULL_BARS and "new listing" not in row["flags"]:
             row["flags"].append("new listing")
+        broke = lists.break_flag(e)
+        if broke:
+            row["flags"].insert(0, broke)
         for first in ("provisional", NO_VALID):               # always the first flag
             if first in row["flags"]:
                 row["flags"] = [first] + [f for f in row["flags"] if f != first]
-        sort = (row["csv"].get("pos", 0.0) if what == "ZONE" else -len(events) if what == "EVENT"
-                else _score_key(what, main))
+        if show_all:
+            gap = to_entry(row["entry"], row.get("close"))
+            entry_ok = what != QUIET and not pd.isna(row["entry"]) and not pd.isna(row["sl"]) and not pd.isna(gap)
+            sort = (not entry_ok, gap < 0 if entry_ok else False, abs(gap) if entry_ok else 0.0, n)
+        else:
+            sort = (WHAT_ORDER.index(what), not row["rule_ok"],
+                    row["csv"].get("pos", 0.0) if what == "ZONE" else -len(events) if what == "EVENT"
+                    else _score_key(what, main), e["name"])
+        call = str(e.get("call") or "").upper()
         row.update(symbol=e["name"], note=e.get("note") or "", what=what, ticker=e.get("ticker", ""),
                    theme_group=e.get("theme_group") or "", theme_short=e.get("theme_short") or "",
                    signals=[w for w, _ in signals] + (["EVENT"] if events else []), events=events,
-                   also=also(name, WHAT_SECTION.get(what), secs.groups), key_symbol=name, curated=True,
-                   _key=(WHAT_ORDER.index(what), not row["rule_ok"], sort, e["name"]))
+                   also=also(name, WHAT_SECTION.get(what), secs.groups) if what != QUIET else "",
+                   key_symbol=name, curated=bool(info.get("curated")), list=info.get("name", ""),
+                   list_points=int(info.get("points", 2 if info.get("curated") else 1)),
+                   list_tag=info.get("why") or ("curated" if info.get("curated") else ""),
+                   call=call, when=e.get("when") or "", dim=call == "WAIT", no_focus=call == "WAIT", _key=sort)
         out.append(row)
     out.sort(key=lambda x: x["_key"])
     for row in out:
         row.pop("_key")
+    return out
+
+
+def curated_rows(result, daily: dict, secs: dict | None = None) -> list[dict]:
+    """Section 0: the curated list's rows (list_rows)."""
+    return list_rows(result, daily, secs, curated_info(result.candidates.attrs))
+
+
+def list_views(result, daily: dict, secs: dict) -> list[dict]:
+    """One dict per watch list in display order: {"info", "rows" (shown in the terminal
+    before max_rows), "shown" (after it), "omitted" (stocks already shown by an earlier
+    list: their row there gets this list's name in ALSO), "all" (every row, for the CSV)}.
+    A stock whose call is WAIT in any list never goes into TODAY'S FOCUS (row["no_focus"])."""
+    infos = list_infos(result.candidates.attrs)
+    if not infos:
+        return []
+    calls: dict[str, set[str]] = {}
+    for info in infos:
+        for e in info.get("entries") or []:
+            if e.get("symbol") and e.get("call"):
+                calls.setdefault(stock(e["symbol"]), set()).add(str(e["call"]).upper())
+    shown_at: dict[str, dict] = {}
+    out = []
+    for info in infos:
+        rows = list_rows(result, daily, secs, info)
+        kept, omitted = [], []
+        for r in rows:
+            if "WAIT" in calls.get(r["key_symbol"], set()):
+                r["no_focus"] = True
+            earlier = shown_at.get(r["key_symbol"]) if r.get("ticker") else None
+            if earlier is not None:
+                earlier["also"] = ",".join(x for x in (earlier.get("also", ""), info["name"]) if x)
+                omitted.append(r)
+                continue
+            kept.append(r)
+        limit = int(info.get("max_rows", 0) or 0)
+        shown = kept[:limit] if limit > 0 else kept
+        for r in shown:
+            if r.get("ticker"):
+                shown_at.setdefault(r["key_symbol"], r)
+        out.append({"info": info, "rows": kept, "shown": shown, "omitted": omitted, "all": rows})
     return out
 
 
@@ -784,14 +948,17 @@ def _provisional_row(name: str, levels: dict | None, reason: list[str], close, c
     return row
 
 
-def curated_hidden(result, daily: dict, secs: Sections, rows: list[dict]) -> tuple[list[str], int]:
-    """Section 0's hidden rows: (level-check reasons of curated stocks whose every signal
-    failed it, number of stocks whose only valid signal is a WATCH hidden by [curated]
-    show_watch = false)."""
-    show_watch = view(daily)["curated_show_watch"]
+def curated_hidden(result, daily: dict, secs: Sections, rows: list[dict], info: dict | None = None
+                   ) -> tuple[list[str], int]:
+    """A firing list's hidden rows: (level-check reasons of listed stocks whose every signal
+    failed it, number of stocks whose only valid signal is a WATCH hidden by show_watch =
+    false)."""
+    info = info if info is not None else curated_info(result.candidates.attrs)
+    show_watch = (view(daily)["curated_show_watch"] if (info or {}).get("curated")
+                  else bool((info or {}).get("show_watch", True)))
     shown = {r["symbol"] for r in rows}
     reasons, watch = [], 0
-    for e in curated_entries(result.candidates.attrs):
+    for e in (info or {}).get("entries") or []:
         if not e.get("symbol") or e["name"] in shown:
             continue
         name = stock(e["symbol"])
@@ -809,9 +976,9 @@ def _names(items: list[str], show: int = 10) -> str:
     return ", ".join(items[:show]) + (f", +{len(items) - show}" if len(items) > show else "")
 
 
-def curated_status(attrs: dict, session: dt.date) -> list[str]:
-    """Lines under the section 0 title: curated stocks not scanned today, and why."""
-    entries = curated_entries(attrs)
+def curated_status(attrs: dict, session: dt.date, entries: list[dict] | None = None) -> list[str]:
+    """Lines under a firing list's title: its stocks not scanned today, and why."""
+    entries = curated_entries(attrs) if entries is None else entries
     by_symbol = {e["symbol"]: e for e in entries if e.get("symbol")}
     skipped = {r["symbol"]: r for r in attrs.get("skipped_rows") or [] if r["symbol"] in by_symbol}
     stale = [by_symbol[s]["name"] for s, r in skipped.items() if r["reason"] == "stale"]
@@ -835,11 +1002,12 @@ def curated_status(attrs: dict, session: dt.date) -> list[str]:
     return out
 
 
-def near_lines(result, rows: list[dict], secs: dict) -> list[str]:
-    """Up to NEAR_ROWS curated stocks closest below a watch level (WATCH rows) or, when quiet,
+def near_lines(result, rows: list[dict], secs: dict, entries_: list[dict] | None = None) -> list[str]:
+    """Up to NEAR_ROWS listed stocks closest below a watch level (WATCH rows) or, when quiet,
     below the cloud top, within NEAR_PCT: 'Near: TITAN 1.2% below its watch level 3,620.00'."""
     attrs = result.candidates.attrs
-    entries = {stock(e["symbol"]): e for e in curated_entries(attrs) if e.get("symbol")}
+    entries_ = curated_entries(attrs) if entries_ is None else entries_
+    entries = {stock(e["symbol"]): e for e in entries_ if e.get("symbol")}
     firing = {r["symbol"] for r in rows}
     found = []
     for r in (secs.all[2] if isinstance(secs, Sections) else secs[2][2]):
@@ -893,41 +1061,86 @@ def themes_line(entries: list[dict], rows: list[dict], show: int = THEMES_SHOWN)
     return out
 
 
-def curated_section(result, daily: dict, secs: dict, color: bool = False,
-                    rows: list[dict] | None = None) -> list[str]:
-    """Section 0 as text lines ([] without a curated list); ``rows``: curated_rows if known."""
+def _list_columns(info: dict, shown: list[dict]) -> list[str]:
+    if info.get("show") == "all":
+        base = list(LIST_COLUMNS)
+    else:
+        base = list(CURATED_COLUMNS)
+        if any(r.get("call") for r in shown):
+            base.insert(base.index("STOCK") + 1, "CALL")
+    return [c for c in base if not (c == "NOTE" and not any(r.get("note") for r in shown))
+            and not (c == "THEME" and not any(r.get("theme_short") for r in shown))
+            and not (c == "CALL" and not any(r.get("call") for r in shown))
+            and not (c == "ALSO" and info.get("show") == "all" and not any(r.get("also") for r in shown))]
+
+
+def list_title(info: dict) -> str:
+    return CURATED_TITLE if info.get("curated") else str(info.get("name", "")).upper()
+
+
+def list_section(result, daily: dict, secs: dict, lv: dict, color: bool = False) -> list[str]:
+    """One watch list as text lines ([] without entries); ``lv``: a list_views item."""
     attrs = result.candidates.attrs
-    entries = curated_entries(attrs)
+    info = lv["info"]
+    entries = list(info.get("entries") or [])
     if not entries:
         return []
     session = dt.date.fromisoformat(attrs["session"])
-    rows = curated_rows(result, daily, secs) if rows is None else rows
-    limit = int((attrs.get("curated") or {}).get("max_rows", 0) or 0)
-    shown = rows[:limit] if limit > 0 else rows
+    rows, shown = lv["rows"], lv["shown"]
+    label = info.get("label", "0")
+    show_all = info.get("show") == "all"
+    columns = _list_columns(info, shown)
+    if show_all:
+        about = f" ({info['about']})" if info.get("about") else ""
+        head = f"{info['name']}{about}: {len(entries)} stock{'s' if len(entries) != 1 else ''}"
+        if lv["omitted"]:
+            head += f"; shown above: {_names([r['symbol'] for r in lv['omitted']])}"
+        out = ["", _paint(rule(f"{label}. {list_title(info)}"), BOLD, color), head]
+        out += trade_table(shown, label, {}, color, columns=columns) if shown else ["None to show."]
+        if len(rows) > len(shown):
+            out.append(f"   {len(rows) - len(shown)} more: output/{session.isoformat()}/{info.get('key', 'list')}.csv")
+        return out
     count = f"{len(shown)} of {len(rows)}" if len(rows) > len(shown) else f"{len(rows)}"
-    out = ["", _paint(rule(f"0. {CURATED_TITLE} ({count})"), BOLD, color)]
-    out += curated_status(attrs, session)
+    out = ["", _paint(rule(f"{label}. {list_title(info)} ({count})"), BOLD, color)]
+    out += curated_status(attrs, session, entries)
     out += themes_line(entries, rows)
-    columns = [c for c in CURATED_COLUMNS if not (c == "NOTE" and not any(r.get("note") for r in shown))
-               and not (c == "THEME" and not any(r.get("theme_short") for r in shown))]
-    out += trade_table(shown, 0, {}, color, columns=columns) if rows else ["None today."]
+    out += trade_table(shown, label, {}, color, columns=columns) if rows else ["None today."]
     if len(rows) > len(shown):
-        out.append(f"   {len(rows) - len(shown)} more: output/{session.isoformat()}/{CURATED_FILE}")
+        name = CURATED_FILE if info.get("curated") else f"{info.get('key', 'list')}.csv"
+        out.append(f"   {len(rows) - len(shown)} more: output/{session.isoformat()}/{name}")
+    if lv["omitted"]:
+        out.append(f"Shown above in an earlier list: {_names([r['symbol'] for r in lv['omitted']])}.")
     if isinstance(secs, Sections):
-        bad, watch = curated_hidden(result, daily, secs, rows)
+        bad, watch = curated_hidden(result, daily, secs, rows + lv["omitted"], info)
+        key = "curated" if info.get("curated") else f'lists "{info["name"]}"'
         if bad:
             out.append(_paint(f"hidden {len(bad)} invalid row{'s' if len(bad) != 1 else ''} "
                               f"({levels.summary(bad)}) - pa stock SYMBOL for detail", DIM, color))
         if watch:
             out.append(_paint(f"+ {watch} WATCH row{'s' if watch != 1 else ''} hidden "
-                              "(config: curated.show_watch = true)", DIM, color))
+                              f"(config: {key}.show_watch = true)", DIM, color))
     eligible = set(attrs.get("eligible") or [])
     scanned = [e for e in entries if e.get("symbol") in eligible]
-    firing = {r["symbol"] for r in rows}
+    firing = {r["symbol"] for r in rows + lv["omitted"]}
     quiet = sum(1 for e in scanned if e["name"] not in firing)
-    out.append(f"Quiet today: {quiet} of {len(entries)} curated (pa curated to see the list)")
-    out += near_lines(result, rows, secs)
+    if info.get("curated"):
+        out.append(f"Quiet today: {quiet} of {len(entries)} curated (pa curated to see the list)")
+    else:
+        out.append(f'Quiet today: {quiet} of {len(entries)} (pa list "{info["name"]}" to see the list)')
+    out += near_lines(result, rows, secs, entries)
     return out
+
+
+def curated_section(result, daily: dict, secs: dict, color: bool = False,
+                    rows: list[dict] | None = None) -> list[str]:
+    """Section 0, the curated list alone, as text lines ([] without a curated list)."""
+    info = curated_info(result.candidates.attrs)
+    if not info:
+        return []
+    rows = curated_rows(result, daily, secs) if rows is None else rows
+    limit = int(info.get("max_rows", 0) or 0)
+    return list_section(result, daily, secs, {"info": info, "rows": rows, "omitted": [], "all": rows,
+                                              "shown": rows[:limit] if limit > 0 else rows}, color)
 
 
 # ---- the whole text -----------------------------------------------------------------------------
@@ -976,13 +1189,14 @@ def render(result, daily: dict, color: bool = False, fo: set[str] | None = None)
     secs = sections(result, daily, fo)
     groups = members(secs)
     marks = curated_marks(c.attrs)
-    crows = curated_rows(result, daily, secs)
+    views = list_views(result, daily, secs)
     head = header(c.attrs, session, color)
-    block = focus.lines(focus.pick(secs, crows, v["focus"]), color)
+    block = focus.lines(focus.pick(secs, [r for lv in views for r in lv["rows"]], v["focus"]), color)
     if v["focus"]["only"]:
         return "\n".join(head[:1] + [""] + block + [""] + journal_lines(result.journal)[1:])
     out = head + [""] + block
-    out += curated_section(result, daily, secs, color, rows=crows)
+    for lv in views:
+        out += list_section(result, daily, secs, lv, color)
     for key, (title, kind, rows) in secs.items():
         num = key if isinstance(key, int) else int(str(key)[0])
         limit = int(daily.get(ROW_KEYS[num], 15))          # 0 (or less): every row
@@ -1004,7 +1218,7 @@ def render(result, daily: dict, color: bool = False, fo: set[str] | None = None)
     starred = any(r["symbol"] in marks for key, (_, kind, rows) in secs.items() if kind == "trade" for r in rows) \
         or any(len(rows) and "symbol" in rows and rows["symbol"].map(stock).isin(marks).any()
                for _, kind, rows in secs.values() if kind == "zone")
-    out += ["", FOOTER + (CURATED_FOOTER if starred else "")]
+    out += ["", FOOTER + ((CURATED_FOOTER if len(views) < 2 else LISTS_FOOTER) if starred else "")]
     return "\n".join(out)
 
 
@@ -1037,36 +1251,42 @@ def write_csvs(result, daily: dict, out_dir: Path, fo: set[str] | None = None) -
                 ["rank", "stock", "entry", "alert", "sl", "sl_pct", "t1", "t2", "t3", "score", "reason", "flags",
                  "also", "rule_ok", "hidden"])
         frame.to_csv(folder / FILES[key], index=False, float_format="%.4f")
-    entries = curated_entries(result.candidates.attrs)
-    if entries:
-        rows = curated_rows(result, daily, secs)
-        by_name = {r["symbol"]: r for r in rows}
+    eligible = set(result.candidates.attrs.get("eligible") or [])
+    for lv in list_views(result, daily, secs):
+        info = lv["info"]
+        entries = list(info.get("entries") or [])
+        rows = lv["all"]
+        by_name = {r["symbol"]: r for r in rows if r["what"] != QUIET}
         by_entry = {e["name"]: e for e in entries}
-        eligible = set(result.candidates.attrs.get("eligible") or [])
+        omitted = {r["symbol"] for r in lv["omitted"]}
         out = []
-        for n, r in enumerate(rows, 1):
+        for n, r in enumerate([r for r in rows if r["what"] != QUIET], 1):
             e = by_entry.get(r["symbol"], {})
-            company = e.get("company", "")
-            out.append({"rank": n, "stock": r["symbol"], "ticker": r["ticker"], "name": company,
+            out.append({"rank": n, "stock": r["symbol"], "ticker": r["ticker"], "name": e.get("company", ""),
                         "theme_group": e.get("theme_group", ""), "theme": e.get("theme", ""),
-                        "style": e.get("style", ""),
+                        "style": e.get("style", ""), "call": e.get("call", ""), "when": e.get("when", ""),
                         "note": r["note"], "what": r["what"],
                         "entry": r["entry"], "alert": r["alert"], "sl": r["sl"], "sl_pct": round(r["sl_pct"], 2),
                         "t1": r["t1"], "t2": r["t2"], "t3": r["t3"], "score": r["score"],
                         "reason": ", ".join(r["reason"]), "flags": ", ".join(r["flags"]),
                         "signals": " ".join(r["signals"]), "events": ", ".join(r["events"]),
-                        "rule_ok": r["rule_ok"], "status": "firing"})
+                        "rule_ok": r["rule_ok"], "status": "firing",
+                        "shown_in": "an earlier list" if r["symbol"] in omitted else ""})
+        quiet = {r["symbol"]: r for r in rows if r["what"] == QUIET}
         for e in entries:
             if e["name"] in by_name:
                 continue
             status = ("quiet" if e.get("symbol") in eligible else e["status"] if e["status"] != "ok"
                       else "not scanned")
+            q = quiet.get(e["name"])
             out.append({"rank": "", "stock": e["name"], "ticker": e.get("ticker", ""),
                         "name": e.get("company", ""), "theme_group": e.get("theme_group", ""),
-                        "theme": e.get("theme", ""), "style": e.get("style", ""),
-                        "note": e.get("note", ""), "status": status,
+                        "theme": e.get("theme", ""), "style": e.get("style", ""), "call": e.get("call", ""),
+                        "when": e.get("when", ""), "note": e.get("note", ""), "status": status,
+                        "reason": ", ".join(q["reason"]) if q else "", "flags": ", ".join(q["flags"]) if q else "",
                         "why": e.get("reason", "")})
-        pd.DataFrame(out).to_csv(folder / CURATED_FILE, index=False, float_format="%.4f")
+        name = CURATED_FILE if info.get("curated") else f"{info.get('key') or 'list'}.csv"
+        pd.DataFrame(out).to_csv(folder / name, index=False, float_format="%.4f")
     if result.candidates.attrs.get("early"):                       # broke out (late): CSV only
         late = [r for r in early.rows(result.candidates) if r["stage"] == "BROKE OUT"]
         pd.DataFrame([{k: r.get(k) for k in ("symbol", "pattern_name", "accum", "pivot", "close", "broke_date",

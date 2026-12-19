@@ -111,11 +111,13 @@ Right under the header, `pa_scanner/focus.py` picks at most `[focus] max_rows`
 - TO ENT from 0% to `max_to_entry_pct` (1.5%);
 - SL% at most `max_sl_pct` (5%), with no "wide SL" flag, inside the setup's rule.
 
-Rank: curated +2 and +1 for each other module in ALSO; ties go to the module
+Rank: curated +2, a BUY from another watch list +1 (its `points`; WHY starts
+`video pick`), and +1 for each other module in ALSO; ties go to the module
 score (setup TOTAL/30, band TREND/20, early ACCUM/10; provisional lowest),
 then the smaller SL%. Columns: `# STOCK CLOSE ENTRY TO ENT SL SL% T1 T2 T3
 WHY`. WHY is at most 30 characters, e.g. `curated, H2 pullback, ACCUM 7`. With
-none: `No clean setups today.` Set `[focus] only = true` to print only the
+none: `No clean setups today.` A stock whose call is WAIT in any watch list never
+goes in. Set `[focus] only = true` to print only the
 header line, this block and the journal line.
 
 The text is saved to `output/daily_<date>.txt`, and every row of every section
@@ -133,6 +135,8 @@ rescan.
     pa journal                          # the journal report
     pa curated                          # your curated list and each stock's data
     pa curated add TITAN consumer_jewellery quality_growth   # [theme] [style]; pa curated remove TITAN
+    pa list                             # every watch list: file, show, stocks, resolved, not found
+    pa list "Video picks" add KMEW BUY  # [call]; pa list "Video picks" remove KMEW
     pa help                             # cheat sheet
 
 `pa scan`, `pa zones` and `pa band` (the older card and table views) still
@@ -148,7 +152,8 @@ Every command reads its defaults from there; a flag still overrides them
 (`pa scan --universe nifty500`). `pip install -e .` puts `pa` in the venv.
 The early accumulation thresholds are in `[footprints]`. The other sections are
 `[levels]` (the level check), `[early]` (show_watch), `[focus]` (the focus
-block) and `[journal]` (expiry_bars).
+block) and `[journal]` (expiry_bars). `[[lists]]` (watch lists, below) is never
+added automatically; `config.example.toml` has every section and an example.
 
 ### My curated stocks (section 0)
 
@@ -222,6 +227,60 @@ sorted by WHAT, then score. Below the table: `Quiet today: N of M curated`
 and up to 3 `Near:` lines (closest below a watch level or the cloud top).
 Every listed stock, quiet ones too, goes to `output/<date>/curated.csv`;
 journal rows of curated stocks get `curated = true` and their `theme_group`.
+
+### Watch lists (`[[lists]]`, sections 0b, 0c, ...)
+
+More hand-picked lists, each its own section right after TODAY'S FOCUS and
+before section 1, in config order (`pa_scanner/lists.py`; example in
+`config.example.toml`). Adding a list needs no flag:
+
+    [[lists]]
+    name = "Video picks"
+    file = "universe/video_picks.csv"
+    show = "all"                # "firing" (the default): only stocks with a signal
+    about = "host's calls, not checked"
+
+`[curated]` stays the first list ("My curated stocks", show "firing") unless an
+entry names its file; then that entry's place wins. Optional keys: `max_rows`,
+`show_watch`, `about` (header text), `tag` (WHY prefix in TODAY'S FOCUS,
+default the name in the singular) and `points` (focus rank bonus: 2 curated, 1
+otherwise).
+
+Every list works like the curated one: same file formats, ticker resolver,
+NSE bhavcopy and BSE history, relaxed filters (60 bars) and themes. A list file
+may also have `Call` (BUY / WAIT / ..., shown as CALL, 5 characters) and `When`
+columns; When and Note show only in `pa stock SYMBOL`. On top of that, each run:
+- looks up a row's `Name` in NSE EQUITY_L, NSE SME_EQUITY_L (cached in
+  `data/nse_sme_list.csv`, refreshed weekly) and the BSE bhavcopy, in that order.
+  A symbol with no data is replaced by the one listed under that name (only
+  with exactly one match; otherwise "not found", never a guess) and the
+  confirmed symbol is written back to the file. A symbol that has data gets
+  its name checked: "confirmed" or "mismatch: listed as X" (reported, not acted on);
+- splices a former listing in front when the history starts later than the NSE
+  listing date (or, for a row with `old symbol X` in its note or a `Former`
+  column, later than history_start): the old symbol on NSE and BSE, then
+  `NAME-SM.NS`, then `NAME.BO`. The join must match (BSE rule, or the last old bar
+  at most 10 days before the first new one and within 10%); FLAGS shows
+  "AMIORG.NS history" or "BSE history";
+- flags a price break (see Corporate actions) in the last 250 bars:
+  "demerger break 12 Jan" when the note or When mentions a demerger, else
+  "price break 12 Jan". Only the bars after it are used.
+
+One step line per list: `Video picks: 10 listed, 10 resolved (symbol YASHHV ->
+YASHHV.BO (BSE SME), PRICOL -> PRICOLLTD (by name, NSE); 10 names confirmed),
+not found: none`.
+
+A `show = "all"` list prints every stock every day: `# STOCK CALL CLOSE WHAT
+ENTRY TO ENT SL SL% T1 T2 T3 REASON FLAGS`. WHAT and the levels are as in
+section 0; a stock with no signal gets WHAT `-` and a REASON from its state
+("above OB, no setup", "in discount, no turn yet", "below 20 EMA",
+"downtrend"). Valid entries come first, by TO ENT. A WAIT row is dim.
+
+A stock appears once: in the first list that shows it, with the later list's
+name in ALSO (put a list first in config.toml to show its stocks there).
+Stocks of any list are not repeated in sections 1-4 (ALSO marks only). Each
+list writes `output/<date>/<list>.csv` (`curated.csv` for the curated one)
+with every stock, its call and the list that showed it.
 
 ### Provisional levels (ZONE and EVENT rows)
 
@@ -325,7 +384,8 @@ above. No row is deleted.
 
 `pa journal` starts with one table, `GROUP | LOGGED | FILLED | CLOSED | WIN% |
 AVG R | PF`, for brooks setups, smc_ob, band+cloud, early TRIGGER, early WATCH,
-zones, provisional, curated and random baseline (valid rows; CLOSED = the
+zones, provisional, curated, one group per other watch list (journal column
+`list`, e.g. `Video picks`) and random baseline (valid rows; CLOSED = the
 scaled position is fully out). The same table follows for the file BEFORE the
 audit. Losers close fast and winners run to T3, so over a few weeks AVG R
 leans negative; the line under the table counts the trades still running
@@ -463,6 +523,7 @@ The symbol lists live in `universe/` and are committed:
 | `nifty_it` | `nifty_it_symbols.csv` | NIFTY IT constituents |
 | `all_nse` | `nse_equity_universe.csv` | NSE EQUITY_L, series EQ only |
 | `curated` | `curated.csv` | hand-picked names (BSE names keep `.BO`) |
+| - | `video_picks.csv` | a watch list (`[[lists]]`): a video host's calls |
 
 To refresh them from NSE (index membership changes twice a year):
 

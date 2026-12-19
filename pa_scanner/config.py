@@ -13,6 +13,10 @@ The [curated] section (CURATED_TEMPLATE, appended the same way) names your
 curated list (pa_scanner/curated.py) and the row limit of section 0 of `pa`;
 ``load_curated`` reads it over CURATED_DEFAULTS.
 
+[[lists]] (optional, never added automatically; LISTS_EXAMPLE, config.example.toml):
+watch lists, each its own section of `pa` (pa_scanner/lists.py). ``load_lists`` reads
+them over LIST_DEFAULTS, with [curated] as the first list unless an entry names its file.
+
 [levels] (the sanity check of every row with levels, pa_scanner/levels.py), [early]
 (section 2 view), [focus] (the TODAY'S FOCUS block, pa_scanner/focus.py) and [journal]
 (pa_scanner/journal.py) are appended the same way; ``load_section`` reads each over its
@@ -171,6 +175,28 @@ theme_groups = "universe/theme_groups.csv"   # fine theme -> group table (pa_sca
 show_watch = true               # section 0 also shows your stocks' early WATCH rows
 """
 
+# Watch lists (pa_scanner/lists.py): [[lists]] entries, each its own section of `pa`.
+LIST_DEFAULTS: dict = {"name": "", "file": "", "show": "firing", "max_rows": 0, "show_watch": True, "about": "",
+                       "tag": "", "points": -1}          # points -1: 2 for the curated list, 1 for the others
+LIST_SHOW = ("firing", "all")
+CURATED_LIST_NAME = "My curated stocks"
+LISTS_EXAMPLE = """\
+# Watch lists (pa_scanner/lists.py): each list is its own section of `pa`, right after
+# TODAY'S FOCUS, in this order. [curated] above is read as the first list unless a
+# [[lists]] entry names its file (then that entry's place wins).
+[[lists]]
+name = "My curated stocks"
+file = "universe/curated.csv"
+show = "firing"             # only stocks with a signal today
+[[lists]]
+name = "Video picks"
+file = "universe/video_picks.csv"
+show = "all"                # every stock, every day, even with no signal
+about = "host's calls, not checked"   # shown in the section header
+# Optional per list: max_rows (0 = all), show_watch (true), tag (WHY in TODAY'S FOCUS,
+# default "curated" / the name in the singular), points (focus rank: curated 2, others 1).
+"""
+
 # The sanity check of every row with levels (pa_scanner/levels.py), the section 2 view,
 # the TODAY'S FOCUS block (pa_scanner/focus.py) and the journal: defaults and templates.
 LEVELS_DEFAULTS: dict = {"max_sl_pct": 12.0, "wide_sl_pct": 8.0, "max_t3_r": 5.0, "max_to_entry_pct": 10.0}
@@ -277,6 +303,65 @@ def load_curated(path: str | Path | None = None) -> dict:
             raise ValueError(f"[curated] {name} must be {type(CURATED_DEFAULTS[name]).__name__}, "
                              f"got {value!r} in {path}")
         out[name] = value
+    return out
+
+
+def _same_file(a: str, b: str) -> bool:
+    def full(x: str) -> Path:
+        p = Path(x).expanduser()
+        return (p if p.is_absolute() else PROJECT_ROOT / p).resolve()
+    return full(a) == full(b)
+
+
+def load_lists(path: str | Path | None = None, curated: dict | None = None) -> list[dict]:
+    """The watch lists in display order: the [[lists]] entries (LIST_DEFAULTS for missing
+    keys), with [curated] (``curated``, else load_curated) read as the first list unless an
+    entry names its file. Each dict also has "curated": True for that list (pa curated, the
+    journal's curated column, +2 in TODAY'S FOCUS) and its "theme_groups". Errors: an entry
+    without name or file, an unknown key, a wrong type, a show other than firing / all, two
+    lists with the same name."""
+    path = _config_path(path)
+    cur = dict(curated) if curated is not None else load_curated(path)
+    raw: list = []
+    if path.exists():
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle).get("lists") or []
+    if not isinstance(raw, list):
+        raise ValueError(f"lists must be [[lists]] tables in {path}")
+    out: list[dict] = []
+    for n, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"[[lists]] entry {n} must be a table in {path}")
+        unknown = sorted(set(item) - set(LIST_DEFAULTS))
+        if unknown:
+            raise ValueError(f"Unknown settings in [[lists]] entry {n} of {path}: {unknown}")
+        entry = dict(LIST_DEFAULTS)
+        mine = _same_file(str(item.get("file", "")), cur["file"]) if item.get("file") else False
+        if mine:                                         # the curated list: [curated] fills the gaps
+            entry.update(max_rows=cur.get("max_rows", 0), show_watch=cur.get("show_watch", True))
+        for key, value in item.items():
+            if type(value) is not type(LIST_DEFAULTS[key]):
+                raise ValueError(f"[[lists]] {key} must be {type(LIST_DEFAULTS[key]).__name__}, got {value!r} "
+                                 f"in {path}")
+            entry[key] = value
+        if not entry["name"].strip() or not entry["file"].strip():
+            raise ValueError(f"[[lists]] entry {n} needs a name and a file in {path}")
+        if entry["show"] not in LIST_SHOW:
+            raise ValueError(f"[[lists]] show must be one of {', '.join(LIST_SHOW)}, got {entry['show']!r} in {path}")
+        entry["curated"] = mine and not any(x["curated"] for x in out)
+        out.append(entry)
+    if not any(x["curated"] for x in out):
+        out.insert(0, dict(LIST_DEFAULTS, name=CURATED_LIST_NAME, file=cur["file"], max_rows=cur.get("max_rows", 0),
+                           show_watch=cur.get("show_watch", True), curated=True))
+    names = [x["name"].strip().lower() for x in out]
+    dup = sorted({x for x in names if names.count(x) > 1})
+    if dup:
+        raise ValueError(f"Two watch lists with the same name in {path}: {dup}")
+    for x in out:
+        x["name"] = x["name"].strip()
+        x["theme_groups"] = cur.get("theme_groups", CURATED_DEFAULTS["theme_groups"])
+        if x["points"] < 0:
+            x["points"] = 2 if x["curated"] else 1
     return out
 
 
@@ -399,7 +484,7 @@ class Settings:
             return cls()
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-        for section in ("daily", "footprints", "curated", *SECTION_DEFAULTS):
+        for section in ("daily", "footprints", "curated", "lists", *SECTION_DEFAULTS):
             data.pop(section, None)
         known = {f.name: f for f in fields(cls) if f.name != "disabled_source"}
         unknown = sorted(set(data) - set(known))

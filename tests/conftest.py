@@ -50,3 +50,14 @@ class _OfflineBSE:
 @pytest.fixture(autouse=True)
 def _offline_bse(monkeypatch):
     monkeypatch.setattr(store_mod.DailyStore, "_make_bse_provider", staticmethod(_OfflineBSE))
+
+
+@pytest.fixture(autouse=True)
+def _no_company_names(monkeypatch):
+    """No company-name lookups against the real NSE / BSE lists (or the network) unless a test
+    passes its own pa_scanner.names.Directory."""
+    import pandas as pd
+    from pa_scanner import lists, names
+    empty = pd.DataFrame(columns=["symbol", "series", "name", "code"])
+    monkeypatch.setattr(lists, "make_directory", lambda download=False: names.Directory(empty, empty, empty))
+    monkeypatch.setattr(lists, "listing_dates", lambda: {})

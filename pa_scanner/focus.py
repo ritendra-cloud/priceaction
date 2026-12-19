@@ -6,13 +6,15 @@ A row qualifies when it
     levels (not a provisional row whose levels failed), not a WATCH, not a ZONE row;
   - has TO ENT between 0% and [max_to_entry_pct] (1.5%);
   - has SL% <= [max_sl_pct] (5%), no "wide SL" flag and is inside its setup's own rule.
-Rank: points = curated (+2) + other modules in ALSO (+1 each); then the module score
+A watch-list row whose stock has the call WAIT in any list never qualifies.
+Rank: points = the row's watch list (curated +2, other lists +1, config [[lists]] points)
++ other modules in ALSO (+1 each); then the module score
 (setup TOTAL/30, band TREND/20, early ACCUM/10, all as a fraction; provisional lowest);
 then the smaller SL%. One row per stock.
 
     #  STOCK  CLOSE  ENTRY  TO ENT  SL  SL%  T1  T2  T3  WHY
-WHY (at most 30 characters): "curated", the row's own first tag, then the other modules
-("setup 18/30", "ACCUM 7", "band", "zone").
+WHY (at most 30 characters): the list's tag ("curated", "video pick"), the row's own first
+tag, then the other modules ("setup 18/30", "ACCUM 7", "band", "zone").
 """
 
 from __future__ import annotations
@@ -72,7 +74,8 @@ def _first_tag(row: dict) -> str:
 
 def _why(row: dict, what: str, others: list[int], symbol: str, lookup: dict) -> str:
     from pa_scanner.tables import join_tags
-    tags = ["curated"] if row.get("curated") else []
+    tag = row.get("list_tag") or ("curated" if row.get("curated") else "")
+    tags = [tag] if tag else []
     if what == "TRIGGER":
         tags.append(f"ACCUM {str(row['score'])[1:]}")
     tags.append(_first_tag(row))
@@ -81,7 +84,8 @@ def _why(row: dict, what: str, others: list[int], symbol: str, lookup: dict) -> 
 
 
 def pick(secs, curated_rows: list[dict], cfg: dict | None = None) -> list[dict]:
-    """The focus rows (see the module docstring), best first."""
+    """The focus rows (see the module docstring), best first. ``curated_rows``: the rows of
+    every watch list (pa_scanner/tables.py list_views)."""
     from pa_scanner.tables import to_entry
     cfg = {**FOCUS_DEFAULTS, **(cfg or {})}
     groups = getattr(secs, "groups", {})
@@ -99,6 +103,8 @@ def pick(secs, curated_rows: list[dict], cfg: dict | None = None) -> list[dict]:
         entry, close = r.get("entry"), r.get("close")
         if r.get("style") == "watch" or r.get("alert") or pd.isna(entry) or pd.isna(r.get("sl")):
             continue
+        if r.get("no_focus"):                              # a WAIT call: never in focus
+            continue
         gap = to_entry(entry, close)
         if pd.isna(gap) or not 0 <= gap <= cfg["max_to_entry_pct"]:
             continue
@@ -107,7 +113,7 @@ def pick(secs, curated_rows: list[dict], cfg: dict | None = None) -> list[dict]:
         if not r.get("rule_ok", True):
             continue
         others = _other_modules(symbol, own, groups)
-        points = 2 * bool(r.get("curated")) + len(others)
+        points = int(r.get("list_points", 2 if r.get("curated") else 0) or 0) + len(others)
         score = -1.0 if r.get("provisional") else module_score(r.get("score"), what)
         found.append({"symbol": r["symbol"], "close": close, "entry": entry, "to_entry": gap, "sl": r["sl"],
                       "sl_pct": r["sl_pct"], "t1": r["t1"], "t2": r["t2"], "t3": r["t3"],

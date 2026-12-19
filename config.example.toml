@@ -1,0 +1,119 @@
+# Example config.toml: copy it to config.toml and edit. `pa` creates config.toml with the
+# defaults on first run (without [[lists]]); config.toml itself is not in git.
+
+# Settings for `pa` (the daily run) and the default of every command.
+# A flag on the command line still overrides these. Edit freely: this file is
+# never overwritten.
+[daily]
+universe = "all_nse"        # nifty50, nifty500, top1000, all_nse, curated, ...
+capital = 1000000           # rupees, for the quantity in `pa stock`
+risk_pct = 1.0              # risk per trade, % of capital
+max_position_pct = 20       # one position at most this % of capital
+rows_setups = 0             # pa table rows (0 = all): 1 price action + SMC setups
+rows_early = 0              #                          2 early accumulation
+rows_band = 15              #                          3 band + cloud pullbacks
+rows_zones = 15             #                          4 discount zones, turning up
+top_buys = 10               # pa scan: cards shown (old view)
+top_zones = 15              # pa zones: rows shown (old view)
+show_shorts = false         # also sell setups (F&O stocks only)
+show_falling = false        # also list discount stocks that are still falling
+min_price = 50              # skip stocks below this price, rupees
+min_turnover_cr = 5         # skip stocks below this average daily turnover, crore
+min_bars = 250              # skip stocks with less history, trading days
+
+# Early accumulation footprints (pa_scanner/engine/footprints.py): thresholds.
+# Changing them changes what is flagged; the validation in
+# output/footprint_research.md was run with these defaults.
+[footprints]
+base_min_bars = 15          # base: the last 15-60 bars ...
+base_max_bars = 60
+base_atr_mult = 6.0         # ... have a high-low range <= 6 x ATR(14) at the base start
+base_prior_lookback = 60    # the base follows a move: within the 60 bars before it ...
+base_prior_move = 0.15      # ... price rose or fell at least 15% into it
+base_max_efficiency = 0.35  # not a straight trend: |net move| / path length inside the base
+contraction_ratio = 0.75    # range_contraction: ATR(10) / ATR(50) below this ...
+vcp_pullbacks = 3           # ... and the last 3 pullbacks in the base each shallower
+dryup_ratio = 0.7           # volume_dryup: 10-day average volume < 0.7 x 50-day, in a base
+pivot_bars = 3              # swing highs / lows: pivot length 3
+higher_lows = 3             # higher_lows: the last 3 swing lows rising ...
+higher_lows_window = 60     # ... all within the last 60 bars
+updown_bars = 20            # updown_volume: over 20 bars, up-close volume / down-close volume ...
+updown_ratio = 1.4          # ... >= 1.4 ...
+updown_max_move = 0.05      # ... while the 20-bar price change is within +-5%
+obv_bars = 50               # obv_divergence: OBV at a 50-day high, close below its 50-day high
+cmf_bars = 20               # cmf_positive: Chaikin Money Flow(20) ...
+cmf_min = 0.10              # ... above 0.10
+absorption_bars = 15        # absorption: in the last 15 bars a bar with ...
+absorption_volume = 2.5     # ... volume >= 2.5 x the 50-day average ...
+absorption_near_low_atr = 1.0   # ... within 1 ATR of the 20-day low, closing in its upper half
+absorption_hold_bars = 3    # ... or whose low no close breaks in the next 3 bars
+spring_reclaim_bars = 2     # spring: a low below the base low / swing low / EQL, a close back above within 2 bars
+spring_recent = 10          # ... counts for 10 bars after the reclaim
+pocket_bars = 10            # pocket_pivot: volume above the highest down-close volume of 10 bars
+rs_bars = 50                # rs_leading: close / ^NSEI at a 50-day high, price not
+turn_bars = 10              # band_turn: EMA band up_count from <= 1 ...
+band_from = 1
+band_to = 3                 # ... to >= 3 within 10 bars, close above the band
+choch_bars = 10             # choch_up: latest internal event CHoCH up, at most 10 bars ago
+ob_near_atr = 0.5           # in_discount_ob: inside or within 0.5 ATR of a fresh bullish OB
+tight_bars = 5              # tight_near_high: last 5 bars' range <= 1.5 x ATR ...
+tight_atr = 1.5
+tight_high_bars = 20        # ... and close within 3% of the 20-day high
+tight_near_high = 0.03
+a_min_footprints = 3        # pattern A: base + at least 3 of its 8 footprints
+b_trend_bars = 60           # pattern B: close above the band on >= 30 of the 60 bars before the high
+b_trend_above = 30
+b_high_lookback = 40        # pattern B: the pullback starts at the highest high of the last 40 bars ...
+b_min_pullback = 0.10       # ... and is at least 10% deep
+breakout_volume = 1.5       # BROKE OUT: close above the pivot on >= 1.5 x 50-day volume
+pattern_memory = 5          # a pattern stays active 5 bars (trigger / breakout may come later)
+max_stop_pct = 8.0          # no card if the stop is more than 8% below the entry
+watch_days = 10             # a WATCH alert is tracked for 10 sessions in the journal
+score_cap = 10              # ACCUM score: footprints true, at most 10
+
+# Your curated stocks (pa_scanner/curated.py): section 0 of `pa`, always scanned.
+[curated]
+file = "universe/curated.csv"   # one symbol per line, a CSV with a Symbol column, or a TradingView export
+max_rows = 0                    # section 0 rows (0 = every curated stock with something today)
+theme_groups = "universe/theme_groups.csv"   # fine theme -> group table (pa_scanner/themes.py)
+show_watch = true               # section 0 also shows your stocks' early WATCH rows
+
+# Level sanity check (pa_scanner/levels.py): a row failing it is hidden from every table
+# (`pa stock SYMBOL` still shows it, with the reason) and is not logged in the journal.
+[levels]
+max_sl_pct = 12.0           # SL more than 12% from the entry: hidden ("SL too wide")
+wide_sl_pct = 8.0           # 8-12%: shown, flagged "wide SL"
+max_t3_r = 5.0              # T3 further than 5R: capped at 5R, flagged "T3 capped"
+max_to_entry_pct = 10.0     # entry more than 10% from the close: hidden ("entry too far")
+
+# Section 2 of `pa`, early accumulation (pa_scanner/early.py).
+[early]
+show_watch = false          # WATCH rows failed validation: hidden, counted in one line
+
+# TODAY'S FOCUS, the block at the top of `pa` (pa_scanner/focus.py): buy rows actionable
+# at the next session.
+[focus]
+max_rows = 5                # at most this many rows
+max_to_entry_pct = 1.5      # entry 0% to 1.5% above the close
+max_sl_pct = 5.0            # SL at most 5% below the entry (and no wide-SL flag)
+only = false                # true: print only the focus block, the summary and the journal line
+
+# Paper journal (pa_scanner/journal.py).
+[journal]
+expiry_bars = 5             # a buy stop not filled after this many bars is expired (0R, not a loss);
+                            # a row's own shorter expiry (1 bar for most setups) still applies
+
+# Watch lists (pa_scanner/lists.py): each list is its own section of `pa`, right after
+# TODAY'S FOCUS, in this order. [curated] above is read as the first list unless a
+# [[lists]] entry names its file (then that entry's place wins).
+[[lists]]
+name = "My curated stocks"
+file = "universe/curated.csv"
+show = "firing"             # only stocks with a signal today
+[[lists]]
+name = "Video picks"
+file = "universe/video_picks.csv"
+show = "all"                # every stock, every day, even with no signal
+about = "host's calls, not checked"   # shown in the section header
+# Optional per list: max_rows (0 = all), show_watch (true), tag (WHY in TODAY'S FOCUS,
+# default "curated" / the name in the singular), points (focus rank: curated 2, others 1).

@@ -30,7 +30,7 @@ from pa_scanner import ratings, research
 from pa_scanner.config import Settings, load_settings
 from pa_scanner.data.calendar import latest_completed_session
 from pa_scanner.data.store import MASTER_INDEX, DailyStore
-from pa_scanner.data.bse import bse_ticker, splice_bse
+from pa_scanner.data.bse import bse_ticker, splice_bse, splice_former
 from pa_scanner.data.symbols import canonical_symbol
 from pa_scanner.data.universe import listing_dates, load_universe
 from pa_scanner.engine import band_cloud
@@ -274,7 +274,7 @@ def scan(
     backtest: bool = True,
     scan_step: bool = True,
     always: list[str] | None = None,
-    splice: list[str] | None = None,
+    splice: list[str] | dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return (candidates sorted by score, historical trades of every scanned symbol).
 
@@ -301,8 +301,10 @@ def scan(
     to the universe, without the price and turnover filters and with CURATED_MIN_BARS bars
     instead of min_bars (the latest session's bar is still needed). A universe symbol with
     the same base name but another ticker (SPELS vs SPELS.BO) is replaced by the ``always`` one.
-    ``splice``: curated symbols scanned on their NSE bars with the stored BSE (.BO) history in
-    front (pa_scanner.curated.splice decided which; the BSE file is not downloaded here).
+    ``splice``: list symbols scanned on their NSE bars with the stored BSE (.BO) history in
+    front (pa_scanner.curated.splice decided which; the BSE file is not downloaded here); a
+    dict {symbol: ticker} names the ticker whose bars go in front (a former listing:
+    pa_scanner/lists.py, data/bse.splice_former).
     """
     settings = settings or load_settings()
     started = time.monotonic()
@@ -415,8 +417,9 @@ def scan(
             step.ok(f"{bse_counts['spliced']:,} spliced, {bse_counts['rejected']:,} refused, "
                     f"{bse_counts['nothing_earlier']:,} with no earlier BSE bars")
 
-    if splice:                            # curated: BSE history in front of short NSE data
-        frames, _counts, notes, _refused = _splice_frames(store, [x for x in splice if x not in bse_frames])
+    if splice:                            # list stocks: BSE / former-listing history in front of their data
+        frames, _counts, notes, _refused = _splice_frames(store, [x for x in splice if x not in bse_frames],
+                                                          sources=splice if isinstance(splice, dict) else None)
         bse_frames.update(frames)
         bse_notes.update(notes)
 
@@ -629,27 +632,30 @@ def _stored_rows(store: DailyStore, symbol: str) -> int:
     return len(pd.read_parquet(path, columns=[]))
 
 
-def _splice_frames(store: DailyStore, short: list[str]
+def _splice_frames(store: DailyStore, short: list[str], sources: dict[str, str] | None = None
                    ) -> tuple[dict[str, pd.DataFrame], dict[str, int], dict[str, str], list[str]]:
-    """BSE (.BO) bars spliced in front of each symbol's stored NSE bars (data/bse.splice_bse).
-    Returns (frames, counts, notes, refused lines)."""
+    """BSE (.BO) bars spliced in front of each symbol's stored NSE bars (data/bse.splice_bse),
+    or, for a symbol in ``sources``, the bars of that ticker (a .BO: the BSE rule; another:
+    a former listing, data/bse.splice_former). Returns (frames, counts, notes, refused lines)."""
     frames: dict[str, pd.DataFrame] = {}
     counts = {"spliced": 0, "rejected": 0, "nothing_earlier": 0}
     notes: dict[str, str] = {}
     rejected: list[str] = []
     for symbol in short:
+        source = (sources or {}).get(symbol) or bse_ticker(symbol)
         try:
             nse = store.load(symbol)
             if nse.attrs.get("price_break"):        # BSE bars from before a break are another series
                 notes[symbol] = f"not spliced: price break on {nse.attrs['price_break']}"
                 counts["nothing_earlier"] += 1
                 continue
-            bse = store.load(bse_ticker(symbol)) if store.path(bse_ticker(symbol)).exists() else None
+            bse = store.load(source) if store.path(source).exists() else None
         except Exception as exc:
             notes[symbol] = f"not spliced: {exc}"
             counts["rejected"] += 1
             continue
-        spliced, message = splice_bse(nse, bse)
+        spliced, message = (splice_bse(nse, bse) if source.upper().endswith(".BO")
+                            else splice_former(nse, bse))
         if spliced is not None:
             frames[symbol] = spliced
             counts["spliced"] += 1

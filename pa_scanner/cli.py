@@ -5,6 +5,7 @@
     pa stock RELIANCE                             # one stock: every detail (cards, zone, OBs, MTF, footprints)
     pa journal                                    # the journal report
     pa curated [add SYMBOL [theme] [style] | remove SYMBOL]   # your curated list (section 0 of pa)
+    pa list [NAME [add SYMBOL [call] | remove SYMBOL]]        # every watch list, one list, edit one
     pa help                                       # cheat sheet
 
 Power use (every default comes from config.toml [daily]; a flag overrides it):
@@ -38,7 +39,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, curated, daily, early, journal, tables, themes, zones
+from pa_scanner import cards, curated, daily, early, journal, lists, tables, themes, zones
 from pa_scanner.config import (
     DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_section,
     load_settings, load_view,
@@ -55,7 +56,7 @@ from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
 COMMANDS = ("daily", "band", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal",
-            "curated")
+            "curated", "list")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
@@ -326,9 +327,14 @@ def cmd_stock(args) -> str:
         fps = early.stock_lines(symbol, prepared, index_close, early_cfg, settings.tick)
     except (FileNotFoundError, ValueError, IndexError):
         pass
+    try:
+        mine = lists.stock_lines(symbol, lists.load(getattr(args, "config", None)))
+    except ValueError:
+        mine = []
     text = daily.stock_report(symbol, rows, candidates, color=use_color(args),
                               max_position_pct=args.max_position_pct, skip_note=note, trend=trend,
-                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct, levels_cfg=levels_cfg)
+                              footprints=fps, capital=args.capital, risk_pct=args.risk_pct, levels_cfg=levels_cfg,
+                              list_lines=mine)
     print(text, flush=True)
     return text
 
@@ -354,6 +360,71 @@ def cmd_curated(args) -> str:
     resolved = curated.resolve(entries, store, download=False, series=hints)
     rules = themes.load_rules(themes.groups_path(cfg))
     text = curated.show(resolved, path, latest_completed_session(store.clock()), rules)
+    print(text)
+    return text
+
+
+LIST_USAGE = 'pa list [NAME [add SYMBOL [call] | remove SYMBOL]]   e.g. pa list "Video picks" add KMEW BUY'
+
+
+def cmd_list(args) -> str:
+    """pa list: every watch list and its counts; pa list NAME: one list and each stock's data
+    (stored files only); pa list NAME add SYMBOL [call] / remove SYMBOL: edit its file."""
+    words = list(args.words or [])
+    watch = lists.load(getattr(args, "config", None))
+    store = _store(_settings(args))
+    if not words:
+        table = [["#", "LIST", "FILE", "SHOW", "STOCKS", "RESOLVED", "NOT FOUND"]]
+        for n, wl in enumerate(watch, 1):
+            entries = curated.read_list(wl.path) if wl.path.exists() else []
+            resolved = (lists.resolve_list(wl, store, download=False, write=False)[0] if entries else [])
+            missing = [r.entry.name for r in resolved if not r.ticker]
+            rel = wl.path.relative_to(daily.PROJECT_ROOT) if wl.path.is_relative_to(daily.PROJECT_ROOT) else wl.path
+            table.append([f"{wl.label}", wl.name, str(rel) + ("" if wl.path.exists() else " (missing)"), wl.show,
+                          str(len(entries)), str(sum(1 for r in resolved if r.ticker)), ", ".join(missing) or "-"])
+        widths = [max(len(r[k]) for r in table) for k in range(len(table[0]))]
+        out = ["WATCH LISTS (config.toml [[lists]]; [curated] is the first unless a list names its file)"]
+        out += ["  ".join(c.rjust(w) if k in (4, 5) else c.ljust(w) for k, (c, w) in enumerate(zip(r, widths))).rstrip()
+                for r in table]
+        out += ["Data: stored files only (`pa` downloads what is missing). " + LIST_USAGE]
+        text = "\n".join(out)
+        print(text)
+        return text
+    wl = lists.find(watch, words[0])
+    rest = words[1:]
+    if rest and rest[0].lower() in ("add", "remove"):
+        if len(rest) < 2:
+            raise ValueError(f"pa list \"{wl.name}\" {rest[0]} needs a SYMBOL")
+        if rest[0].lower() == "add":
+            call = rest[2] if len(rest) > 2 else ""
+            if len(rest) > 3:
+                raise ValueError(LIST_USAGE)
+            text = curated.add(wl.path, rest[1], call=call)
+        else:
+            text = curated.remove(wl.path, rest[1])
+        print(text)
+        return text
+    if rest:
+        raise ValueError(LIST_USAGE)
+    if not wl.path.exists():
+        text = f"No list file at {wl.path}: pa list \"{wl.name}\" add SYMBOL starts one."
+        print(text)
+        return text
+    resolved, _ = lists.resolve_list(wl, store, download=False, write=False)
+    rules = themes.load_rules(themes.groups_path({"theme_groups": wl.theme_groups}))
+    footer = [f"{wl.name}: {lists.summary(resolved)}"]
+    for r in resolved:
+        notes = [x for x in (f"symbol {r.renamed_from} -> {lists.written_symbol(r)}" if r.renamed_from else "",
+                             f"name {r.name_check}" + (f" ({r.listed})" if r.listed and r.name_check == "confirmed"
+                                                      else "") if r.name_check else "",
+                             r.splice if (r.bse_rows or r.former_rows or r.splice.startswith("not")) else "",
+                             f"price break {r.price_break}" if r.price_break else "") if x]
+        if notes:
+            footer.append(f"  {r.entry.name}: " + "; ".join(notes))
+    footer.append("Data: stored files only (`pa` downloads what is missing and writes confirmed symbols back). "
+                  f'Edit: pa list "{wl.name}" add SYMBOL [call] | pa list "{wl.name}" remove SYMBOL')
+    text = curated.show(resolved, wl.path, latest_completed_session(store.clock()), rules,
+                        title=lists.list_title_text(wl), footer=footer)
     print(text)
     return text
 
@@ -486,7 +557,11 @@ def cmd_journal(args) -> str:
         n = journal.mark(args.symbol, args.decision, args.note or "", day=args.date, path=path)
         text = f"Marked {n} row{'s' if n != 1 else ''} of {journal.bare(args.symbol)}: {args.decision}"
     else:                                   # report (also `pa journal` with no action)
-        text = journal.report(path)
+        try:
+            watch = [w.name for w in lists.load(getattr(args, "config", None)) if not w.curated]
+        except ValueError:                  # a broken [[lists]]: the report without those groups
+            watch = []
+        text = journal.report(path, watch=watch)
     print(text)
     return text
 
@@ -614,6 +689,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", default="", help="a note (NOTE column)")
     p.set_defaults(func=cmd_curated)
 
+    p = sub.add_parser("list", parents=[common],
+                       help='your watch lists: show all, NAME, NAME add SYMBOL [call], NAME remove SYMBOL')
+    p.add_argument("words", nargs="*", help='e.g. "Video picks" add KMEW BUY')
+    p.set_defaults(func=cmd_list)
+
     p = sub.add_parser("help", help="a short cheat sheet")
     p.set_defaults(func=cmd_help)
 
@@ -654,14 +734,14 @@ def main(argv: list[str] | None = None):
     apply_defaults(args)
     # scan keeps the terminal clean (warnings only); backtest/chart show progress
     quiet = args.command in ("daily", "band", "stock", "scan", "zones", "help", "take", "skip",
-                             "curated") and not getattr(args, "verbose", False)
+                             "curated", "list") and not getattr(args, "verbose", False)
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:
         result = args.func(args)
         return None if from_shell else result
     except ValueError as exc:
-        if args.command not in ("journal", "take", "skip", "curated"):
+        if args.command not in ("journal", "take", "skip", "curated", "list"):
             raise
         sys.stderr.write(f"{exc}\n")
         raise SystemExit(1) from None

@@ -86,6 +86,10 @@ STYLE_COLUMNS = ("style",)
 STYLE_FLAGS = {"sme_high_risk": "SME", "recent_listing": "new listing"}   # section 0 FLAGS
 SERIES_COLUMNS = ("series",)
 NAME_COLUMNS = ("name", "company", "company name", "company_name")
+CALL_COLUMNS = ("call",)                       # a watch list's call (BUY / WAIT), pa_scanner/lists.py
+WHEN_COLUMNS = ("when",)
+FORMER_COLUMNS = ("former", "old symbol", "old_symbol", "formerly")
+OLD_SYMBOL = re.compile(r"\b[Oo]ld [Ss]ymbols?:?\s+([A-Z0-9][A-Z0-9&\-]*)")
 NO_SOURCE = "no data source (new SME listing)"
 NOT_ON_YAHOO = "not on Yahoo (NSE or BSE)"
 VALID = re.compile(r"^[A-Z0-9][A-Z0-9&\-]*$")
@@ -104,6 +108,9 @@ class Entry:
     company: str = ""             # Name column of a CSV list
     theme: str = ""               # Theme column: a fine theme (defence_electronics)
     style: str = ""               # Style column (sme_high_risk, recent_listing, ...)
+    call: str = ""                # Call column of a watch list (BUY / WAIT)
+    when: str = ""                # When column of a watch list
+    former: str = ""              # old symbols: Former column, or "old symbol X" in the note
 
 
 def parse_symbol(text: str, series: str | None = None) -> Entry | None:
@@ -176,6 +183,9 @@ def parse(text: str) -> list[Entry]:
         company = next((fields[c] for c in NAME_COLUMNS if c in fields), None)
         theme = next((fields[c] for c in THEME_COLUMNS if c in fields), None)
         style = next((fields[c] for c in STYLE_COLUMNS if c in fields), None)
+        call = next((fields[c] for c in CALL_COLUMNS if c in fields), None)
+        when = next((fields[c] for c in WHEN_COLUMNS if c in fields), None)
+        former = next((fields[c] for c in FORMER_COLUMNS if c in fields), None)
         for row in reader:
             entry = parse_symbol(row.get(sym) or "", (row.get(series) or "") if series else None)
             if entry:
@@ -183,6 +193,9 @@ def parse(text: str) -> list[Entry]:
                 entry.company = str(row.get(company) or "").strip() if company else ""
                 entry.theme = str(row.get(theme) or "").strip() if theme else ""
                 entry.style = str(row.get(style) or "").strip() if style else ""
+                entry.call = str(row.get(call) or "").strip().upper() if call else ""
+                entry.when = str(row.get(when) or "").strip() if when else ""
+                entry.former = str(row.get(former) or "").strip().upper() if former else ""
                 out.append(entry)
     else:
         for n, line in enumerate(text.splitlines()):
@@ -198,6 +211,8 @@ def parse(text: str) -> list[Entry]:
                 out.append(entry)
     seen: dict[str, Entry] = {}
     for entry in out:
+        old = [x.upper() for x in re.split(r"[,;/ ]+", entry.former) if x.strip()] + OLD_SYMBOL.findall(entry.note)
+        entry.former = " ".join(x for x in dict.fromkeys(old) if VALID.match(x) and x != entry.name)
         seen.setdefault(entry.name, entry)
     return list(seen.values())
 
@@ -232,9 +247,10 @@ def _written(entry: Entry, ns: bool) -> str:
     return f"{base}.NS" if ns else base
 
 
-def add(path: str | Path, symbol: str, note: str = "", theme: str = "", style: str = "") -> str:
-    """Append ``symbol`` (and ``note``, ``theme``, ``style``) in the file's own format; a CSV
-    gets a Note / Theme / Style column if it needs one. Returns a one-line message."""
+def add(path: str | Path, symbol: str, note: str = "", theme: str = "", style: str = "", call: str = "") -> str:
+    """Append ``symbol`` (and ``note``, ``theme``, ``style``, ``call``) in the file's own format;
+    a CSV gets a Note / Theme / Style / Call column if it needs one. Returns a one-line message."""
+    call = call.strip().upper()
     path = Path(path)
     entry = parse_symbol(symbol)
     if entry is None:
@@ -243,6 +259,8 @@ def add(path: str | Path, symbol: str, note: str = "", theme: str = "", style: s
     if any(e.name == entry.name for e in parse(text)):
         return f"{entry.name} is already in {path.name}"
     kind = detect_format(text) if text.strip() else "csv"
+    if kind == "lines" and call and not note:
+        note = call                                     # a plain list keeps the call as its note
     if kind == "lines" and (theme or style) and not note:
         first_cell = (_cells(next((x for x in text.splitlines() if x.strip()), "")) or [""])[0]
         if first_cell.strip().lower() not in SYMBOL_COLUMNS and text.strip():
@@ -254,7 +272,7 @@ def add(path: str | Path, symbol: str, note: str = "", theme: str = "", style: s
     if kind == "tradingview":
         token = f"{'BSE' if entry.exchange == 'BSE' else 'NSE'}:{entry.name.replace('-', '_')}"
         path.write_text(text.rstrip("\n") + ("," if text.strip() else "") + token + "\n", encoding="utf-8")
-        extra = " (TradingView lists have no notes or themes)" if note or theme or style else ""
+        extra = " (TradingView lists have no notes or themes)" if note or theme or style or call else ""
     elif kind == "csv" or not text.strip():
         rows = list(csv.reader(io.StringIO(text))) if text.strip() else [["Symbol"]]
         header = rows[0]
@@ -270,11 +288,11 @@ def add(path: str | Path, symbol: str, note: str = "", theme: str = "", style: s
             return at
 
         at = {"note": column(NOTE_COLUMNS, "Note", note), "theme": column(THEME_COLUMNS, "Theme", theme),
-              "style": column(STYLE_COLUMNS, "Style", style)}
+              "style": column(STYLE_COLUMNS, "Style", style), "call": column(CALL_COLUMNS, "Call", call)}
         rows = [header] + [r + [""] * (len(header) - len(r)) for r in rows[1:]]
         new = [""] * len(header)
         new[sym] = _written(entry, _style_ns(text))
-        for key, value in (("note", note), ("theme", theme), ("style", style)):
+        for key, value in (("note", note), ("theme", theme), ("style", style), ("call", call)):
             if at[key] is not None:
                 new[at[key]] = value
         series_at = next((i for i, h in enumerate(lower) if h in SERIES_COLUMNS), None)
@@ -329,6 +347,47 @@ def remove(path: str | Path, symbol: str) -> str:
     return f"Removed {entry.name} from {path.name}"
 
 
+def rewrite_symbol(path: str | Path, given: str, written: str) -> bool:
+    """Replace the symbol cell / token written as ``given`` with ``written`` (a confirmed
+    correction, pa_scanner/lists.py); every other cell is kept. True when the file changed."""
+    path = Path(path)
+    if not path.exists() or not given or given.strip().upper() == written.strip().upper():
+        return False
+    text = path.read_text(encoding="utf-8-sig")
+    kind = detect_format(text)
+    want = given.strip().upper()
+    if kind == "tradingview":
+        new_entry = parse_symbol(written)
+        if new_entry is None:
+            return False
+        token = f"{'BSE' if new_entry.exchange == 'BSE' else 'NSE'}:{new_entry.name.replace('-', '_')}"
+        lines = [",".join(token if t.strip().upper() == want else t for t in line.split(","))
+                 for line in text.splitlines()]
+        new = "\n".join(lines) + "\n"
+    elif kind == "csv":
+        rows = list(csv.reader(io.StringIO(text)))
+        lower = [h.strip().lower() for h in rows[0]]
+        sym = next(i for i, h in enumerate(lower) if h in SYMBOL_COLUMNS)
+        for r in rows[1:]:
+            if len(r) > sym and r[sym].strip().upper() == want:
+                r[sym] = written
+        out = io.StringIO()
+        csv.writer(out, lineterminator="\n").writerows(rows)
+        new = out.getvalue()
+    else:
+        lines = []
+        for line in text.splitlines(keepends=True):
+            cells = _cells(line) if line.strip() else []
+            if cells and cells[0].strip().upper() == want:
+                line = line.replace(cells[0].strip(), written, 1)
+            lines.append(line)
+        new = "".join(lines)
+    if new == text:
+        return False
+    path.write_text(new, encoding="utf-8")
+    return True
+
+
 # ---- resolution -----------------------------------------------------------------------------------------
 
 @dataclass
@@ -342,6 +401,13 @@ class Resolved:
     nse_rows: int = 0                     # bars from NSE bhavcopies in the stored file (0: none)
     history: str = ""                     # what the NSE bhavcopy backfill did, or why not
     splice: str = ""                      # what the splice did, or why it was refused
+    former: str = ""                      # a former listing's ticker spliced in front (lists.py)
+    former_rows: int = 0                  # its bars in front (0: none)
+    found_by: str = ""                    # "name": found by company name (lists.py)
+    renamed_from: str = ""                # the symbol as written, when it was corrected
+    listed: str = ""                      # the listed company name (and where) of the ticker
+    name_check: str = ""                  # confirmed / mismatch: ... / unchecked / name not found
+    price_break: str = ""                 # a recent price break in the data (ISO date)
 
     @property
     def symbol(self) -> str | None:
@@ -373,7 +439,9 @@ class Resolved:
                     given=e["given"], company=e["company"], theme=e["theme"], style=e["style"], ticker=self.ticker or "", symbol=self.symbol or "",
                     bars=self.bars, last=self.last or "", status=self.status, via_bse=self.via_bse,
                     bse_rows=self.bse_rows, splice=self.splice, nse_rows=self.nse_rows, history=self.history,
-                    reason=self.reason)
+                    reason=self.reason, call=e["call"], when=e["when"], former=self.former,
+                    former_rows=self.former_rows, found_by=self.found_by, renamed_from=self.renamed_from,
+                    listed=self.listed, name_check=self.name_check, price_break=self.price_break)
 
 
 def tickers(entry: Entry) -> list[str]:
@@ -385,6 +453,8 @@ def tickers(entry: Entry) -> list[str]:
     if entry.series:
         out.append(f"{name}-{entry.series}.NS")
     out.append(f"{name}.BO")
+    for old in (entry.former or "").split():          # the data may still be under an old symbol
+        out += [f"{old}.NS", f"{old}.BO"]
     return out
 
 
@@ -635,7 +705,9 @@ def _num(a, i) -> float:
 
 
 def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) -> dict:
-    """{"events": [tags of what happened on the last bar], "close", "cloud_top", "details"}.
+    """{"events": [tags of what happened on the last bar], "close", "cloud_top", "details",
+    "state"}. ``state``: the last bar's 20 EMA ("ema") and cloud position ("cloud_pos"), for
+    the REASON of a watch-list row with no signal (pa_scanner/tables.py state_tag).
 
     CHoCH up / BOS up today (swing or internal), band turned green (every EMA up today, not
     yesterday), cloud breakout (close above the cloud top today, not yesterday), EQL swept
@@ -647,7 +719,10 @@ def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) ->
     out: list[str] = []
     details: dict[str, dict] = {}
     if i < 1:
-        return {"events": out, "close": float("nan"), "cloud_top": float("nan"), "details": details}
+        return {"events": out, "close": float("nan"), "cloud_top": float("nan"), "details": details, "state": {}}
+    state = {"ema": float(prepared["ema"].iat[i]) if "ema" in prepared else float("nan"),
+             "cloud_pos": str(band["cloud_pos"].iat[i] or "") if band is not None and "cloud_pos" in band
+             and len(band) == len(prepared) else ""}
     for name in ("swing", "internal"):
         column = F.get(f"{name}_event")
         ev = "" if column is None or len(column) <= i else str(column[i] or "")
@@ -688,7 +763,7 @@ def events(prepared: pd.DataFrame, F: dict, band: pd.DataFrame | None = None) ->
             details["tapped bull OB"] = {"kind": "ob", "bar": i, "ob_top": top, "ob_bottom": bottom,
                                          "ob_source": p.rstrip("_")}
             break
-    return {"events": out, "close": float(close[i]), "cloud_top": cloud_top, "details": details}
+    return {"events": out, "close": float(close[i]), "cloud_top": cloud_top, "details": details, "state": state}
 
 
 # ---- pa curated --------------------------------------------------------------------------------------
@@ -704,9 +779,11 @@ def with_groups(entries: list[dict], rules) -> list[dict]:
     return entries
 
 
-def show(resolved: list[Resolved], path: Path, session, rules=None) -> str:
-    """`pa curated`: the list grouped by theme group (largest group first, "(no theme)" last),
-    each stock's data (stored files only), and the summary line."""
+def show(resolved: list[Resolved], path: Path, session, rules=None, title: str = "MY CURATED STOCKS",
+         footer: list[str] | None = None) -> str:
+    """`pa curated` / `pa list NAME`: the list grouped by theme group (largest group first, "(no
+    theme)" last), each stock's data (stored files only), and the summary line (``footer``:
+    other closing lines instead of the curated ones)."""
     import datetime as dt
     from pa_scanner.themes import group_of
     rows, groups = [], {}
@@ -721,13 +798,17 @@ def show(resolved: list[Resolved], path: Path, session, rules=None) -> str:
             status += f" ({r.entry.series})"
         if r.bse_rows:
             status += f", +{r.bse_rows:,} BSE bars"
+        if r.former_rows:
+            status += f", +{r.former_rows:,} {r.former} bars"
+        if r.price_break:
+            status += f", price break {r.price_break}"
         group = group_of(r.entry.theme, rules or [])[0] or NO_THEME
         groups.setdefault(group, []).append(len(rows))
-        rows.append([str(n), r.entry.name, r.entry.company[:26], r.entry.style[:22], r.entry.note[:24],
-                     r.ticker or "-", f"{r.bars:,}" if r.ticker else "-",
+        rows.append([str(n), r.entry.name, r.entry.company[:26], r.entry.style[:22], r.entry.call[:5],
+                     r.entry.when[:24], r.entry.note[:24], r.ticker or "-", f"{r.bars:,}" if r.ticker else "-",
                      f"{last:%a} {last.day} {last:%b}" if last else "-", status])
-    header = ["#", "STOCK", "NAME", "STYLE", "NOTE", "DATA", "BARS", "LAST BAR", "STATUS"]
-    for k in (4, 3, 2):                                # no empty NAME / STYLE / NOTE column
+    header = ["#", "STOCK", "NAME", "STYLE", "CALL", "WHEN", "NOTE", "DATA", "BARS", "LAST BAR", "STATUS"]
+    for k in (6, 5, 4, 3, 2):                          # no empty NAME / STYLE / CALL / WHEN / NOTE column
         if not any(x[k] for x in rows):
             header.pop(k)
             rows = [x[:k] + x[k + 1:] for x in rows]
@@ -737,7 +818,7 @@ def show(resolved: list[Resolved], path: Path, session, rules=None) -> str:
     def line(cells):
         return "  ".join(c.rjust(w) if k in right else c.ljust(w) for k, (c, w) in enumerate(zip(cells, widths))).rstrip()
 
-    out = [f"MY CURATED STOCKS | {path} | {len(resolved):,} stocks", line(header)]
+    out = [f"{title} | {path} | {len(resolved):,} stocks", line(header)]
     order = sorted(groups, key=lambda g: (g == NO_THEME, -len(groups[g]), g))
     for group in order:
         out += ["", f"{group} ({len(groups[group])})"] + [line(rows[k]) for k in groups[group]]
@@ -746,7 +827,8 @@ def show(resolved: list[Resolved], path: Path, session, rules=None) -> str:
         if not r.ticker:
             lost.setdefault(r.reason, []).append(r.entry.name)
     out += [""] + [f"Not found, {reason}: {', '.join(names)}." for reason, names in lost.items()]
-    out += [f"Curated: {summary(resolved)}",
-            "Data: stored files only (`pa` downloads what is missing). "
-            "Edit: pa curated add SYMBOL [theme] [style] | pa curated remove SYMBOL"]
+    out += footer if footer is not None else [
+        f"Curated: {summary(resolved)}",
+        "Data: stored files only (`pa` downloads what is missing). "
+        "Edit: pa curated add SYMBOL [theme] [style] | pa curated remove SYMBOL"]
     return "\n".join(out)
