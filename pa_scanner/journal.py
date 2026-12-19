@@ -34,6 +34,13 @@ list: the other watch lists the stock is in (config [[lists]], pa_scanner/lists.
 curated list has its own column), " | " between two, e.g. "Video picks"; blank for other
 stocks and older rows. `pa journal` shows one group per list name.
 
+Watch plans (pa_scanner/watch_plan.py): the levels section 0b shows for a stock of a
+show = "all" list with no signal, kind "plan", setup plan_pb (pullback: a buy LIMIT, filled
+when the low comes down to the entry, at the open if it opens below) or plan_brk (breakout:
+a buy stop), logged only when they pass the level check (order "limit" for plan_pb), with
+list = the list that showed them. Not setups: `pa journal` shows them as "<list> plans",
+apart from every other group and statistic.
+
 Baseline: each scan day also adds 5 random liquid stocks (they passed the
 same skip checks as the scan; curated stocks scanned only thanks to their
 relaxed filters are left out) with a long "random" signal on the last bar:
@@ -90,6 +97,9 @@ COST_PCT = 0.1
 RANDOM_PER_DAY = 5
 RANDOM = "random"
 PROVISIONAL = "provisional"
+PLAN = "plan"
+PLANS = "plans"           # module() of a watch plan row: its own "<list> plans" group only
+LIMIT_SETUPS = ("plan_pb",)
 EARLY = "early"
 MIN_CLOSED = 100          # "too early" until this many closed signal trades ...
 MIN_DAYS = 90             # ... over at least this many calendar days
@@ -167,6 +177,8 @@ def module(row: dict) -> str:
     kind, setup = row.get("kind", ""), str(row.get("setup", ""))
     if kind == RANDOM:
         return "random baseline"
+    if kind == PLAN:
+        return PLANS
     if kind == PROVISIONAL:
         return "zones" if setup == "zone" else "provisional"
     if kind == EARLY:
@@ -187,12 +199,17 @@ def dup_key(row: dict) -> tuple:
     return bare(row["symbol"]), module(row), row.get("side", ""), entry
 
 
+def order_of(row: dict) -> str:
+    """"limit" for a watch plan's pullback (plan_pb), else "stop"."""
+    return "limit" if str(row.get("setup", "")) in LIMIT_SETUPS else "stop"
+
+
 def level_problem(row: dict, cfg: dict | None = None) -> str:
     """pa_scanner/levels.check_levels on a row's logged levels: "" or the reason."""
     from pa_scanner.levels import check_levels
     ok, reason = check_levels(row.get("side", "BUY"), _num(row.get("close")), _num(row.get("entry")),
                               _num(row.get("stop")), _num(row.get("t1")), _num(row.get("t2")),
-                              _num(row.get("t3")), cfg)
+                              _num(row.get("t3")), cfg, order=order_of(row))
     return "" if ok else reason
 
 
@@ -321,6 +338,28 @@ def provisional_rows(zone_rows: pd.DataFrame | None, candidates: pd.DataFrame) -
     return out
 
 
+def plan_rows(plans: list[dict], candidates: pd.DataFrame) -> list[dict]:
+    """Kind "plan" rows from section 0b's watch plans: ``plans`` = [{"symbol", "list", "plan"
+    (pa_scanner/watch_plan.plan)}] (pa_scanner/tables.py plan_rows)."""
+    from pa_scanner import watch_plan
+    attrs = candidates.attrs
+    session, provider = attrs["session"], attrs.get("provider") or ""
+    out = []
+    for x in plans:
+        p = x["plan"]
+        out.append({
+            "added_on": session, "kind": PLAN, "symbol": bare(x["symbol"]), "setup": watch_plan.SETUPS[p["kind"]],
+            "signal_date": session, "side": "BUY", "setups": p["kind"], "confluence": "",
+            "close": _price(p["close"]), "entry": _price(p["entry"]), "stop": _price(p["sl"]),
+            "t1": _price(p["t1"]), "t2": _price(p["t2"]), "t3": _price(p["t3"]), "t3_basis": p["t3_basis"],
+            "expiry": "", "qty": "", "risk_pct": f"{p['sl_pct']:.2f}", "filters": "", "n_filters": "0",
+            "pa": "", "smc": "", "ob": "", "total": "", "tags": " | ".join([*p["flags"], *p["how"]]),
+            "provider": provider, "data_date": session, "rule_ok": "true", "curated": "false", "theme_group": "",
+            "list": x["list"], "my_take": "", "my_note": "", "status": "pending",
+        })
+    return out
+
+
 def _screen(rows: list[dict], seen: set, trades: set, cfg: dict | None, skipped: dict) -> list[dict]:
     """The rows to log: not already logged (``seen``: symbol + setup + signal date), levels
     passing check_levels (T3 capped first, as `pa` shows it) and not a repeat of a logged
@@ -349,9 +388,10 @@ def _screen(rows: list[dict], seen: set, trades: set, cfg: dict | None, skipped:
 
 def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
            ctx: pd.DataFrame | None = None, provisional: list[dict] | None = None,
-           levels_cfg: dict | None = None) -> dict:
-    """Append the scan's new signals, (once per day) the random baseline and the
-    ``provisional`` rows (provisional_rows). Rows whose levels fail the check (config
+           levels_cfg: dict | None = None, plans: list[dict] | None = None) -> dict:
+    """Append the scan's new signals, (once per day) the random baseline, the
+    ``provisional`` rows (provisional_rows) and the watch ``plans`` (plan_rows; their
+    "list" is the list that showed them). Rows whose levels fail the check (config
     [levels], pa_scanner/levels.py) or that repeat a logged trade are not logged.
     Returns counts ("skipped": {reason: n})."""
     path = Path(path)
@@ -372,6 +412,7 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
         liquid = [s for s in attrs.get("eligible", []) if s not in set(attrs.get("relaxed_only") or [])]
         baseline = _screen(random_rows(store, liquid, session, provider, ctx), seen, trades, levels_cfg, skipped)
     prov = _screen(list(provisional or []), seen, trades, levels_cfg, skipped)
+    planned = _screen(list(plans or []), seen, trades, levels_cfg, skipped)
     mine = {bare(e["symbol"]): e.get("theme_group", "")
             for e in (attrs.get("curated") or {}).get("entries") or [] if e.get("symbol")}
     member: dict[str, list[str]] = {}
@@ -388,9 +429,14 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
         r["curated"] = "true" if name in mine else "false"
         r["theme_group"] = mine.get(name, "") or themes.get(name, "")
         r["list"] = " | ".join(member.get(name, []))
-    if new or early_new or baseline or prov:
-        _append(new + early_new + baseline + prov, path)
+    for r in planned:
+        name = bare(r["symbol"])
+        r["curated"] = "true" if name in mine else "false"
+        r["theme_group"] = mine.get(name, "") or themes.get(name, "")
+    if new or early_new or baseline or prov or planned:
+        _append(new + early_new + baseline + prov + planned, path)
     return {"signals": len(new), "early": len(early_new), "random": len(baseline), "provisional": len(prov),
+            "plans": len(planned),
             "duplicates": len(signal_rows(candidates, provider, session)) - len(new), "skipped": skipped}
 
 
@@ -474,17 +520,21 @@ def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: flo
     signal = pd.Timestamp(row["signal_date"])
     b = int(dates.searchsorted(signal, side="right")) - 1        # the signal bar (or the last before it)
     expiry = min(int(row["expiry"] or expiry_bars), int(expiry_bars))
+    limit = order_of(row) == "limit"            # a buy limit waits below: the low must come down to it
     out = {"status": "pending"}
     fill_bar = None
     for j in range(b + 1, min(b + expiry, len(df) - 1) + 1):
-        if (h[j] >= entry) if d > 0 else (l[j] <= entry):
+        if (l[j] <= entry if d > 0 else h[j] >= entry) if limit else (h[j] >= entry if d > 0 else l[j] <= entry):
             fill_bar = j
             break
     if fill_bar is None:
         if len(df) - 1 >= b + expiry:
             out["status"] = "expired"
         return out
-    fill = max(o[fill_bar], entry) if d > 0 else min(o[fill_bar], entry)
+    if limit:
+        fill = min(o[fill_bar], entry) if d > 0 else max(o[fill_bar], entry)
+    else:
+        fill = max(o[fill_bar], entry) if d > 0 else min(o[fill_bar], entry)
     out.update(status="open", fill_date=str(dates[fill_bar].date()), fill=_price(fill))
     runs = {
         "r_t1": walk(d, fill, stop, [t1], o, h, l, c, fill_bar, max_hold),
@@ -661,26 +711,38 @@ def closed_r(rows: pd.DataFrame, old: bool = False) -> pd.Series:
     return rows["r_scaled"].dropna()
 
 
-def module_rows(df: pd.DataFrame, watch: tuple[str, ...] | list[str] = ()) -> list[tuple[str, pd.DataFrame]]:
+def module_rows(df: pd.DataFrame, watch: tuple[str, ...] | list[str] = (),
+                plans: tuple[str, ...] | list[str] = ()) -> list[tuple[str, pd.DataFrame]]:
     """(GROUP, rows) in the order of the `pa journal` table. ``watch``: the configured watch
-    lists other than the curated one, each a group even before it has a row."""
+    lists other than the curated one, each a group even before it has a row; ``plans``: the
+    show = "all" lists, each with a "<list> plans" group (watch plans, kept out of every
+    other group)."""
     mod = df.apply(lambda r: module(r.to_dict()), axis=1) if len(df) else pd.Series(dtype=str)
+    counted = (mod != "random baseline") & (mod != PLANS)
     out = [(name, df[mod == name]) for name in MODULES if name != "random baseline"]
-    out.append(("curated", df[(df.curated == "true") & (mod != "random baseline")]))
+    out.append(("curated", df[(df.curated == "true") & counted]))
     cells = df["list"].fillna("") if "list" in df else pd.Series("", index=df.index)
-    names = list(dict.fromkeys([*watch, *(n.strip() for cell in cells for n in str(cell).split("|") if n.strip())]))
+
+    def inside(name):
+        return cells.map(lambda c: name in [x.strip() for x in str(c).split("|")]).astype(bool)
+    names = list(dict.fromkeys([*watch, *(n.strip() for cell in cells[counted] for n in str(cell).split("|")
+                                          if n.strip())]))
     for name in names:                                      # one group per watch list
-        inside = cells.map(lambda c, n=name: n in [x.strip() for x in str(c).split("|")]).astype(bool)
-        out.append((name, df[inside & (mod != "random baseline")]))
+        out.append((name, df[inside(name) & counted]))
+    planned = list(dict.fromkeys([*plans, *(n.strip() for cell in cells[mod == PLANS] for n in str(cell).split("|")
+                                            if n.strip())]))
+    for name in planned:                                    # watch plans: their own group only
+        out.append((f"{name} plans", df[inside(name) & (mod == PLANS)]))
     out.append(("random baseline", df[mod == "random baseline"]))
-    out.append(("all but random", df[mod != "random baseline"]))
+    out.append(("all but random", df[counted]))
     return out
 
 
-def module_table(df: pd.DataFrame, old: bool = False, watch: tuple[str, ...] | list[str] = ()) -> list[str]:
+def module_table(df: pd.DataFrame, old: bool = False, watch: tuple[str, ...] | list[str] = (),
+                 plans: tuple[str, ...] | list[str] = ()) -> list[str]:
     """GROUP | LOGGED | FILLED | CLOSED | WIN% | AVG R | PF (R = r_scaled, see closed_r)."""
     table = [["GROUP", "LOGGED", "FILLED", "CLOSED", "WIN%", "AVG R", "PF"]]
-    for name, g in module_rows(df, watch):
+    for name, g in module_rows(df, watch, plans):
         r = closed_r(g, old)
         wins, losses = r[r > 0].sum(), -r[r < 0].sum()
         pf = "-" if not len(r) else f"{wins / losses:.2f}" if losses > 0 else "inf"
@@ -695,8 +757,10 @@ def module_table(df: pd.DataFrame, old: bool = False, watch: tuple[str, ...] | l
     return out
 
 
-def report(path: str | Path = JOURNAL_FILE, watch: tuple[str, ...] | list[str] = ()) -> str:
-    """The `pa journal` text. ``watch``: the watch lists other than the curated one (a group each)."""
+def report(path: str | Path = JOURNAL_FILE, watch: tuple[str, ...] | list[str] = (),
+           plans: tuple[str, ...] | list[str] = ()) -> str:
+    """The `pa journal` text. ``watch``: the watch lists other than the curated one (a group
+    each); ``plans``: the show = "all" lists (a "<list> plans" group each)."""
     path = Path(path)
     df = frame(path)
     if df.empty:
@@ -709,7 +773,7 @@ def report(path: str | Path = JOURNAL_FILE, watch: tuple[str, ...] | list[str] =
             f"{len(df):,} rows logged, {len(bad):,} invalid (kept, not counted: {why or 'none'})", ""]
     head += ["AFTER the audit: valid rows; CLOSED = scaled position fully out; "
              "R = (exit - fill - 0.1% cost) / (entry - SL)"]
-    head += module_table(valid, watch=watch)
+    head += module_table(valid, watch=watch, plans=plans)
     nonrandom = valid[valid.kind != RANDOM]
     still = nonrandom[(nonrandom.status == "open") & nonrandom.r_scaled.isna()]
     past_t1 = int((still.r_t1 > 0).sum())
@@ -730,7 +794,8 @@ def _detail(df: pd.DataFrame, path: Path) -> str:
     rnd = df[df.kind == RANDOM]
     early = df[(df.kind == EARLY) & df.ok]
     prov = df[df.kind == PROVISIONAL]
-    broken = df[~df.ok & (df.kind != PROVISIONAL)]
+    planned = df[df.kind == PLAN]
+    broken = df[~df.ok & (df.kind != PROVISIONAL) & (df.kind != PLAN)]
     days = sorted(df.added_on.unique())
     span = (dt.date.fromisoformat(days[-1]) - dt.date.fromisoformat(days[0])).days
     decided = sig[sig.status != "pending"]
@@ -740,7 +805,8 @@ def _detail(df: pd.DataFrame, path: Path) -> str:
         f"PAPER JOURNAL  ({path})",
         f"Days tracked  : {len(days)} ({days[0]} to {days[-1]})",
         f"Signals       : {len(sig):,}  (+ {len(rnd):,} random baseline entries, {len(early):,} early accumulation, "
-        f"{len(broken):,} outside the rules, {len(prov):,} provisional levels kept apart)",
+        f"{len(broken):,} outside the rules, {len(prov):,} provisional levels kept apart"
+        + (f", {len(planned):,} watch plans kept apart)" if len(planned) else ")"),
         f"Triggered     : " + (f"{len(triggered) / len(decided):.0%} of {len(decided):,} with a decided entry "
                                f"({(decided.status == 'expired').sum():,} expired, "
                                f"{(sig.status == 'pending').sum():,} still waiting)" if len(decided) else "none decided yet"),

@@ -41,7 +41,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import PROJECT_ROOT, cards, curated, early, journal, lists, provisional, tables, themes, zones
+from pa_scanner import (PROJECT_ROOT, cards, curated, early, journal, lists, provisional, tables, themes,
+                        watch_plan, zones)
 from pa_scanner.config import load_curated, load_footprints, load_section, load_view
 from pa_scanner.data.bse import bse_ticker
 from pa_scanner.data.universe import load_universe
@@ -286,8 +287,9 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
             before = journal.read(journal_path)          # the re-scored rows: "since the last run" stays honest
         added = {}
         if record:
+            plans = journal.plan_rows(tables.plan_rows(DailyResult(candidates, rows, {}), daily), candidates)
             added = journal.record(candidates, store, journal_path, levels_cfg=levels_cfg,
-                                   provisional=journal.provisional_rows(rows, candidates))
+                                   provisional=journal.provisional_rows(rows, candidates), plans=plans)
         after = journal.read(journal_path)
         new_rows = len(after) - len(before)
         left_out = sum((added.get("skipped") or {}).values())
@@ -319,8 +321,10 @@ def scan_text(result: DailyResult, daily: dict, reused_from: str | None = None) 
             if info.get("curated"):
                 text += f", {len(lv['rows']):,} curated"
             else:
-                firing = sum(1 for r in lv["all"] if r["what"] != tables.QUIET)
-                text += f", {info['name']} {firing} of {len(info['entries'])} with a signal"
+                firing = sum(1 for r in lv["all"] if r["what"] != tables.QUIET and not r.get("check"))
+                planned = sum(1 for r in lv["all"] if r.get("plan_kind"))
+                text += (f", {info['name']} {firing} of {len(info['entries'])} with a signal"
+                         + (f", {planned} with a plan" if planned else ""))
     if reused_from is not None:
         return f"reused the results saved at {reused_from} (same data and settings), {text}; pa --fresh to rescan"
     return text
@@ -470,6 +474,7 @@ def stock_report(symbol: str, rows: pd.DataFrame, candidates: pd.DataFrame, colo
             zone_levels = provisional.unflat(z)
     happened = next((v for k, v in (candidates.attrs.get("curated_events") or {}).items() if stock(k) == name), {})
     out += provisional.report_lines(zone_levels, (happened or {}).get("levels"))
+    out += watch_plan.report_lines((happened or {}).get("plan"))
     if trend:
         out += trend
     if footprints:

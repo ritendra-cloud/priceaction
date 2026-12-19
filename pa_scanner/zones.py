@@ -329,12 +329,13 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
     ``candidates.attrs["early"]`` (engine/footprints.latest). The curated symbols
     (``always``, see scanner.scan) also get today's events in
     ``candidates.attrs["curated_events"]`` ({symbol: pa_scanner.curated.events}, with
-    "levels": the provisional EVENT levels, pa_scanner/provisional.py); ``events_for``
+    "levels": the provisional EVENT levels, pa_scanner/provisional.py, and "plan": the
+    watch plan, pa_scanner/watch_plan.py); ``events_for``
     names other symbols for that (`pa stock`). Every zone row carries the provisional ZONE
     levels as p_* columns. ``levels_cfg``: config [levels] for the provisional levels' check
     (pa_scanner/levels.py; defaults if None)."""
     from pa_scanner import curated as curated_mod
-    from pa_scanner import provisional
+    from pa_scanner import provisional, watch_plan
     from pa_scanner.engine import band_cloud
     from pa_scanner.scanner import scan
 
@@ -369,6 +370,7 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
                 ev = curated_mod.events(prepared, features[0], band)
                 ev["levels"] = provisional.event_levels(prepared, features[0], band, ev, settings.tick,
                                                        cfg=levels_cfg)
+                ev["plan"] = watch_plan.plan(prepared, features[0], settings.tick, cfg=levels_cfg)
                 happened[symbol] = ev
             except Exception as exc:                # one bad stock must not stop the scan
                 LOGGER.debug("%s events failed: %s", symbol, exc)

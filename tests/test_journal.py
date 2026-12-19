@@ -137,7 +137,7 @@ def test_record_appends_once(tmp_path, store):
     path = tmp_path / "paper_journal.csv"
     first = journal.record(candidates(), store, path)
     # S1 h2_bull and db_bull_flag: one trade (same stock, module and entry), logged once
-    assert first == {"signals": 2, "early": 0, "random": 5, "duplicates": 1, "provisional": 0,
+    assert first == {"signals": 2, "early": 0, "random": 5, "duplicates": 1, "provisional": 0, "plans": 0,
                      "skipped": {"duplicate": 1}}
     second = journal.record(candidates(), store, path)
     assert {k: second[k] for k in ("signals", "early", "random", "provisional")} == \

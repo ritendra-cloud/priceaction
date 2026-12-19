@@ -254,8 +254,10 @@ columns; When and Note show only in `pa stock SYMBOL`. On top of that, each run:
   `data/nse_sme_list.csv`, refreshed weekly) and the BSE bhavcopy, in that order.
   A symbol with no data is replaced by the one listed under that name (only
   with exactly one match; otherwise "not found", never a guess) and the
-  confirmed symbol is written back to the file. A symbol that has data gets
-  its name checked: "confirmed" or "mismatch: listed as X" (reported, not acted on);
+  confirmed symbol is written back to the file, with "symbol was X" added to its
+  Note so every later step line still names the correction and the company. A
+  symbol that has data gets its name checked: "confirmed" or "mismatch: listed
+  as X" (reported, not acted on);
 - splices a former listing in front when the history starts later than the NSE
   listing date (or, for a row with `old symbol X` in its note or a `Former`
   column, later than history_start): the old symbol on NSE and BSE, then
@@ -266,21 +268,50 @@ columns; When and Note show only in `pa stock SYMBOL`. On top of that, each run:
   "demerger break 12 Jan" when the note or When mentions a demerger, else
   "price break 12 Jan". Only the bars after it are used.
 
-One step line per list: `Video picks: 10 listed, 10 resolved (symbol YASHHV ->
-YASHHV.BO (BSE SME), PRICOL -> PRICOLLTD (by name, NSE); 10 names confirmed),
-not found: none`.
+One step line per list: `Video picks: 10 listed, 10 resolved (YASHHV -> YASHHV.BO
+= Yash Highvoltage Limited (BSE SME), confirmed; PRICOL -> PRICOLLTD = Pricol
+Limited (NSE), confirmed; 10 names confirmed; KMEW +854 BSE bars before 6 Dec
+2024, NSE bars from then on), not found: none`.
 
-A `show = "all"` list prints every stock every day: `# STOCK CALL CLOSE WHAT
-ENTRY TO ENT SL SL% T1 T2 T3 REASON FLAGS`. WHAT and the levels are as in
-section 0; a stock with no signal gets WHAT `-` and a REASON from its state
-("above OB, no setup", "in discount, no turn yet", "below 20 EMA",
-"downtrend"). Valid entries come first, by TO ENT. A WAIT row is dim.
+A `show = "all"` list prints every stock every day, with levels: `# STOCK CALL
+CLOSE WHAT PLAN ENTRY TO ENT SL SL% T1 T2 T3 REASON FLAGS ALSO`. The levels, in
+this order:
+- a real signal (SETUP / TRIGGER / WATCH / PULLBACK): its levels, as in section 0;
+- a ZONE or EVENT: its provisional levels (below);
+- otherwise a WATCH PLAN (`pa_scanner/watch_plan.py`; not a setup): WHAT `-`,
+  REASON the state ("above OB, no setup", "in discount, no turn yet", "below
+  20 EMA", "downtrend"), the entry with a "p", FLAGS "plan". Long side only, from
+  the last completed bar, on the tick:
+  - PB, pullback buy (a buy LIMIT; TO ENT negative), when the close is at or above
+    the 20 EMA: entry = the highest support below the close + tick, among the
+    nearest bull OB top (LuxAlgo internal or wugamlo), the 20 EMA, the
+    discount-zone top (range bottom + 5%) and the pivot high of the last
+    structure break up (old resistance, now support); SL = what is under it -
+    tick: the OB bottom, 20 EMA - 1 ATR(14), the range low, or the highest pivot
+    low below the broken high;
+  - BRK, breakout buy (a buy STOP), when the close is below the 20 EMA: entry =
+    max(highest high of the last 5 bars, 20 EMA) + tick; SL = the lowest low of
+    the last 10 bars - tick;
+  - T1 = 1R, T2 = 2R, T3 = the nearest swing high, internal high or range high
+    above T2, else 3R; at most 5R ("T3 capped").
 
-A stock appears once: in the first list that shows it, with the later list's
-name in ALSO (put a list first in config.toml to show its stocks there).
-Stocks of any list are not repeated in sections 1-4 (ALSO marks only). Each
-list writes `output/<date>/<list>.csv` (`curated.csv` for the curated one)
-with every stock, its call and the list that showed it.
+PLAN: SET, TRG, WCH, PB- (band pullback), ZON, EVT, or PB / BRK for a plan.
+Levels that fail the level check keep their numbers, with the reason first in
+FLAGS ("SL wide 14%", "entry far +12%"); such a row never goes into TODAY'S
+FOCUS and is not journalled. Only a stock with no data (not found, too new, no
+bar) has blank levels: REASON "no data (...)". Rows within +/-2% of the entry
+come first (closest first), then the rest by distance. A WAIT row is dim.
+`pa stock SYMBOL` shows the plan and how each level was derived ("entry
+1,702.40 = bull OB top 1,702.35 (wugamlo) + tick").
+
+A `show = "all"` list shows every stock, also one shown elsewhere: its ALSO
+says where ("0 curated", "1 setups", "4 zones"), and the curated row of a
+stock it holds gets its label ("2,0b"). Between two `show = "firing"` lists a
+stock appears once, in the first, with the later list's name in ALSO. Stocks
+of any list are not repeated in sections 1-4 (ALSO marks only). Each list
+writes `output/<date>/<list>.csv` (`curated.csv` for the curated one); a
+`show = "all"` list's has every row with its plan, level check and how the
+levels were derived.
 
 ### Provisional levels (ZONE and EVENT rows)
 
@@ -385,7 +416,10 @@ above. No row is deleted.
 `pa journal` starts with one table, `GROUP | LOGGED | FILLED | CLOSED | WIN% |
 AVG R | PF`, for brooks setups, smc_ob, band+cloud, early TRIGGER, early WATCH,
 zones, provisional, curated, one group per other watch list (journal column
-`list`, e.g. `Video picks`) and random baseline (valid rows; CLOSED = the
+`list`, e.g. `Video picks`), one `<list> plans` group per `show = "all"` list
+(watch plans that pass the level check, kind `plan`, setup `plan_pb` / `plan_brk`:
+a PB fills only when the low reaches the entry, at the open if it opens below;
+kept out of every other group and statistic) and random baseline (valid rows; CLOSED = the
 scaled position is fully out). The same table follows for the file BEFORE the
 audit. Losers close fast and winners run to T3, so over a few weeks AVG R
 leans negative; the line under the table counts the trades still running

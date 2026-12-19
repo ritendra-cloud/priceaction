@@ -250,6 +250,7 @@ def former_history(resolved: list[curated.Resolved], store, download: bool = Tru
                 reasons.append(f"{ticker}: {message}")
                 continue
             res.bars, res.splice = len(out), message
+            res.own_from = new.index[0].date().isoformat()
             if bse and ticker == f"{res.entry.name}.BO":
                 res.bse_rows = int(out.attrs.get("bse_rows", 0))
             else:
@@ -281,17 +282,42 @@ def break_flag(entry: dict) -> str:
     return f"{'demerger' if 'demerger' in text else 'price'} break {d.day} {d:%b}"
 
 
+WAS = re.compile(r"\b[Ss]ymbol was:?\s+([A-Z0-9][A-Z0-9&\-.]*)")
+
+
 def write_back(path: Path, resolved: list[curated.Resolved]) -> list[str]:
-    """Write each confirmed symbol correction (``renamed_from``) into the list file:
+    """Write each confirmed symbol correction (``renamed_from``) into the list file, with
+    "symbol was PRICOL" added to its Note so later runs still name the correction (summary):
     ["PRICOL -> PRICOLLTD", ...]."""
     done = []
     for res in resolved:
         if not res.renamed_from or not res.ticker:
             continue
         written = written_symbol(res)
-        if written and curated.rewrite_symbol(path, res.renamed_from, written):
+        if written and curated.rewrite_symbol(path, res.renamed_from, written,
+                                              remember=f"symbol was {res.renamed_from}"):
             done.append(f"{res.renamed_from} -> {written}")
     return done
+
+
+def corrections(found: list[curated.Resolved]) -> list[str]:
+    """'PRICOL -> PRICOLLTD = Pricol Limited (NSE), confirmed': each symbol corrected this run
+    (renamed_from) or before ("symbol was X" in the Note), with the company listed under it."""
+    out = []
+    for r in found:
+        old = r.renamed_from or next(iter(WAS.findall(r.entry.note or "")), "")
+        if not old or old.upper() == written_symbol(r).upper():
+            continue
+        how = "found by name, " if r.found_by else ""
+        check = ("confirmed" if r.name_check == "confirmed" else r.name_check or "name not checked")
+        listed = f" = {r.listed}" if r.listed else ""
+        out.append(f"{old} -> {written_symbol(r)}{listed}, {how}{check}")
+    return out
+
+
+def _day(iso: str) -> str:
+    d = dt.date.fromisoformat(iso)
+    return f"{d.day} {d:%b %Y}"
 
 
 def written_symbol(res: curated.Resolved) -> str:
@@ -325,15 +351,11 @@ def summary(resolved: list[curated.Resolved], curated_style: bool = False, writt
     symbol corrections added; else "10 listed, 9 resolved (...), not found: X"."""
     found = [r for r in resolved if r.ticker]
     missing = [r.entry.given or r.entry.name for r in resolved if not r.ticker]
-    fixes = [f"{r.renamed_from} -> {written_symbol(r)} ({'by name, ' if r.found_by else ''}"
-             f"{(r.listed or '').rsplit('(', 1)[-1].rstrip(')') or 'confirmed'})"
-             for r in found if r.renamed_from]
+    fixes = corrections(found)
     if curated_style:
         text = curated.summary(resolved)
-        return text + (f"; symbols corrected: {', '.join(fixes)}" if fixes else "")
-    parts = []
-    if fixes:
-        parts.append("symbol " + ", ".join(fixes))
+        return text + (f"; symbols corrected: {'; '.join(fixes)}" if fixes else "")
+    parts = list(fixes)
     checked = [r for r in found if r.name_check == "confirmed"]
     if checked:
         parts.append(f"{len(checked)} name{'s' if len(checked) != 1 else ''} confirmed")
@@ -341,6 +363,8 @@ def summary(resolved: list[curated.Resolved], curated_style: bool = False, writt
     if odd:
         parts.append("; ".join(odd))
     spliced = [f"{r.entry.name} +{r.bse_rows or r.former_rows:,} {'BSE' if r.bse_rows else r.former} bars"
+               + (f" before {_day(r.own_from)}, {'BSE' if r.via_bse else 'NSE'} bars from then on"
+                  if r.own_from else "")
                for r in found if r.bse_rows or r.former_rows]
     if spliced:
         parts.append(", ".join(spliced))

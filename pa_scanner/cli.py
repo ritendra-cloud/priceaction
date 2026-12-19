@@ -558,10 +558,11 @@ def cmd_journal(args) -> str:
         text = f"Marked {n} row{'s' if n != 1 else ''} of {journal.bare(args.symbol)}: {args.decision}"
     else:                                   # report (also `pa journal` with no action)
         try:
-            watch = [w.name for w in lists.load(getattr(args, "config", None)) if not w.curated]
+            configured = lists.load(getattr(args, "config", None))
         except ValueError:                  # a broken [[lists]]: the report without those groups
-            watch = []
-        text = journal.report(path, watch=watch)
+            configured = []
+        text = journal.report(path, watch=[w.name for w in configured if not w.curated],
+                              plans=[w.name for w in configured if w.show == "all"])
     print(text)
     return text
 

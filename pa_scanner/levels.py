@@ -13,6 +13,11 @@ mirrors every comparison):
        flagged "T3 capped" (``cap_t3``), never a reject
     f) TO ENT = entry / close - 1 <= [max_to_entry_pct]  else "entry too far"
 
+A buy-LIMIT entry (``order="limit"``: a watch plan's pullback buy, pa_scanner/watch_plan.py)
+waits below the close: c) does not apply and f) measures the distance either way.
+``fail_flag`` turns a reason into the FLAGS text of a row that keeps its numbers
+(section 0b of `pa`): "SL wide 14%", "entry far +12%".
+
 Thresholds: config.toml [levels] (pa_scanner.config.LEVELS_DEFAULTS). ``screen`` applies
 e), the "wide SL" flag and the check to a table row (pa_scanner/tables.py).
 """
@@ -50,8 +55,11 @@ def _dir(side: str) -> int:
     return -1 if str(side).upper() in ("SELL", "SHORT", "-1") else 1
 
 
-def check_levels(side: str, close, entry, sl, t1, t2, t3, cfg: dict | None = None) -> tuple[bool, str]:
-    """(True, "") when the levels pass a)-f) of the module docstring, else (False, reason)."""
+def check_levels(side: str, close, entry, sl, t1, t2, t3, cfg: dict | None = None,
+                 order: str = "stop") -> tuple[bool, str]:
+    """(True, "") when the levels pass a)-f) of the module docstring, else (False, reason).
+    ``order``: "stop" (every module's buy / sell stop) or "limit" (a watch plan's pullback)."""
+    limit = order == "limit"
     cfg = _cfg(cfg)
     if any(_bad(x) for x in (close, entry, sl, t1, t2, t3)):
         return False, NO_LEVELS
@@ -64,13 +72,23 @@ def check_levels(side: str, close, entry, sl, t1, t2, t3, cfg: dict | None = Non
     if (close - sl) * d <= 0:
         return False, CLOSE_BELOW_SL if d > 0 else CLOSE_ABOVE_SL
     risk = (entry - sl) * d
-    if (close - entry) * d > risk + 1e-9:
+    if not limit and (close - entry) * d > risk + 1e-9:
         return False, RAN_PAST
     if risk / entry * 100 > cfg["max_sl_pct"] + 1e-9:
         return False, TOO_WIDE
-    if (entry / close - 1) * 100 * d > cfg["max_to_entry_pct"] + 1e-9:
+    away = (entry / close - 1) * 100 * d
+    if (abs(away) if limit else away) > cfg["max_to_entry_pct"] + 1e-9:
         return False, TOO_FAR
     return True, ""
+
+
+def fail_flag(reason: str, entry=None, sl=None, close=None) -> str:
+    """The FLAGS text for a failed check: "SL wide 14%", "entry far +12%", else the reason."""
+    if reason == TOO_WIDE and not _bad(entry) and not _bad(sl):
+        return f"SL wide {sl_pct(entry, sl):.0f}%"
+    if reason == TOO_FAR and not _bad(entry) and not _bad(close) and float(close):
+        return f"entry far {(float(entry) / float(close) - 1) * 100:+.0f}%"
+    return reason
 
 
 def cap_t3(side: str, entry, sl, t3, cfg: dict | None = None) -> tuple[float, bool]:

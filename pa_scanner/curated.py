@@ -347,9 +347,11 @@ def remove(path: str | Path, symbol: str) -> str:
     return f"Removed {entry.name} from {path.name}"
 
 
-def rewrite_symbol(path: str | Path, given: str, written: str) -> bool:
+def rewrite_symbol(path: str | Path, given: str, written: str, remember: str = "") -> bool:
     """Replace the symbol cell / token written as ``given`` with ``written`` (a confirmed
-    correction, pa_scanner/lists.py); every other cell is kept. True when the file changed."""
+    correction, pa_scanner/lists.py); every other cell is kept, except that ``remember``
+    ("symbol was PRICOL") is added to the row's Note cell in a CSV with one. True when the
+    file changed."""
     path = Path(path)
     if not path.exists() or not given or given.strip().upper() == written.strip().upper():
         return False
@@ -368,9 +370,13 @@ def rewrite_symbol(path: str | Path, given: str, written: str) -> bool:
         rows = list(csv.reader(io.StringIO(text)))
         lower = [h.strip().lower() for h in rows[0]]
         sym = next(i for i, h in enumerate(lower) if h in SYMBOL_COLUMNS)
+        note = next((i for i, h in enumerate(lower) if h == "note"), None)
         for r in rows[1:]:
             if len(r) > sym and r[sym].strip().upper() == want:
                 r[sym] = written
+                if remember and note is not None:
+                    r += [""] * (note + 1 - len(r))
+                    r[note] = "; ".join(x for x in (r[note].strip(), remember) if x)
         out = io.StringIO()
         csv.writer(out, lineterminator="\n").writerows(rows)
         new = out.getvalue()
@@ -408,6 +414,7 @@ class Resolved:
     listed: str = ""                      # the listed company name (and where) of the ticker
     name_check: str = ""                  # confirmed / mismatch: ... / unchecked / name not found
     price_break: str = ""                 # a recent price break in the data (ISO date)
+    own_from: str = ""                    # with bars spliced in front: the first bar of its own ticker (ISO)
 
     @property
     def symbol(self) -> str | None:
@@ -441,7 +448,8 @@ class Resolved:
                     bse_rows=self.bse_rows, splice=self.splice, nse_rows=self.nse_rows, history=self.history,
                     reason=self.reason, call=e["call"], when=e["when"], former=self.former,
                     former_rows=self.former_rows, found_by=self.found_by, renamed_from=self.renamed_from,
-                    listed=self.listed, name_check=self.name_check, price_break=self.price_break)
+                    listed=self.listed, name_check=self.name_check, price_break=self.price_break,
+                    own_from=self.own_from)
 
 
 def tickers(entry: Entry) -> list[str]:
@@ -670,6 +678,7 @@ def splice(resolved: list[Resolved], store, download: bool = True, downloaded: s
             continue
         res.ticker, res.bars, res.last = nse, len(spliced), frame.index[-1].date().isoformat()
         res.bse_rows, res.splice = int(spliced.attrs.get("bse_rows", 0)), message
+        res.own_from = frame.index[0].date().isoformat()
 
 
 def summary(resolved: list[Resolved]) -> str:
