@@ -836,7 +836,7 @@ Every load and save of a stored file goes through one rule
 Per-symbol counts go to `data_store_meta.json` ("clean"). To clean a store
 written before this rule: `python -m pa_scanner.data.store --clean` (copies
 it to `data/research_history_backup_<date>/` first). `data/calendar.py`
-lists NSE holidays 2017-2026; `calendar_vs_index()` shows where the list and
+lists NSE holidays 2017-2027; `calendar_vs_index()` shows where the list and
 ^NSEI disagree.
 
 `scan --bse-backfill` (off by default): for stocks with fewer NSE bars than

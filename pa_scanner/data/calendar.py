@@ -63,7 +63,26 @@ _HOLIDAYS_2026 = frozenset(
         dt.date(2026, 12, 25),
     }
 )
-NSE_HOLIDAYS = _HOLIDAYS_2026 | frozenset(
+
+# NSE Capital Market circular NSE/CMTR/78111 of 22-Dec-2026. NSE will hold a
+# Muhurat session on 29 Oct 2027 (time not announced yet). The day stays a
+# holiday here, so no order is dated to it; once ^NSEI has a bar for it, add it
+# to MUHURAT_SESSIONS. NSE can still amend the list, as it did in January 2026.
+_HOLIDAYS_2027 = frozenset(
+    {
+        dt.date(2027, 1, 26),      # Republic Day
+        dt.date(2027, 3, 10),      # Id-Ul-Fitr
+        dt.date(2027, 3, 22),      # Holi
+        dt.date(2027, 3, 26),      # Good Friday
+        dt.date(2027, 4, 14),      # Dr Ambedkar Jayanti
+        dt.date(2027, 4, 15),      # Ram Navami
+        dt.date(2027, 4, 19),      # Mahavir Jayanti
+        dt.date(2027, 5, 17),      # Bakri Id
+        dt.date(2027, 6, 16),      # Muharram
+        dt.date(2027, 10, 29),     # Diwali Laxmi Pujan
+    }
+)
+NSE_HOLIDAYS = _HOLIDAYS_2026 | _HOLIDAYS_2027 | frozenset(
     dt.date(year, int(md[:2]), int(md[3:])) for year, days in _HOLIDAYS_2017_2025.items() for md in days
 )
 # Sessions on days that are otherwise holidays or weekends: Union Budget
@@ -74,7 +93,7 @@ MUHURAT_SESSIONS = frozenset({
     dt.date(2022, 10, 24), dt.date(2024, 11, 1), dt.date(2025, 10, 21),
 })
 NSE_SPECIAL_SESSIONS = frozenset({dt.date(2025, 2, 1)}) | MUHURAT_SESSIONS
-HOLIDAY_YEARS = (2017, 2026)          # first and last year the holiday list covers
+HOLIDAY_YEARS = (2017, 2027)          # first and last year the holiday list covers
 # Real sessions missing from Yahoo's ^NSEI history: most stocks have genuine
 # bars (volume and a range) on these days. store.valid_sessions adds them.
 INDEX_GAP_SESSIONS = frozenset({dt.date(2018, 1, 1), dt.date(2019, 1, 1)})

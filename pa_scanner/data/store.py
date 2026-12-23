@@ -388,7 +388,7 @@ class DailyStore:
     def required_first(self, listed: dt.date | None) -> dt.date:
         """Latest acceptable first stored date: max(history_start, listing date), each
         plus 5 sessions of grace. The grace on history_start matters: 2017-01-01 is a
-        Sunday, so the first real bar is 2 Jan (and the calendar lists 2026 holidays only)."""
+        Sunday, so the first real bar is 2 Jan."""
         start = self._plus_sessions(dt.date.fromisoformat(str(self.history_start)))
         return start if listed is None else max(start, self._plus_sessions(listed))
 

@@ -66,6 +66,16 @@ def test_calendar_sessions():
     assert calendar.nse_session_distance(dt.date(2026, 11, 20), dt.date(2026, 11, 27)) == 4
 
 
+def test_calendar_2027_holidays():
+    listed = sorted(d for d in calendar.NSE_HOLIDAYS if d.year == 2027)
+    assert len(listed) == 10 and all(d.weekday() < 5 for d in listed)  # NSE/CMTR/78111
+    assert calendar.HOLIDAY_YEARS[1] == 2027
+    assert calendar.next_nse_session(dt.date(2027, 1, 25)) == dt.date(2027, 1, 27)      # Republic Day
+    assert calendar.nse_sessions_ahead(dt.date(2027, 1, 22), 5) == dt.date(2027, 2, 1)
+    assert calendar.next_nse_session(dt.date(2027, 4, 13)) == dt.date(2027, 4, 16)      # two in a row
+    assert calendar.next_nse_session(dt.date(2027, 10, 28)) == dt.date(2027, 11, 1)     # Diwali
+
+
 def test_latest_completed_session():
     ist = calendar.IST
     # 15:30 close + 15-minute buffer
