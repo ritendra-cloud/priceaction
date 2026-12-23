@@ -21,7 +21,13 @@ import contextlib
 import dataclasses
 import logging
 import math
+import multiprocessing
+import os
+import signal
+import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
 import numpy as np
 import pandas as pd
@@ -256,6 +262,138 @@ def _candidate_rows(
     return rows
 
 
+# ---- one stock (phase 3), here or in a worker process --------------------------------------
+
+@dataclasses.dataclass
+class _Job:
+    """What every stock of one scan needs (picklable: sent once to each worker)."""
+    settings: Settings
+    relaxed: Settings              # the filters of the ``always`` symbols
+    session: object
+    ctx: pd.DataFrame
+    disabled: frozenset
+    lookback: int
+    backtest: bool
+    on_stock: object = None
+
+
+def _one_stock(job: _Job, store: DailyStore, symbol: str, listed: bool, spliced: pd.DataFrame | None) -> dict:
+    """Scan one stock: {"symbol", "last_date", "skip": None or (reason, value, detail),
+    "relaxed_only", "rows", "trades", "value" (what on_stock returned)}. ``listed``: an
+    ``always`` symbol; ``spliced``: its bars with older history in front. Never raises."""
+    out = {"symbol": symbol, "last_date": None, "skip": None, "relaxed_only": False, "rows": [],
+           "trades": None, "value": None}
+    settings = job.settings
+    try:
+        df = store.load(symbol)
+        if len(df):
+            out["last_date"] = df.index[-1].date()
+        history_df = df if spliced is None else spliced            # NSE, or BSE + NSE
+        out["skip"] = skip_check(df, job.relaxed if listed else settings, job.session, bars=len(history_df))
+        if out["skip"]:
+            return out
+        out["relaxed_only"] = bool(listed and skip_check(df, settings, job.session, bars=len(history_df)))
+        prepared = prepare(history_df)
+        features = ratings.stock_features(prepared, job.ctx)
+        signals = find_signals(prepared, tick=settings.tick, prepared=True,
+                               disabled=[x for x in job.disabled if x in SETUPS])
+        smc = ratings.smc_ob_signals(features[0], prepared.index, settings.tick)
+        smc = smc[~smc["setup"].isin(job.disabled)]
+        band = band_cloud.features(prepared, settings.band_ema_set)
+        band.attrs.pop("mtf", None)       # the grid is for `pa stock`; pandas copies attrs all the time
+        bsig = band_cloud.signals(prepared, band, settings.tick,       # wide stops shown, flagged
+                                  trendline_required=settings.band_trendline_required, wide=True)
+        bsig = bsig[~bsig["setup"].isin(job.disabled)]
+        extra = [x for x in (smc, bsig) if len(x)]
+        if extra:
+            signals = pd.concat([signals, *extra], ignore_index=True).sort_values(
+                ["bar", "setup"], kind="stable").reset_index(drop=True)
+        rule_ok = (signals["rule_ok"].fillna(True).astype(bool) if "rule_ok" in signals
+                   else pd.Series(True, index=signals.index))
+        signals = signals.assign(rule_ok=rule_ok)
+        live = open_candidates(prepared, signals, job.lookback)
+        out["rows"] = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, job.ctx,
+                                      features=features, band=band)
+        for row in out["rows"]:
+            row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
+        if job.on_stock is not None:
+            out["value"] = job.on_stock(symbol, prepared, features)
+    except FileNotFoundError:
+        out["skip"] = ("no_data", None, "no stored file")
+        return out
+    except Exception as exc:  # one bad symbol must not stop the scan
+        LOGGER.debug("%s failed: %s", symbol, exc)
+        out["skip"] = ("error", None, f"{type(exc).__name__}: {exc}"[:120])
+        return out
+    if job.backtest:
+        try:
+            old = signals[(signals["bar"] < len(prepared) - 1) & signals["rule_ok"]]    # HIST stats: rules only
+            out["trades"] = simulate(history_df, old, target_r=settings.target_r,
+                                     max_hold=settings.max_hold, cost_pct=settings.cost_pct)
+        except Exception as exc:
+            LOGGER.debug("%s backtest failed: %s", symbol, exc)
+    return out
+
+
+_WORKER: dict = {}
+MIN_PARALLEL = 100            # fewer stocks: starting workers costs more than it saves
+
+
+def worker_count(jobs: int = 0) -> int:
+    """``jobs``, or for 0 all processors but two, at most 8."""
+    return jobs if jobs > 0 else max(1, min(8, (os.cpu_count() or 1) - 2))
+
+
+def _start_worker(job: _Job, root, history_start: str, now) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)          # Ctrl+C: the parent stops the pool
+    store = DailyStore(root=root, history_start=history_start, clock=lambda: now)
+    if hasattr(job.on_stock, "store"):
+        job.on_stock.store = store
+    _WORKER.update(job=job, store=store)
+
+
+def _in_worker(item: tuple) -> dict:
+    return _one_stock(_WORKER["job"], _WORKER["store"], *item)
+
+
+@contextlib.contextmanager
+def _no_ctrl_c():
+    """Ctrl+C ignored for the split second it takes to start the workers (press it again). They
+    inherit that, so that it never prints their tracebacks. Holding the signal back instead can
+    stop the pool while its workers are half started, which hung."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def _each_stock(job: _Job, store: DailyStore, work: list[tuple], jobs: int):
+    """_one_stock of every (symbol, listed, spliced bars), in order."""
+    if jobs <= 1 or len(work) < MIN_PARALLEL or type(store) is not DailyStore:
+        for item in work:
+            yield _one_stock(job, store, *item)
+        return
+    pool = ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn"), initializer=_start_worker,
+                               initargs=(job, store.root, store.history_start, store.clock()))
+    done = 0
+    try:
+        with _no_ctrl_c():                                # the workers start while map queues the work
+            results = pool.map(_in_worker, work, chunksize=8)
+        for result in results:
+            yield result
+            done += 1
+    except BrokenProcessPool:                             # a worker was killed (memory, for one)
+        LOGGER.warning("A scan worker stopped; scanning the other %d stocks without workers", len(work) - done)
+        for item in work[done:]:
+            yield _one_stock(job, store, *item)
+    finally:                                              # also on Ctrl+C: drop what is queued
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def scan(
     settings: Settings | None = None,
     lookback: int = 1,
@@ -271,6 +409,8 @@ def scan(
     refresh: bool = False,
     bse_backfill: bool = False,
     on_stock=None,
+    on_result=None,
+    jobs: int = 1,
     backtest: bool = True,
     scan_step: bool = True,
     always: list[str] | None = None,
@@ -290,8 +430,11 @@ def scan(
     ``reporter`` (pa_scanner.progress.Reporter) shows the four phases on stderr;
     the default prints nothing. ``refresh`` downloads even up-to-date symbols again.
     ``on_stock(symbol, prepared, features)`` is called for every eligible stock
-    (features = ratings.stock_features); ``backtest=False`` skips phase 4 (no
-    HIST stats, ``trades`` comes back empty).
+    (features = ratings.stock_features); what it returns goes to ``on_result(symbol, value)``,
+    always called in this process, in the order of the symbols. ``backtest=False`` skips
+    phase 4 (no HIST stats, ``trades`` comes back empty).
+    ``jobs``: worker processes for phase 3 (``worker_count`` picks a number); with more than
+    1, ``on_stock`` must be picklable and runs in the workers. The results are the same.
     Each step prints one permanent line on the reporter (✓ / ✗, counts, time):
     universe, Yahoo update, NSE bhavcopy fill (or the offline note), BSE backfill
     if asked, and the scan itself unless ``scan_step=False`` (the daily run prints
@@ -430,96 +573,54 @@ def scan(
     relaxed_only: list[str] = []          # curated, scanned only thanks to the relaxed filters
     disabled = () if include_disabled else settings.disabled_setups
     candidate_rows: list[dict] = []
-    found: dict[str, pd.DataFrame] = {}
+    past: dict[str, pd.DataFrame | None] = {}     # symbol -> its simulated trades (None: failed)
     skipped: dict[str, int] = {}
     last_dates: list = []                 # last stored date of every symbol with a file
     skipped_rows: list[dict] = []         # symbol, reason, value, detail (for --show-skipped)
     no_session_bar: list[str] = []        # symbols whose stored file ends before the session
     total = len(symbols)
+    job = _Job(settings=settings, relaxed=relaxed, session=session, ctx=ctx, disabled=frozenset(disabled),
+               lookback=lookback, backtest=backtest, on_stock=on_stock)
+    work = [(symbol, symbol in always_set, bse_frames.get(symbol)) for symbol in symbols]
     report.phase(3, "Scanning setups")
     with report.bar(total, "Scanning") as bar:
-        for symbol in symbols:
-            status = "ok"
-            try:
-                df = store.load(symbol)
-                if len(df):
-                    last_dates.append(df.index[-1].date())
-                    if df.index[-1].date() < session:
-                        no_session_bar.append(symbol)
-                history_df = bse_frames.get(symbol, df)          # NSE, or BSE + NSE
-                check = skip_check(df, relaxed if symbol in always_set else settings, session,
-                                   bars=len(history_df))
-                if check:
-                    reason, value, detail = check
-                    skipped[reason] = skipped.get(reason, 0) + 1
-                    listed = listing.get(store.ticker(symbol))
-                    if reason == "too_few_bars" and listed:
-                        detail += f", listed {listed}"
-                    if reason == "too_few_bars" and symbol in bse_notes:
-                        detail += f"; BSE: {bse_notes[symbol]}"
-                    skipped_rows.append(dict(symbol=symbol, reason=reason, value=value, detail=detail))
-                    status = "skipped"
-                else:
-                    eligible.append(symbol)
-                    if symbol in always_set and skip_check(df, settings, session, bars=len(history_df)):
-                        relaxed_only.append(symbol)
-                    prepared = prepare(history_df)
-                    features = ratings.stock_features(prepared, ctx)
-                    signals = find_signals(prepared, tick=settings.tick, prepared=True,
-                                           disabled=[x for x in disabled if x in SETUPS])
-                    smc = ratings.smc_ob_signals(features[0], prepared.index, settings.tick)
-                    smc = smc[~smc["setup"].isin(set(disabled))]
-                    band = band_cloud.features(prepared, settings.band_ema_set)
-                    bsig = band_cloud.signals(prepared, band, settings.tick,       # wide stops shown, flagged
-                                              trendline_required=settings.band_trendline_required, wide=True)
-                    bsig = bsig[~bsig["setup"].isin(set(disabled))]
-                    extra = [x for x in (smc, bsig) if len(x)]
-                    if extra:
-                        signals = pd.concat([signals, *extra], ignore_index=True).sort_values(
-                            ["bar", "setup"], kind="stable").reset_index(drop=True)
-                    rule_ok = (signals["rule_ok"].fillna(True).astype(bool) if "rule_ok" in signals
-                               else pd.Series(True, index=signals.index))
-                    signals = signals.assign(rule_ok=rule_ok)
-                    found[symbol] = signals[(signals["bar"] < len(prepared) - 1) & rule_ok]   # HIST stats: rules only
-                    live = open_candidates(prepared, signals, lookback)
-                    rows = _candidate_rows(symbol, prepared, live, settings.target_r, settings.tick, ctx,
-                                           features=features, band=band)
-                    for row in rows:
-                        row["bse_rows"] = int(history_df.attrs.get("bse_rows", 0))
-                    candidate_rows += rows
-                    if on_stock is not None:
-                        on_stock(symbol, prepared, features)
-            except FileNotFoundError:
-                skipped["no_data"] = skipped.get("no_data", 0) + 1
-                skipped_rows.append(dict(symbol=symbol, reason="no_data", value=None, detail="no stored file"))
-                status = "skipped"
-            except Exception as exc:  # one bad symbol must not stop the scan
-                LOGGER.debug("%s failed: %s", symbol, exc)
-                skipped["error"] = skipped.get("error", 0) + 1
-                skipped_rows.append(dict(symbol=symbol, reason="error", value=None,
-                                         detail=f"{type(exc).__name__}: {exc}"[:120]))
-                status = "failed"
+        for one in _each_stock(job, store, work, jobs):
+            symbol = one["symbol"]
+            if one["last_date"] is not None:
+                last_dates.append(one["last_date"])
+                if one["last_date"] < session:
+                    no_session_bar.append(symbol)
+            if one["skip"] is None:
+                eligible.append(symbol)
+                if one["relaxed_only"]:
+                    relaxed_only.append(symbol)
+                candidate_rows += one["rows"]
+                if backtest:
+                    past[symbol] = one["trades"]
+                if on_result is not None:
+                    on_result(symbol, one["value"])
+                status = "ok"
+            else:
+                reason, value, detail = one["skip"]
+                skipped[reason] = skipped.get(reason, 0) + 1
+                listed = listing.get(store.ticker(symbol))
+                if reason == "too_few_bars" and listed:
+                    detail += f", listed {listed}"
+                if reason == "too_few_bars" and symbol in bse_notes:
+                    detail += f"; BSE: {bse_notes[symbol]}"
+                skipped_rows.append(dict(symbol=symbol, reason=reason, value=value, detail=detail))
+                status = "failed" if reason == "error" else "skipped"
             bar.advance(1, status)
 
-    # [4/4] backtest every past signal of the scanned symbols for WIN% / EDGE
+    # [4/4] the past trades of the scanned symbols, for WIN% / EDGE
     trades_list: list[pd.DataFrame] = []
-    if not backtest:
-        found = {}
-    else:
+    if backtest:
         report.phase(4, "Backtest stats")
-    with (report.bar(len(found), "Backtest") if backtest else contextlib.nullcontext()) as bar:
-        for symbol, signals in found.items():
-            status = "ok"
-            try:
-                frame = bse_frames[symbol] if symbol in bse_frames else store.load(symbol)
-                history = simulate(frame, signals, target_r=settings.target_r,
-                                   max_hold=settings.max_hold, cost_pct=settings.cost_pct)
-                if not history.empty:
-                    trades_list.append(history.assign(symbol=symbol))
-            except Exception as exc:
-                LOGGER.debug("%s backtest failed: %s", symbol, exc)
-                status = "failed"
-            bar.advance(1, status)
+    with (report.bar(len(past), "Backtest") if backtest else contextlib.nullcontext()) as bar:
+        for symbol, history in past.items():
+            if history is not None and not history.empty:
+                trades_list.append(history.assign(symbol=symbol))
+            bar.advance(1, "failed" if history is None else "ok")
 
     trades = (pd.concat(trades_list, ignore_index=True) if trades_list
               else pd.DataFrame(columns=[*TRADE_COLUMNS, "symbol"]))

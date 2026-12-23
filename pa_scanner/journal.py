@@ -63,6 +63,14 @@ Outcome rules (the backtest's, see engine/backtest.py):
   r_t1 / r_t2 / r_t3: the whole position aimed at T1 / T2 / T3.
   r_scaled: 1/3 out at each of T1, T2, T3; after the bar on which T1 is hit
     the stop moves to breakeven (the fill) for the rest (Brooks scaling out).
+  r_now: r_scaled once the scaled position is out; until then the same trade with what is
+    still open valued at the last close (after costs). Averages use r_now over EVERY filled
+    trade: closed trades alone are mostly losers for weeks, because a stop is hit in days
+    and T3 takes weeks.
+  Price basis: the levels are logged in that day's rupees, but Yahoo later divides the whole
+    history for a split, bonus or dividend. ``align`` puts the bars back on the logged basis
+    (logged close / stored close of the signal date) before anything is compared. After a
+    price break Yahoo does not adjust (a demerger), a trade ends at the last close before it.
   Costs: 0.1% of the fill per round trip, once. r = (exit - fill - costs) / (entry - SL),
     the logged entry and SL: a gap fill above the entry costs R, it does not shrink it.
 
@@ -93,6 +101,8 @@ from pa_scanner import PROJECT_ROOT
 JOURNAL_FILE = PROJECT_ROOT / "output" / "paper_journal.csv"
 BEFORE_AUDIT = "paper_journal_before_audit.csv"        # next to the journal: the file before ``audit``
 MAX_HOLD = 30
+BASIS_TOLERANCE = 0.0005  # stored vs logged close of the signal date: more = re-adjusted history
+BREAK_SESSIONS = 5        # a price break ends a trade once it is this old: Yahoo may still adjust the history
 COST_PCT = 0.1
 RANDOM_PER_DAY = 5
 RANDOM = "random"
@@ -117,7 +127,7 @@ ENTRY_COLUMNS = [
 RATING_COLUMNS = ["pa", "smc", "ob", "total", "tags"]      # added later: older rows keep blanks
 DECISION_COLUMNS = ["my_take", "my_note"]
 OUTCOME_COLUMNS = [
-    "status", "fill_date", "fill", "exit_date", "r_t1", "r_t2", "r_t3", "r_scaled", "updated_at",
+    "status", "fill_date", "fill", "exit_date", "r_t1", "r_t2", "r_t3", "r_scaled", "r_now", "updated_at",
 ]
 AUDIT_COLUMNS = ["invalid", "invalid_why"]               # added by ``audit``; never cleared
 COLUMNS = ENTRY_COLUMNS + DECISION_COLUMNS + OUTCOME_COLUMNS + AUDIT_COLUMNS
@@ -151,16 +161,9 @@ def _header(path: Path) -> list[str]:
 
 def _append(rows: list[dict], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and _header(path) != COLUMNS:
-        # columns were added since the file was started: rewrite it once with the new
-        # header (every existing cell kept as written, new columns blank), then append
-        _rewrite(read(path), path)
-    new = not path.exists()
-    with path.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=COLUMNS)
-        if new:
-            writer.writeheader()
-        writer.writerows(rows)
+    # the whole file at once, not an append: an interrupted append leaves half a row, and the
+    # next one is glued to it. Existing cells stay as written; columns added since are blank.
+    _rewrite([*(read(path) if path.exists() else []), *rows], path)
 
 
 def key(row: dict) -> tuple[str, str, str]:
@@ -247,6 +250,8 @@ def signal_rows(candidates: pd.DataFrame, provider: str, session: str) -> list[d
     """Journal rows for the enabled candidates of a scan (one per symbol + setup + signal date)."""
     if candidates.empty:
         return []
+    candidates = candidates.copy(deep=False)
+    candidates.attrs = {}                     # the scan's whole context: pandas would copy it on every row
     live = candidates[~candidates.get("disabled", pd.Series(False, index=candidates.index)).astype(bool)]
     rows = []
     for _, c in live.iterrows():
@@ -443,9 +448,10 @@ def record(candidates: pd.DataFrame, store, path: str | Path = JOURNAL_FILE,
 # ---- outcomes ----------------------------------------------------------------------------------
 
 def walk(direction: int, fill: float, stop: float, targets: list[float], o, h, l, c, entry_bar: int,
-         max_hold: int = MAX_HOLD, breakeven: bool = False) -> tuple[list[float], int] | None:
+         max_hold: int = MAX_HOLD, breakeven: bool = False, mark: bool = False) -> tuple[list[float], int] | None:
     """Exit price of each equal part (one per target) and the bar the last part left,
-    or None while the trade is still open at the end of the data (rules: module docstring)."""
+    or None while the trade is still open at the end of the data (rules: module docstring).
+    ``mark``: a trade still open is valued at the last close instead of None."""
     d = 1 if direction > 0 else -1
     exits: list[float | None] = [None] * len(targets)
     current = stop
@@ -494,6 +500,8 @@ def walk(direction: int, fill: float, stop: float, targets: list[float], o, h, l
             return [float(e if e is not None else c[j]) for e in exits], j
         if hit and breakeven:
             current = fill
+    if mark and len(c) > entry_bar:
+        return [float(e if e is not None else c[-1]) for e in exits], len(c) - 1
     return None
 
 
@@ -508,10 +516,42 @@ def r_multiple(direction: int, fill: float, stop: float, exits: list[float], cos
     return (gross - cost_pct / 100 * fill) / risk
 
 
+def align(row: dict, df: pd.DataFrame) -> pd.DataFrame:
+    """``df`` in the rupees of the day the row was logged. Yahoo divides the stored history for
+    every later split, bonus and dividend, so levels logged before one no longer match it."""
+    # the logged close is that of the scan's last bar, which can be later than the signal bar
+    logged, day = _num(row.get("close")), pd.Timestamp(row.get("data_date") or row["signal_date"])
+    if not logged > 0 or day not in df.index:
+        return df
+    stored = float(df.at[day, "close"])
+    if not stored > 0:
+        return df
+    # a rounded logged close (2 decimals) differs by up to half a paisa: that is no re-adjustment
+    if abs(logged - stored) <= max(BASIS_TOLERANCE * stored, 0.0051):
+        return df
+    out = df.copy()
+    out[["open", "high", "low", "close"]] *= logged / stored
+    return out
+
+
+def bars_for(row: dict, store, df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+    """(bars to score the row on, ended). ``store.load`` starts at the latest price break; a
+    row from before that break is scored on the bars up to it, and ends there once the break is
+    BREAK_SESSIONS old (a split that Yahoo adjusts a few days late is no break at all)."""
+    cut = df.attrs.get("price_break")
+    if not cut or row["signal_date"] >= cut:
+        return df, False
+    full = store.load(row["symbol"], full=True)
+    return full[full.index < pd.Timestamp(cut)], len(df) >= BREAK_SESSIONS
+
+
 def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: float = COST_PCT,
-            expiry_bars: int = EXPIRY_BARS) -> dict:
+            expiry_bars: int = EXPIRY_BARS, ended: bool = False) -> dict:
     """Outcome cells for one journal row from the stock's daily bars ``df``. The stop order
-    works for the row's own expiry, at most ``expiry_bars`` (blank: ``expiry_bars``)."""
+    works for the row's own expiry, at most ``expiry_bars`` (blank: ``expiry_bars``).
+    ``ended``: no bars will follow (``bars_for``): an order still waiting expires and an
+    open trade is closed at the last close."""
+    df = align(row, df)
     d = 1 if row["side"] == "BUY" else -1
     entry, stop = float(row["entry"]), float(row["stop"])
     t1, t2, t3 = float(row["t1"]), float(row["t2"]), float(row["t3"])
@@ -528,7 +568,7 @@ def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: flo
             fill_bar = j
             break
     if fill_bar is None:
-        if len(df) - 1 >= b + expiry:
+        if ended or len(df) - 1 >= b + expiry:
             out["status"] = "expired"
         return out
     if limit:
@@ -537,11 +577,13 @@ def resolve(row: dict, df: pd.DataFrame, max_hold: int = MAX_HOLD, cost_pct: flo
         fill = max(o[fill_bar], entry) if d > 0 else min(o[fill_bar], entry)
     out.update(status="open", fill_date=str(dates[fill_bar].date()), fill=_price(fill))
     runs = {
-        "r_t1": walk(d, fill, stop, [t1], o, h, l, c, fill_bar, max_hold),
-        "r_t2": walk(d, fill, stop, [t2], o, h, l, c, fill_bar, max_hold),
-        "r_t3": walk(d, fill, stop, [t3], o, h, l, c, fill_bar, max_hold),
-        "r_scaled": walk(d, fill, stop, [t1, t2, t3], o, h, l, c, fill_bar, max_hold, breakeven=True),
+        "r_t1": walk(d, fill, stop, [t1], o, h, l, c, fill_bar, max_hold, mark=ended),
+        "r_t2": walk(d, fill, stop, [t2], o, h, l, c, fill_bar, max_hold, mark=ended),
+        "r_t3": walk(d, fill, stop, [t3], o, h, l, c, fill_bar, max_hold, mark=ended),
+        "r_scaled": walk(d, fill, stop, [t1, t2, t3], o, h, l, c, fill_bar, max_hold, breakeven=True, mark=ended),
     }
+    marked = walk(d, fill, stop, [t1, t2, t3], o, h, l, c, fill_bar, max_hold, breakeven=True, mark=True)
+    out["r_now"] = _r(r_multiple(d, fill, stop, marked[0], cost_pct, entry=entry))
     for name, result in runs.items():
         if result is not None:
             out[name] = _r(r_multiple(d, fill, stop, result[0], cost_pct, entry=entry))
@@ -604,6 +646,16 @@ def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = Non
     if not rows:
         return {}
     stamp = (now or dt.datetime.now()).strftime("%Y-%m-%d %H:%M")
+    if _resolve_all(rows, store, stamp, expiry_bars, force):
+        _rewrite(rows, path)
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["status"] or "pending"] = counts.get(row["status"] or "pending", 0) + 1
+    return counts
+
+
+def _resolve_all(rows: list[dict], store, stamp: str, expiry_bars: int = EXPIRY_BARS, force: bool = False) -> bool:
+    """Resolve the rows in place from the stored bars; True if any outcome cell changed."""
     frames: dict[str, pd.DataFrame | None] = {}
     changed = False
     for row in rows:
@@ -618,17 +670,13 @@ def update(store, path: str | Path = JOURNAL_FILE, now: dt.datetime | None = Non
         df = frames[symbol]
         if df is None or df.empty:
             continue
-        result = resolve(row, df, expiry_bars=expiry_bars)
+        bars, ended = bars_for(row, store, df)
+        result = resolve(row, bars, expiry_bars=expiry_bars, ended=ended)
         new = {c: result.get(c, "") for c in OUTCOME_COLUMNS if c != "updated_at"}
         if any(row[c] != new[c] for c in new):
             row.update(new, updated_at=stamp)
             changed = True
-    if changed:
-        _rewrite(rows, path)
-    counts: dict[str, int] = {}
-    for row in rows:
-        counts[row["status"] or "pending"] = counts.get(row["status"] or "pending", 0) + 1
-    return counts
+    return changed
 
 
 # ---- decisions ---------------------------------------------------------------------------------
@@ -658,11 +706,23 @@ def mark(symbol: str, take: str, note: str = "", day: str | None = None,
 
 # ---- report ------------------------------------------------------------------------------------
 
-def frame(path: str | Path = JOURNAL_FILE) -> pd.DataFrame:
+def too_early(closed: int, days: list[str]) -> bool:
+    """Not enough to judge anything: under MIN_CLOSED closed trades or MIN_DAYS calendar days."""
+    days = sorted(days)
+    span = (dt.date.fromisoformat(days[-1]) - dt.date.fromisoformat(days[0])).days if days else 0
+    return closed < MIN_CLOSED or span < MIN_DAYS
+
+
+def frame(path: str | Path = JOURNAL_FILE, store=None, expiry_bars: int = EXPIRY_BARS) -> pd.DataFrame:
+    """The journal as a table. With ``store`` the open rows are valued again on its bars (in
+    memory only: the file is not written), so that every number is as of the same day."""
     rows = read(path)
+    if store is not None:
+        _resolve_all(rows, store, "", expiry_bars)
     df = pd.DataFrame(rows, columns=COLUMNS)
-    for col in ("r_t1", "r_t2", "r_t3", "r_scaled", "pa", "smc", "ob", "total"):
+    for col in ("r_t1", "r_t2", "r_t3", "r_scaled", "r_now", "pa", "smc", "ob", "total"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["r_now"] = df["r_now"].fillna(df["r_scaled"])         # rows closed before the column existed
     df["n_filters"] = pd.to_numeric(df["n_filters"], errors="coerce").fillna(0).astype(int)
     df["ok"] = df["rule_ok"] != "false"
     return df
@@ -676,31 +736,36 @@ def day_t(closed: pd.DataFrame, column: str = "r_scaled") -> float:
     return float(days.mean() / (days.std(ddof=1) / np.sqrt(len(days))))
 
 
+def filled(rows: pd.DataFrame) -> pd.DataFrame:
+    """The trades that count: filled ones, closed or still open (r_now)."""
+    return rows[rows["r_now"].notna()]
+
+
 def group_stats(rows: pd.DataFrame) -> dict:
-    closed = rows[rows.status == "closed"]
-    n = len(closed)
-    return {"trades": n,
-            "win_t1": (closed.r_t1 > 0).mean() if n else np.nan,
-            "win_t2": (closed.r_t2 > 0).mean() if n else np.nan,
-            "avg_r_t2": closed.r_t2.mean() if n else np.nan,
-            "avg_r_scaled": closed.r_scaled.mean() if n else np.nan,
-            "t_daily": day_t(closed) if n else np.nan}
+    """Over every FILLED trade, the open ones at the last close: closed trades alone are
+    mostly the losers (module docstring, r_now)."""
+    x = filled(rows)
+    n = len(x)
+    return {"trades": n, "open": int((x.status == "open").sum()),
+            "win": (x.r_now > 0).mean() if n else np.nan,
+            "avg_r": x.r_now.mean() if n else np.nan,
+            "t_daily": day_t(x, "r_now") if n else np.nan}
 
 
 def summary_line(path: str | Path = JOURNAL_FILE) -> str | None:
-    """'Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)' (avg R = r_scaled)."""
+    """'Journal: 23 days, 412 signals, 196 filled (100 still open), avg R +0.04 (random -0.02)'
+    (avg R = r_now of every filled trade)."""
     df = frame(path)
     if df.empty:
         return None
     df = df[df.invalid != "true"]
     sig, rnd = df[(df.kind == "signal") & df.ok], df[df.kind == RANDOM]
-    closed = sig[sig.r_scaled.notna()]
-    rnd_closed = rnd[rnd.r_scaled.notna()]
+    mine, chance = filled(sig), filled(rnd)
 
     def avg(x):
-        return f"{x.r_scaled.mean():+.2f}" if len(x) else "-"
-    return (f"Journal: {df.added_on.nunique()} days, {len(sig):,} signals, {len(closed):,} closed, "
-            f"avg R {avg(closed)} (random {avg(rnd_closed)})")
+        return f"{x.r_now.mean():+.2f}" if len(x) else "-"
+    return (f"Journal: {df.added_on.nunique()} days, {len(sig):,} signals, {len(mine):,} filled "
+            f"({(mine.status == 'open').sum():,} still open), avg R {avg(mine)} (random {avg(chance)})")
 
 
 def closed_r(rows: pd.DataFrame, old: bool = False) -> pd.Series:
@@ -758,11 +823,13 @@ def module_table(df: pd.DataFrame, old: bool = False, watch: tuple[str, ...] | l
 
 
 def report(path: str | Path = JOURNAL_FILE, watch: tuple[str, ...] | list[str] = (),
-           plans: tuple[str, ...] | list[str] = ()) -> str:
-    """The `pa journal` text. ``watch``: the watch lists other than the curated one (a group
-    each); ``plans``: the show = "all" lists (a "<list> plans" group each)."""
+           plans: tuple[str, ...] | list[str] = (), scorecard=None,
+           store=None, expiry_bars: int = EXPIRY_BARS) -> str:
+    """The `pa journal` text. ``scorecard``: function(valid rows) -> its first block
+    (pa_scanner/scorecard.py), left out if None. ``watch``: the watch lists other than the curated one (a group
+    each); ``plans``: the show = "all" lists (a "<list> plans" group each). ``store``: see ``frame``."""
     path = Path(path)
-    df = frame(path)
+    df = frame(path, store, expiry_bars)
     if df.empty:
         return f"Paper journal: no rows yet ({path}). Every scan adds its signals."
     bad = df[df.invalid == "true"]
@@ -771,20 +838,16 @@ def report(path: str | Path = JOURNAL_FILE, watch: tuple[str, ...] | list[str] =
     why = summary(list(bad.invalid_why.str.replace(r"^duplicate.*", "duplicate", regex=True)))
     head = [f"PAPER JOURNAL  ({path})",
             f"{len(df):,} rows logged, {len(bad):,} invalid (kept, not counted: {why or 'none'})", ""]
-    head += ["AFTER the audit: valid rows; CLOSED = scaled position fully out; "
-             "R = (exit - fill - 0.1% cost) / (entry - SL)"]
+    if scorecard is not None:
+        head += [scorecard(valid), ""]
+    head += ["CLOSED TRADES ONLY (valid rows; CLOSED = scaled position fully out). Leans far too negative while "
+             "trades are open:", "stops are hit in days, T3 takes weeks. Do not judge a setup by this table."]
     head += module_table(valid, watch=watch, plans=plans)
     nonrandom = valid[valid.kind != RANDOM]
     still = nonrandom[(nonrandom.status == "open") & nonrandom.r_scaled.isna()]
     past_t1 = int((still.r_t1 > 0).sum())
     head.append(f"Still running: {len(still):,} filled trades not closed yet, {past_t1:,} of them already past "
-                "T1. Losers close fast and winners run to T3, so AVG R over a few weeks leans negative.")
-    before = path.with_name(BEFORE_AUDIT)
-    if before.exists():
-        old = frame(before)
-        head += ["", f"BEFORE the audit ({before.name}): every row, CLOSED = status closed (every run done), "
-                     "R over the fill - SL"]
-        head += module_table(old, old=True)
+                "T1.")
     head += ["", "DETAIL (valid rows)"]
     return "\n".join(head + _detail(valid, path).split("\n")[1:])
 
@@ -812,7 +875,7 @@ def _detail(df: pd.DataFrame, path: Path) -> str:
                                f"{(sig.status == 'pending').sum():,} still waiting)" if len(decided) else "none decided yet"),
         f"Closed        : {len(closed):,} signal trades, {(sig.status == 'open').sum():,} still open",
     ]
-    if len(closed) < MIN_CLOSED or span < MIN_DAYS:
+    if too_early(len(closed), days):
         out.append(f"Too early: need ~{MIN_CLOSED} closed trades and ~3 months "
                    f"(have {len(closed):,} closed over {span} days)")
     groups: list[tuple[str, pd.DataFrame]] = [
@@ -839,23 +902,25 @@ def _detail(df: pd.DataFrame, path: Path) -> str:
     for score in ("pa", "smc", "ob"):
         groups += [(f"{score.upper()} {lo}-{hi}", sig[sig[score].between(lo, hi)])
                    for lo, hi in ((0, 3), (4, 6), (7, 10))]
-    table = [["GROUP", "TRADES", "WIN% T1", "WIN% T2", "AVG R T2", "AVG R SCALED", "T (DAILY)"]]
+    table = [["GROUP", "FILLED", "OPEN", "IN PROFIT", "AVG R NOW", "T (DAILY)"]]
     for name, g in groups:
         if g is None:
-            table.append([""] * 7)
+            table.append([""] * 6)
             continue
         s = group_stats(g)
-        table.append([name, f"{s['trades']:,}", _pct(s["win_t1"]), _pct(s["win_t2"]),
-                      _signed(s["avg_r_t2"]), _signed(s["avg_r_scaled"]), _signed(s["t_daily"], 1)])
-    widths = [max(len(r[i]) for r in table) for i in range(7)]
+        table.append([name, f"{s['trades']:,}", f"{s['open']:,}", _pct(s["win"]), _signed(s["avg_r"]),
+                      _signed(s["t_daily"], 1)])
+    widths = [max(len(r[i]) for r in table) for i in range(6)]
     out.append("")
     for n, r in enumerate(table):
         out.append("  ".join(cell.ljust(widths[i]) if i == 0 else cell.rjust(widths[i])
                              for i, cell in enumerate(r)).rstrip())
         if n == 0:
             out.append("  ".join("-" * w for w in widths))
-    out += ["", "R after 0.1% costs. AVG R SCALED: 1/3 out at T1, T2, T3, stop to breakeven after T1. "
-                "T (DAILY): t-stat of per-day averages of R SCALED (about 2 or more = unlikely to be luck)."]
+    out += ["", "AVG R NOW: every filled trade after 0.1% costs, 1/3 out at T1, T2, T3, stop to breakeven after "
+                "T1; what is still open at the last close.",
+            "T (DAILY): t-stat of its per-day averages. It includes the market's own move: the SCORECARD above "
+            "takes that out."]
     return "\n".join(out)
 
 

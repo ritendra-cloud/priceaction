@@ -11,6 +11,8 @@ output/*
 !output/rating_research.md
 !output/footprint_research.md
 !output/footprint_reference.md
+!output/momentum_research.md
+!output/weekly_research.md
 config.toml
 
 # macOS Finder metadata

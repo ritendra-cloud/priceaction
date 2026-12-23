@@ -6,6 +6,8 @@
     pa journal                                    # the journal report
     pa curated [add SYMBOL [theme] [style] | remove SYMBOL]   # your curated list (section 0 of pa)
     pa list [NAME [add SYMBOL [call] | remove SYMBOL]]        # every watch list, one list, edit one
+    pa dips                                       # limit orders for sharp dips in strong stocks (paper test)
+    pa strength                                   # the strongest stocks, and a paper test of holding them
     pa help                                       # cheat sheet
 
 Power use (every default comes from config.toml [daily]; a flag overrides it):
@@ -29,6 +31,7 @@ output/paper_journal.csv and tracked forward (see pa_scanner/journal.py).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import logging
 import os
@@ -39,7 +42,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from pa_scanner import cards, curated, daily, early, journal, lists, tables, themes, zones
+from pa_scanner import cards, curated, daily, dips, early, journal, lists, scorecard, strength, tables, themes, zones
 from pa_scanner.config import (
     DAILY_DEFAULTS, Settings, ensure_config, load_curated, load_daily, load_footprints, load_section,
     load_settings, load_view,
@@ -51,12 +54,12 @@ from pa_scanner.engine.backtest import TRADE_COLUMNS, simulate, summarize
 from pa_scanner.engine.setups import find_signals
 from pa_scanner.progress import Reporter
 from pa_scanner.report import OUTPUT_ROOT, history_chart, write_csvs, write_html
-from pa_scanner.scanner import scan
+from pa_scanner.scanner import scan, worker_count
 from pa_scanner.terminal import render, render_skipped
 
 LOGGER = logging.getLogger("pa_scanner")
 COMMANDS = ("daily", "band", "take", "skip", "stock", "help", "scan", "zones", "backtest", "chart", "journal",
-            "curated", "list")
+            "curated", "list", "strength", "dips")
 PROVIDERS = ("yahoo", "nse", "offline")
 
 pd.set_option("display.width", 220)
@@ -171,6 +174,7 @@ def cmd_scan(args) -> str:
         patch_nse=args.provider == "nse", max_position_pct=args.max_position_pct,
         include_disabled=True,          # hidden unless --all, but countable
         reporter=reporter, refresh=args.refresh, bse_backfill=args.bse_backfill,
+        jobs=worker_count(),
     )
     if not args.no_journal:
         path = Path(args.out) / journal.JOURNAL_FILE.name
@@ -249,6 +253,53 @@ def cmd_daily(args) -> str:
     path.write_text(daily.render(result, d, settings.universe, color=False, fo=fo) + "\n", encoding="utf-8")
     folder = tables.write_csvs(result, d, out, fo=fo)
     print(f"Saved: {path} and {folder}/ (one CSV per section)", file=sys.stderr)
+    try:                                 # once a month: the picks of the forward paper test
+        today = strength.today_ist(store)
+        with reporter.step("Strength picks") if strength.due(store, out / strength.FILE, today) is not None \
+                else contextlib.nullcontext() as step:
+            saved = strength.save_due(store, load_universe("all_nse"), out / strength.FILE, today)
+            if step is not None:
+                step.ok(saved)
+    except (OSError, ValueError) as exc:           # never spoils the daily run
+        LOGGER.debug("Strength picks: %s", exc)
+    try:                                 # printed last, and added to the day's text file
+        with reporter.step("Dips in strong stocks") as step:
+            block = dips.report(store, load_universe("all_nse"), out / dips.FILE, _listed(args), capital=d["capital"],
+                                risk_pct=args.risk_pct, max_position_pct=args.max_position_pct)
+            step.ok("below")
+        print("\n" + block, flush=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + block + "\n")
+        text += "\n\n" + block
+    except (OSError, ValueError, KeyError) as exc:
+        LOGGER.warning("Dips in strong stocks: %s", exc)
+    return text
+
+
+def _listed(args) -> set[str]:
+    """Every name in your watch lists."""
+    try:
+        return {e.name for w in lists.load(getattr(args, "config", None)) if w.path.exists()
+                for e in curated.read_list(w.path)}
+    except ValueError:
+        return set()
+
+
+def cmd_dips(args) -> str:
+    """Limit orders for sharp dips in strong stocks and their paper test (pa_scanner/dips.py). Stored bars only."""
+    d = {**DAILY_DEFAULTS, **(_daily(args) or {})}
+    text = dips.report(_store(_settings(args)), load_universe("all_nse"), Path(args.out) / dips.FILE, _listed(args),
+                       capital=d["capital"], risk_pct=d["risk_pct"], max_position_pct=d["max_position_pct"])
+    print(text, flush=True)
+    return text
+
+
+def cmd_strength(args) -> str:
+    """The strongest stocks now and the forward paper test (pa_scanner/strength.py). Stored bars only."""
+    store = _store(_settings(args))
+    text = strength.report(store, load_universe("all_nse"), Path(args.out) / strength.FILE,
+                           strength.today_ist(store), _listed(args))
+    print(text, flush=True)
     return text
 
 
@@ -444,7 +495,8 @@ def cmd_zones(args) -> str:
     args.reporter = reporter
     rows, candidates = zones.collect(
         settings, swing_size=args.swing_size, update=args.provider != "offline", store=_store(settings),
-        patch_nse=args.provider == "nse", include_disabled=False, reporter=reporter, refresh=args.refresh)
+        patch_nse=args.provider == "nse", include_disabled=False, reporter=reporter, refresh=args.refresh,
+        jobs=worker_count())
     session = dt.date.fromisoformat(candidates.attrs["session"])
     scanned = candidates.attrs.get("scanned", 0)
     a, b = zones.select(rows, args.zone)
@@ -561,8 +613,21 @@ def cmd_journal(args) -> str:
             configured = lists.load(getattr(args, "config", None))
         except ValueError:                  # a broken [[lists]]: the report without those groups
             configured = []
-        text = journal.report(path, watch=[w.name for w in configured if not w.curated],
-                              plans=[w.name for w in configured if w.show == "all"])
+        watch, plans = [w.name for w in configured if not w.curated], [w.name for w in configured if w.show == "all"]
+        settings = _settings(args)
+        store, cfg = _store(settings), getattr(args, "config", None)
+        expiry = load_section("journal", cfg)["expiry_bars"]
+
+        def card(rows) -> str:
+            """The trades against the same bets on random stocks; never stops the report."""
+            try:
+                return scorecard.build(rows, store, load_universe(settings.universe), watch, plans,
+                                       min_price=settings.min_price, min_turnover_cr=settings.min_avg_turnover_cr,
+                                       min_bars=settings.min_bars,
+                                       expiry_bars=expiry)
+            except (FileNotFoundError, ValueError) as exc:
+                return f"SCORECARD: not available ({exc})"
+        text = journal.report(path, watch=watch, plans=plans, scorecard=card, store=store, expiry_bars=expiry)
     print(text)
     return text
 
@@ -695,6 +760,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("words", nargs="*", help='e.g. "Video picks" add KMEW BUY')
     p.set_defaults(func=cmd_list)
 
+    p = sub.add_parser("dips", parents=[common], help="limit orders for sharp dips in strong stocks (paper test)")
+    p.set_defaults(func=cmd_dips)
+
+    p = sub.add_parser("strength", parents=[common],
+                       help="the strongest stocks now, and a forward paper test of holding them")
+    p.set_defaults(func=cmd_strength)
+
     p = sub.add_parser("help", help="a short cheat sheet")
     p.set_defaults(func=cmd_help)
 
@@ -735,7 +807,7 @@ def main(argv: list[str] | None = None):
     apply_defaults(args)
     # scan keeps the terminal clean (warnings only); backtest/chart show progress
     quiet = args.command in ("daily", "band", "stock", "scan", "zones", "help", "take", "skip",
-                             "curated", "list") and not getattr(args, "verbose", False)
+                             "curated", "list", "strength", "dips") and not getattr(args, "verbose", False)
     logging.basicConfig(level=logging.WARNING if quiet else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     try:

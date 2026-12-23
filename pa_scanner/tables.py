@@ -1301,8 +1301,12 @@ def journal_lines(info: dict) -> list[str]:
     """2 lines."""
     first = (f"Open paper trades: {info['open']} ({info['waiting']} waiting); since the last run "
              f"{info['filled']} filled, {info['t1']} hit T1, {info['t2']} hit T2, {info['stopped']} stopped.")
-    judged = (f"Too early to judge ({info['closed']} closed of ~{journal.MIN_CLOSED} needed)."
-              if info["closed"] < journal.MIN_CLOSED else "Enough closed trades to judge: pa journal.")
+    if info["closed"] < journal.MIN_CLOSED:
+        judged = f"Too early to judge ({info['closed']} closed of ~{journal.MIN_CLOSED} needed)."
+    elif info.get("too_early"):
+        judged = f"Too early to judge (needs {journal.MIN_DAYS} calendar days). Against random stocks: pa journal."
+    else:
+        judged = "Against random stocks: pa journal."
     return [first, (info["summary"] + ". " if info.get("summary") else "") + judged]
 
 

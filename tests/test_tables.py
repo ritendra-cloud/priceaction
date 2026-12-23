@@ -230,7 +230,7 @@ def test_journal_keeps_rows_outside_the_rules_apart(tmp_path):
     text = journal.report(path)
     line = lambda name: next(x for x in text.splitlines() if x.startswith(name))   # noqa: E731
     assert line("all signals").split()[2] == "1"                                   # only A closed inside the rules
-    assert line("outside the rules").split()[-6] == "1"
+    assert line("outside the rules").split()[-5] == "1"
     assert "1 outside the rules" in text
     assert journal.signal_rows(frame([candidate(rule_ok=False)]), "yahoo", "2026-12-04")[0]["rule_ok"] == "false"
     assert journal.signal_rows(frame([candidate()]), "yahoo", "2026-12-04")[0]["rule_ok"] == "true"

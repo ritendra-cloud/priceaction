@@ -271,8 +271,9 @@ def test_focus_block_at_the_top_and_focus_only():
     text = tables.render(focus_result(), DAILY)
     lines = text.splitlines()
     assert lines[3] == focus.HEADER
-    assert lines[4].split() == ["#", "STOCK", "CLOSE", "ENTRY", "TO", "ENT", "SL", "SL%", "T1", "T2", "T3", "WHY"]
-    assert [x.split()[1] for x in lines[5:9]] == ["MINE", "MULTI", "EARLYT", "NEAR"] and lines[9] == ""
+    assert lines[4].startswith("Measured: picks made like this did no better than random stocks")
+    assert lines[6].split() == ["#", "STOCK", "CLOSE", "ENTRY", "TO", "ENT", "SL", "SL%", "T1", "T2", "T3", "WHY"]
+    assert [x.split()[1] for x in lines[7:11]] == ["MINE", "MULTI", "EARLYT", "NEAR"] and lines[11] == ""
     assert text.index("TODAY'S FOCUS") < text.index("0. MY CURATED STOCKS")
     only = tables.render(focus_result(), dict(DAILY, view={"focus": {"only": True}}))
     out = only.splitlines()

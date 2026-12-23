@@ -132,7 +132,9 @@ rescan.
     pa stock JKCEMENT                   # every detail: the full card of each module that fires,
                                         # zone, order blocks, trend, cloud, MTF grid, footprints
     pa take JKCEMENT "clean pullback"   # record that you took the trade (pa skip: you passed)
-    pa journal                          # the journal report
+    pa journal                          # did the picks beat random stocks? then the detail
+    pa dips                             # limit orders for sharp dips (paper test, not for real money)
+    pa strength                         # the 25 strongest stocks, and a paper test of holding them
     pa curated                          # your curated list and each stock's data
     pa curated add TITAN consumer_jewellery quality_growth   # [theme] [style]; pa curated remove TITAN
     pa list                             # every watch list: file, show, stocks, resolved, not found
@@ -403,8 +405,8 @@ and is never a loss. A gap fills at the open. Then whichever of stop / T1 / T2
 / T3 comes first wins (the stop wins on a bar touching both; an open beyond
 the stop exits at that open). Whatever is left exits at the close 30 bars
 after entry. Each row gets `r_t1`, `r_t2`, `r_t3` (the whole position aimed at
-that target) and `r_scaled` (1/3 out at each target, stop to breakeven after
-T1). R = (exit - fill - 0.1% cost) / (logged entry - SL), so a gap fill costs
+that target), `r_scaled` (1/3 out at each target, stop to breakeven after
+T1) and `r_now` (the same, with what is still open marked at the last close). R = (exit - fill - 0.1% cost) / (logged entry - SL), so a gap fill costs
 R instead of hiding in a bigger denominator.
 
 The first run of this version audits the file once. The old file is kept as
@@ -413,23 +415,85 @@ its logged levels fail the check or it repeats an earlier trade, with the
 reason in `invalid_why`), and every row is resolved again with the rules
 above. No row is deleted.
 
-`pa journal` starts with one table, `GROUP | LOGGED | FILLED | CLOSED | WIN% |
-AVG R | PF`, for brooks setups, smc_ob, band+cloud, early TRIGGER, early WATCH,
-zones, provisional, curated, one group per other watch list (journal column
-`list`, e.g. `Video picks`), one `<list> plans` group per `show = "all"` list
-(watch plans that pass the level check, kind `plan`, setup `plan_pb` / `plan_brk`:
-a PB fills only when the low reaches the entry, at the open if it opens below;
-kept out of every other group and statistic) and random baseline (valid rows; CLOSED = the
-scaled position is fully out). The same table follows for the file BEFORE the
-audit. Losers close fast and winners run to T3, so over a few weeks AVG R
-leans negative; the line under the table counts the trades still running
-past T1. The detail below groups your takes, your skips, each setup and each
-filter count, with a t-stat on daily averages. It says "Too early" until there are ~100 closed trades over
-~3 months. Early accumulation cards are journalled as kind `early` (every
+Yahoo rewrites old prices after a split, bonus or dividend, while the journal
+keeps the rupees of the day it was logged. Before a row is resolved, its bars
+are scaled so that the signal day closes where the journal says it did
+(`align` in `pa_scanner/journal.py`). Without this a 1:5 split turned an open
+buy into "expired" and gave a sell a fill that never happened. A gap of -35% / +50%
+(demerger, or a split Yahoo has not adjusted) ends a trade at the close before it,
+once it is 5 sessions old. A real crash of that size is booked the same way, so
+it looks better than it was.
+
+`pa journal` starts with the SCORECARD (`pa_scanner/scorecard.py`): did the
+picks beat the same bets on other stocks? Every filled trade counts, also the
+open ones, marked at the last close (`r_now`). Each is compared with up to 40
+random liquid stocks bought or sold on the same day with the same entry, SL and
+target distances in ATR. EXCESS is the difference, so a rising or falling market
+cancels out. Picks and random stocks are valued on the same stored bars. A verdict
+needs 100 trades on 120 signal days (about half a year); until then it says too
+early. It then averages EXCESS over blocks of 20 signal days, because trades of
+nearby days overlap, and asks for a t that luck gives once in 370 tries.
+
+Then one table of closed trades only, for brooks setups, smc_ob, band+cloud,
+early TRIGGER, early WATCH, zones, provisional, curated, one group per other
+watch list (journal column `list`, e.g. `Video picks`), one `<list> plans` group
+per `show = "all"` list (watch plans that pass the level check, kind `plan`,
+setup `plan_pb` / `plan_brk`: a PB fills only when the low reaches the entry, at
+the open if it opens below; kept out of every other group and statistic) and the
+random baseline. Do not judge a setup by that table: losers close within days and
+winners take weeks, so closed trades alone look far worse than the truth. The
+detail below it (your takes, your skips, each setup, each filter count) uses
+every filled trade again. Early accumulation cards are journalled as kind `early` (every
 TRIGGER, and a WATCH on its first day or when its base high moves) and get
 their own report groups; provisional ZONE / EVENT levels are kind
 `provisional`, also apart (see section 0). The scan header shows one line, e.g.
-`Journal: 23 days, 412 signals, 96 closed, avg R +0.04 (random -0.02)`.
+`Journal: 23 days, 412 signals, 196 filled (100 still open), avg R +0.04 (random -0.02)`.
+
+## Sharp dips (`pa dips`)
+
+Can long-only daily patterns make 5% a week? About 30 were tested against similar
+stocks on the same days (`output/weekly_research.md`). Not one comes close on an
+account. Breakouts (also on 2.5x volume), 52-week highs, gaps, hammers and rebuilt
+TODAY'S FOCUS picks did no better than random stocks, or not by enough to pay the
+costs. Sharp dips were the only family that held up. The best of three versions: RSI(2)
+below 5 in a stock above its 200-day average with a 6-month return in the top 20%,
+bought with a limit order half an ATR below the close, sold at +5% or on the 5th day.
+
+**The charts on this list are falling.** About 9 in 10 past signals closed below their
+20-day EMA, almost half below the whole 20-60 band. Of 19 trend filters, 4 ways to
+wait for a bounce and 11 volume filters none made it better in both 2018-2021 and
+2022-2024. The trend (`60-DAY EMA`, `FROM HIGH`) and `VOLUME` (last 3 days against the
+50 before) are shown on each row instead.
+
+It is a paper test, not for real money. All signals together made +1.0% a trade after
+costs in 2025-2026, but the at most 5 a day shown here made only **+0.2%**, because the
+average comes from crowded sell-off days. An account of five positions broke even.
+
+Stocks in free fall are left out: locked at the lower limit, or down 10%+ on one of
+the last 3 days. So is a stock whose earlier order is still open. `QTY` risks `risk_pct`
+of `capital` at the stop, at most `max_position_pct` per position (config.toml). Filled
+below the limit, sell at +5% of your own price.
+
+`pa` prints the orders at the end and saves them to `output/dip_picks.csv` before the
+next session opens; later ones do not count. They are scored on the saved prices next
+to the same orders on stocks of similar volatility. The pass mark is fixed in
+`pa_scanner/dips.py`: 200 filled trades on 60 days, then above 0 and above those stocks.
+
+## Strongest stocks (`pa strength`)
+
+`pa_scanner/momentum_research.py` tested, with rules fixed before any result was
+seen, whether holding the 25 strongest of the 500 most traded stocks beats holding
+all 500. On 2022-2024 it returned about 12 points a year more and narrowly passed.
+On the data held back, 2025 on, it did worse than all 500 (-0.7% a year against
++2.4%): NOT CONFIRMED. Market breadth as an on/off switch for the setups also
+passed 2022-2024 and then failed on 2025+. Numbers: `output/momentum_research.md`.
+Nothing from this study is a signal.
+
+`pa strength` lists those 25 stocks today and follows them forward on paper. At
+each month end `pa` saves the picks to `output/strength_picks.csv` and later
+compares them with every stock and the Nifty, after costs. It waits until 95% of
+the stocks have the month end's bar. Picks saved up to 5 sessions late count; a
+later or missed month is spent in cash by all three. No verdict before 24 months.
 
 ## Discount zones (`zones`)
 
@@ -539,7 +603,7 @@ Python 3.11 or newer.
     cd priceaction
     python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
-    .venv/bin/python -m pytest          # offline tests, about 3 seconds
+    .venv/bin/python -m pytest          # offline tests, under a minute
 
 The first scan downloads daily history from Yahoo Finance (from 2017) into
 `data/research_history/`. That takes a few minutes for the Nifty 500;
@@ -794,7 +858,10 @@ stop, the entry bar only counts the target if it closed beyond it, and
 - `pa_scanner/data/`: Yahoo and NSE downloads, local history store, NSE calendar, universes
 - `pa_scanner/engine/`: bar features, setups, targets, backtest, SMC, order blocks,
   EMA band (`ema_band.py`, MPL 2.0), Ichimoku, trendlines, band + cloud setup
-- `pa_scanner/scanner.py`: daily scan and ranking
+- `pa_scanner/scanner.py`: daily scan and ranking; from 100 stocks up it uses several processes
+- `pa_scanner/journal.py`, `pa_scanner/scorecard.py`: paper journal, and the comparison with random stocks
+- `pa_scanner/dips.py`: sharp dips, orders and paper test
+- `pa_scanner/strength.py`, `pa_scanner/momentum_research.py`: strongest stocks, forward paper test, the study
 - `pa_scanner/engine/footprints.py`, `pa_scanner/early.py`: early accumulation footprints and cards
 - `pa_scanner/terminal.py`: the terminal output
 - `pa_scanner/progress.py`: progress bars and phase lines (stderr)

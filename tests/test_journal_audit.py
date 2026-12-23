@@ -123,12 +123,9 @@ def test_audit_once_marks_rescores_and_keeps_the_old_file(tmp_path):
     assert "2 invalid (kept, not counted: close below SL 1, duplicate 1)" in report
     head = next(x for x in report.splitlines() if x.startswith("GROUP"))
     assert head.split() == ["GROUP", "LOGGED", "FILLED", "CLOSED", "WIN%", "AVG", "R", "PF"]
-    after = report.split("AFTER the audit")[1].split("BEFORE the audit")[0]
-    before = report.split("BEFORE the audit")[1].split("DETAIL")[0]
+    after = report.split("CLOSED TRADES ONLY")[1].split("DETAIL")[0]
     brooks_after = next(x for x in after.splitlines() if x.startswith("brooks setups")).split()
-    brooks_before = next(x for x in before.splitlines() if x.startswith("brooks setups")).split()
     assert brooks_after[2:6] == ["1", "1", "1", "100%"]                 # LOGGED 1 FILLED 1 CLOSED 1 WIN% 100%
-    assert brooks_before[2:5] == ["3", "1", "3"] and brooks_before[6] == "-0.85"   # (-0.5 - 1.02 - 1.02) / 3
     journal.update(store, path)                                         # a second run: no second audit
     assert journal.read(path)[1]["invalid"] == "true"
 

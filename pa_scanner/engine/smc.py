@@ -144,6 +144,8 @@ def _run(df: pd.DataFrame, swing_size: int, internal_size: int, eq_size: int, eq
     swing = _Structure(swing_size, legs(h, l, swing_size))
     internal = _Structure(internal_size, legs(h, l, internal_size))
     equal = _Structure(eq_size, legs(h, l, eq_size))
+    # plain floats from here on: reading one value of a numpy array costs several times more
+    h, l, c, atr200, atr14 = (x.tolist() for x in (h, l, c, atr200, atr14))
     trend = {"swing": 0, "internal": 0}
     blocks: dict[str, list[OrderBlock]] = {"swing": [], "internal": []}
     prev_level = {("swing", "high"): np.nan, ("swing", "low"): np.nan,

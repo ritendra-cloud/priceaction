@@ -203,6 +203,7 @@ def test_min_price_in_config_invalidates_the_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(daily.zones, "collect", collect)
     monkeypatch.setattr(daily.journal, "record", lambda *a, **k: {})
     monkeypatch.setattr(daily, "load_universe", lambda name: ["JKCEMENT"])
+    monkeypatch.setattr(cli, "load_universe", lambda name: ["JKCEMENT"])          # strength and dips: one stock
     cfg = tmp_path / "config.toml"
     config.ensure_config(cfg)
     args = ["daily", "--config", str(cfg), "--out", str(tmp_path), "--provider", "offline", "--no-color"]

@@ -320,6 +320,56 @@ def last_values(F: dict) -> dict:
     return {k: (v[-1] if len(v) else float("nan")) for k, v in F.items()}
 
 
+class _StockView:
+    """scan's ``on_stock``: (last values, early accumulation row or None, today's events or
+    None) of one stock. Picklable, so it can run in a scan worker, which sets ``store``."""
+
+    def __init__(self, settings, swing_size, early_cfg, levels_cfg, mine: set[str], store=None):
+        self.settings, self.swing_size, self.early_cfg = settings, swing_size, early_cfg
+        self.levels_cfg, self.mine, self.store = levels_cfg, mine, store
+        self._index: dict[str, pd.Series | None] = {}
+
+    def __getstate__(self) -> dict:
+        return {**self.__dict__, "store": None, "_index": {}}
+
+    def index_close(self):
+        if "close" not in self._index:          # loaded on first use: after the scan's update
+            try:
+                from pa_scanner.data.store import MASTER_INDEX, DailyStore
+                self._index["close"] = (self.store or DailyStore()).load(MASTER_INDEX)["close"]
+            except Exception:
+                self._index["close"] = None
+        return self._index["close"]
+
+    def __call__(self, symbol, prepared, features) -> tuple[dict, dict | None, dict | None]:
+        from pa_scanner import curated, provisional, watch_plan
+        from pa_scanner.engine import band_cloud
+        tick, F, row, ev = self.settings.tick, features[0], None, None
+        if self.early_cfg is not None:
+            try:
+                row = footprints.latest(symbol, prepared, F, self.index_close(), self.early_cfg, tick)
+            except Exception as exc:                # one bad stock must not stop the scan
+                LOGGER.debug("%s footprints failed: %s", symbol, exc)
+        if symbol in self.mine:
+            try:
+                band = band_cloud.features(prepared, self.settings.band_ema_set, mtf=False)
+                found = curated.events(prepared, F, band)
+                found["levels"] = provisional.event_levels(prepared, F, band, found, tick, cfg=self.levels_cfg)
+                found["plan"] = watch_plan.plan(prepared, F, tick, cfg=self.levels_cfg)
+                ev = found
+            except Exception as exc:                # one bad stock must not stop the scan
+                LOGGER.debug("%s events failed: %s", symbol, exc)
+        last = last_values(F)
+        try:
+            last.update(provisional.flat(provisional.zone_levels(prepared, F, tick, cfg=self.levels_cfg)))
+        except Exception as exc:                    # one bad stock must not stop the scan
+            LOGGER.debug("%s provisional zone levels failed: %s", symbol, exc)
+        if self.swing_size != ratings.SWING_SIZE:      # same engine, another swing length
+            smc = smc_features(prepared, swing_size=self.swing_size, internal_size=ratings.INTERNAL_SIZE)
+            last.update(smc.iloc[-1].to_dict())
+        return last, row, ev
+
+
 def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | None = None,
             events_for: list[str] | None = None, levels_cfg: dict | None = None,
             **scan_kwargs) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -334,59 +384,24 @@ def collect(settings, swing_size: int = ratings.SWING_SIZE, early_cfg: dict | No
     names other symbols for that (`pa stock`). Every zone row carries the provisional ZONE
     levels as p_* columns. ``levels_cfg``: config [levels] for the provisional levels' check
     (pa_scanner/levels.py; defaults if None)."""
-    from pa_scanner import curated as curated_mod
-    from pa_scanner import provisional, watch_plan
-    from pa_scanner.engine import band_cloud
     from pa_scanner.scanner import scan
 
     lasts: dict[str, dict] = {}
     early: list[dict] = []
-    mine = set(scan_kwargs.get("always") or []) | set(events_for or [])
     happened: dict[str, dict] = {}
-    index: dict[str, pd.Series | None] = {}
 
-    def index_close():
-        if "close" not in index:                 # loaded on first use: after the scan's update
-            try:
-                from pa_scanner.data.store import MASTER_INDEX, DailyStore
-                store = scan_kwargs.get("store") or DailyStore()
-                index["close"] = store.load(MASTER_INDEX)["close"]
-            except Exception:
-                index["close"] = None
-        return index["close"]
-
-    def on_stock(symbol, prepared, features):
-        if early_cfg is not None:
-            try:
-                row = footprints.latest(symbol, prepared, features[0], index_close(), early_cfg, settings.tick)
-            except Exception as exc:                # one bad stock must not stop the scan
-                LOGGER.debug("%s footprints failed: %s", symbol, exc)
-                row = None
-            if row is not None:
-                early.append(row)
-        if symbol in mine:
-            try:
-                band = band_cloud.features(prepared, settings.band_ema_set, mtf=False)
-                ev = curated_mod.events(prepared, features[0], band)
-                ev["levels"] = provisional.event_levels(prepared, features[0], band, ev, settings.tick,
-                                                       cfg=levels_cfg)
-                ev["plan"] = watch_plan.plan(prepared, features[0], settings.tick, cfg=levels_cfg)
-                happened[symbol] = ev
-            except Exception as exc:                # one bad stock must not stop the scan
-                LOGGER.debug("%s events failed: %s", symbol, exc)
-        last = last_values(features[0])
-        try:
-            last.update(provisional.flat(provisional.zone_levels(prepared, features[0], settings.tick,
-                                                                 cfg=levels_cfg)))
-        except Exception as exc:                    # one bad stock must not stop the scan
-            LOGGER.debug("%s provisional zone levels failed: %s", symbol, exc)
-        if swing_size != ratings.SWING_SIZE:           # same engine, another swing length
-            smc = smc_features(prepared, swing_size=swing_size, internal_size=ratings.INTERNAL_SIZE)
-            last.update(smc.iloc[-1].to_dict())
+    def on_result(symbol, value):
+        last, row, ev = value
         lasts[symbol] = last
+        if row is not None:
+            early.append(row)
+        if ev is not None:
+            happened[symbol] = ev
 
+    on_stock = _StockView(settings, swing_size, early_cfg, levels_cfg,
+                          set(scan_kwargs.get("always") or []) | set(events_for or []), scan_kwargs.get("store"))
     scan_kwargs.setdefault("backtest", False)
-    candidates, _ = scan(settings, on_stock=on_stock, **scan_kwargs)
+    candidates, _ = scan(settings, on_stock=on_stock, on_result=on_result, **scan_kwargs)
     setups = today_setups(candidates)
     rows = [zone_row(s, last, setups.get(stock(s))) for s, last in lasts.items()]
     if early_cfg is not None:

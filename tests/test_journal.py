@@ -130,7 +130,12 @@ def candidates():
 
 @pytest.fixture
 def store():
-    return FakeStore({f"S{i}": walk(i) for i in range(10)})
+    frames = {}
+    for i in range(10):                    # every stock closes at 100, the close the candidates log
+        df = walk(i)
+        df[["open", "high", "low", "close"]] *= 100 / df["close"].iloc[-1]
+        frames[f"S{i}"] = df
+    return FakeStore(frames)
 
 
 def test_record_appends_once(tmp_path, store):
@@ -199,11 +204,12 @@ def test_report_and_summary_line(tmp_path):
         writer = csv.DictWriter(handle, fieldnames=journal.COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
-    assert journal.summary_line(path) == "Journal: 1 days, 8 signals, 8 closed, avg R +0.30 (random -1.02)"
+    assert journal.summary_line(path) == ("Journal: 1 days, 8 signals, 8 filled (0 still open), "
+                                          "avg R +0.30 (random -1.02)")
     text = journal.report(path)
     assert "Too early: need ~100 closed trades and ~3 months" in text
     assert "Triggered     : 100% of 8" in text
     line = next(l for l in text.splitlines() if l.startswith("all signals"))
-    assert line.split()[2:] == ["8", "100%", "50%", "+0.48", "+0.30", "-"]   # t: one value per day, sd 0
+    assert line.split()[2:] == ["8", "0", "100%", "+0.30", "-"]   # t: one value per day, sd 0
     assert next(l for l in text.splitlines() if l.startswith("my take")).split()[2] == "3"
     assert "random baseline" in text and "setup: High 2 buy" in text and "filters passed: 2" in text

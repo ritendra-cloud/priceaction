@@ -47,6 +47,7 @@ from pa_scanner.config import load_curated, load_footprints, load_section, load_
 from pa_scanner.data.bse import bse_ticker
 from pa_scanner.data.universe import load_universe
 from pa_scanner.data.calendar import latest_completed_session
+from pa_scanner.scanner import worker_count
 from pa_scanner.terminal import (
     BOLD, RESET, STALE_WARN_SHARE, YELLOW, fmt_inr, stock,
 )
@@ -59,7 +60,9 @@ pa stock SYMBOL         every detail of one stock: entry, stop, targets, quantit
                         watch out, trend, zone, order blocks, MTF grid, footprints
 pa take SYMBOL [note]   record that you took today's trade in SYMBOL
 pa skip SYMBOL [note]   record that you passed on it
-pa journal              how the paper trades have done so far
+pa journal              did the picks beat the same bets on random stocks? (scorecard, then detail)
+pa dips                 limit orders for sharp dips, and their paper test (not for real money)
+pa strength             the 25 strongest stocks, and a paper test of holding them month by month
 pa curated              your curated list (config.toml [curated] file) and each stock's data
 pa curated add SYMBOL [theme] [style]   /   pa curated remove SYMBOL
 pa list                 every watch list (config.toml [[lists]]) and its counts
@@ -267,7 +270,7 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
                 patch_nse=patch_nse, include_disabled=True, reporter=reporter, refresh=refresh,
                 early_cfg=early_cfg, scan_step=False, always=always,
                 splice=splice if any(v != bse_ticker(k) for k, v in splice.items()) else list(splice),
-                levels_cfg=levels_cfg)
+                levels_cfg=levels_cfg, jobs=worker_count())
         except Exception as exc:
             if reporter.failures_shown == failures_before:     # not already a ✗ line (update steps)
                 reporter.failed("Scan", f"{type(exc).__name__}: {exc}")
@@ -299,11 +302,15 @@ def run(settings, daily: dict, store, reporter, out_dir: Path, update: bool = Tr
     info = journal_changes(before, after)
     signals = [r for r in after if r["kind"] == "signal" and r.get("rule_ok") != "false"
                and not journal.is_invalid(r)]
-    closed = [float(r["r_scaled"]) for r in signals if r["r_scaled"]]
-    days = len({r["added_on"] for r in signals})
+    marked = [float(r["r_now"] or r["r_scaled"]) for r in signals if r["r_now"] or r["r_scaled"]]
+    closed = sum(1 for r in signals if r["r_scaled"])
+    dates = sorted({r["added_on"] for r in signals})
+    days = len(dates)
+    info["too_early"] = journal.too_early(closed, dates)
     info["summary"] = (f"So far: {len(signals):,} signals over {days} scan day{'s' if days != 1 else ''}, "
-                       f"{len(closed):,} closed" + (f", avg R {sum(closed) / len(closed):+.2f} per trade"
-                                                    if closed else "")) if signals else None
+                       f"{len(marked):,} filled"
+                       + (f" ({closed:,} closed), avg R now {sum(marked) / len(marked):+.2f} per trade"
+                          if marked else "")) if signals else None
     return DailyResult(candidates, rows, info, reused=cached is not None, saved_at=saved_at)
 
 

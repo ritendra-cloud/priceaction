@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pa_scanner.engine import SETUPS, add_bar_features, add_context, bar_counts, find_signals, prepare
+from pa_scanner.engine import SETUPS, add_bar_features, add_context, bar_counts, find_signals, find_swings, prepare
 
 TICK = 0.05
 
@@ -97,12 +97,13 @@ def test_swing_known_two_bars_later():
     f = add_context(add_bar_features(from_highs([1, 2, 3, 5, 3, 2, 1, 1.5])))
     assert f["swing_high_bar"].tolist() == [-1, -1, -1, -1, -1, 3, 3, 3]
     assert f["swing_high"].iloc[5] == 5
-    assert f.attrs["swing_highs"] == [(5, 3, 5.0)]
+    assert find_swings(f["high"], f["low"])[0].as_list() == [(5, 3, 5.0)]
+    assert not f.attrs                       # pandas copies attrs on every column read: keep it empty
 
 
 def test_swing_needs_unique_max():
     f = add_context(add_bar_features(from_highs([1, 2, 5, 5, 2, 1, 0.5])))
-    assert f.attrs["swing_highs"] == []
+    assert find_swings(f["high"], f["low"])[0].as_list() == []
 
 
 def test_always_in_flips_and_holds():

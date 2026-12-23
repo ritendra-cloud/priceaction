@@ -121,8 +121,8 @@ def add_context(df: pd.DataFrame) -> pd.DataFrame:
     """EMA, ATR, trend state, MA-gap counts, spikes, always-in and swings.
 
     Needs the columns from add_bar_features. ATR is Wilder's (alpha 1/14).
-    Swing lists are also stored in ``attrs["swing_highs"]`` / ``["swing_lows"]``
-    as (confirmed_at, pivot_bar, price).
+    The pivot lists themselves come from ``find_swings``; they are not kept in ``attrs``,
+    which pandas deep-copies on every column read (that was a third of the scan's time).
     """
     out = df if "bull_trend_bar" in df else add_bar_features(df)
     out = out.copy()
@@ -174,8 +174,6 @@ def add_context(df: pd.DataFrame) -> pd.DataFrame:
     swing_highs, swing_lows = find_swings(h, l)
     out["swing_high_bar"], out["swing_high"] = _last_known(swing_highs, n, h)
     out["swing_low_bar"], out["swing_low"] = _last_known(swing_lows, n, l)
-    out.attrs["swing_highs"] = swing_highs.as_list()
-    out.attrs["swing_lows"] = swing_lows.as_list()
     return out
 
 

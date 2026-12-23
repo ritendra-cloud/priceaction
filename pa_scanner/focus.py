@@ -26,6 +26,8 @@ from pa_scanner.terminal import BOLD, DIM, RESET
 
 HEADER = ("TODAY'S FOCUS - shortlist to check on the chart, not advice. Buy-stop orders for the next "
           "session; skip if it opens above entry + 1%.")
+ODDS = ("Measured: picks made like this did no better than random stocks in 2018-2024 (T1 reached 38% against 37%) and "
+        "lost\nabout 0.6% a trade after costs (output/weekly_research.md). T1 is usually only about 3% away.")
 NOTHING = "No clean setups today."
 WHY_MAX = 30
 COLUMNS = ["#", "STOCK", "CLOSE", "ENTRY", "TO ENT", "SL", "SL%", "T1", "T2", "T3", "WHY"]
@@ -135,6 +137,7 @@ def lines(rows: list[dict], color: bool = False) -> list[str]:
     out = [_paint(HEADER, BOLD, color)]
     if not rows:
         return out + [NOTHING]
+    out += [_paint(x, DIM, color) for x in ODDS.split("\n")]
     body = [[str(n), r["symbol"], price(r["close"]), price(r["entry"]) + ("p" if r["provisional"] else ""),
              f"{r['to_entry']:+.1f}%", price(r["sl"]), f"{r['sl_pct']:.1f}", target(r["t1"]), target(r["t2"]),
              target(r["t3"]), r["why"]] for n, r in enumerate(rows, 1)]

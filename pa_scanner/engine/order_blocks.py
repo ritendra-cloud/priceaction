@@ -56,6 +56,7 @@ def _run(df: pd.DataFrame, periods: int, threshold: float, usewicks: bool):
     atr = _atr(h, l, c)
     up = (c > o).astype(int)
     down = (c < o).astype(int)
+    o, h, l, c, atr = (x.tolist() for x in (o, h, l, c, atr))       # plain floats: faster one by one
     active: list[dict] = []
     found: list[dict] = []
     rows = []
